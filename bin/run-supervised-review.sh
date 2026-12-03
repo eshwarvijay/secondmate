@@ -21,7 +21,9 @@ context="$RUNNER_TEMP/supervisor-context.md"
   echo; echo '## Deterministic checks'; printf '%s\n' "$TEST_STATUS"
   echo; echo '## Prior trusted review state'; cat "$RUNNER_TEMP/prior.md"
   echo; echo '## Changed paths'; git -C "$GITHUB_WORKSPACE" diff --name-only "$REVIEW_BASE_SHA"...HEAD
-  echo; echo '## Current diff'; git -C "$GITHUB_WORKSPACE" diff --no-ext-diff --unified=20 "$REVIEW_BASE_SHA"...HEAD
+  # Lockfile bodies are excluded (still listed under Changed paths): they can exceed Linux's ~128 KB
+  # per-argument limit when this file is passed to `pig --append-system-prompt`.
+  echo; echo '## Current diff (lockfile contents omitted)'; git -C "$GITHUB_WORKSPACE" diff --no-ext-diff --unified=20 "$REVIEW_BASE_SHA"...HEAD -- . ':(exclude)*.lock' ':(exclude)*package-lock.json'
   if [ -d "$GITHUB_WORKSPACE/audit/reviews" ]; then
     echo; echo '## Relevant audit attestations'
     find "$GITHUB_WORKSPACE/audit/reviews" -type f -name '*.json' -size -256k -print -exec cat {} \;
