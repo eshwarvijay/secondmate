@@ -41,8 +41,10 @@ run_supervisor() {
   local model="$1" context_file="$2" request="$3"
   AWS_SHARED_CREDENTIALS_FILE="$credentials" AWS_PROFILE="$AWS_PROFILE_NAME" AWS_REGION="$AWS_REGION" \
     pig --provider amazon-bedrock --model "$model" --thinking minimal --no-session --no-tools \
-      --skill "$PONYTAIL_SKILL" --append-system-prompt "$(cat "$SUPERVISOR_PROMPT")" \
-      --append-system-prompt "$(cat "$context_file")" --print "$request"
+      --skill "$PONYTAIL_SKILL" --append-system-prompt "$SUPERVISOR_PROMPT" \
+      --append-system-prompt "$context_file" --print "$request"
+  # Pass FILE PATHS: pig reads "text or file contents". Inlining $(cat ...) puts the whole PR diff in one
+  # argv entry, capped by Linux's ~128 KB per-argument limit ("Argument list too long").
 }
 
 allowed="$REVIEW_LENSES"
