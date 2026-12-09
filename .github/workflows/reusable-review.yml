@@ -290,7 +290,7 @@ jobs:
             --prior "$RUNNER_TEMP/prior.json" --trusted-login "$TRUSTED_LOGIN" --jira-key "$JIRA_KEY" \
             --jira-ac-field "$JIRA_AC_FIELD" --jira-excluded-authors "$JIRA_EXCLUDED_AUTHORS" \
             --out-context "$RUNNER_TEMP/review-context.md" --out-cursor "$RUNNER_TEMP/context-cursor.json" \
-            --out-waivers "$RUNNER_TEMP/waivers.json"
+            --out-waivers "$RUNNER_TEMP/waivers.json" --out-report "$RUNNER_TEMP/review-context-report.json"
 
       - name: Select review mode
         id: mode
@@ -299,13 +299,21 @@ jobs:
           mode=full-ci-review
           checked=""
           attestation=""
-          if [ -d audit/reviews ] && [ ! -L audit ] && [ ! -L audit/reviews ]; then
-            for candidate in audit/reviews/*.json; do
-              # PR-controlled files: never follow a symlink or accept a non-regular file as an attestation.
-              [ -L "$candidate" ] && continue
-              [ -f "$candidate" ] || continue
-              [ "$(jq -r '.jira_key // empty' "$candidate")" = '${{ steps.context.outputs.jira_key }}' ] && { attestation="$candidate"; break; }
-            done
+          base='${{ steps.context.outputs.base_sha }}'
+          # Attestations are read ONLY from the PR's BASE commit tree, never from the PR checkout (a PR can add or alter files there,
+          # e.g. attest an earlier SHA of its own branch to get a delta-only review). Regular blobs only: symlinks (120000),
+          # submodules, trees and odd names are ignored.
+          work="$(mktemp -d)"
+          if printf '%s' "$base" | grep -Eq '^[0-9a-f]{40}([0-9a-f]{24})?$'; then
+            while IFS= read -r -d '' entry; do
+              meta="${entry%%$'\t'*}"; path="${entry#*$'\t'}"
+              read -r emode _ eobj <<<"$meta"   # a 100644/100755 entry is always a blob
+              case "$emode" in 100644|100755) ;; *) continue ;; esac
+              printf '%s' "$path" | grep -Eq '^audit/reviews/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$' || continue
+              [ "$(git cat-file -s "$eobj")" -le 262144 ] || continue
+              git cat-file blob "$eobj" > "$work/${path##*/}"
+              [ "$(jq -r '.jira_key // empty' "$work/${path##*/}" 2>/dev/null)" = '${{ steps.context.outputs.jira_key }}' ] && { attestation="$work/${path##*/}"; break; }
+            done < <(git ls-tree -z "$base" -- audit/reviews/ 2>/dev/null)
           fi
           if [ -n "$attestation" ] && python3 .secondmate-tools/bin/review-attestation.py validate "$attestation" >/dev/null && \
              git merge-base --is-ancestor "$(jq -r .checked_sha "$attestation")" HEAD; then
@@ -313,7 +321,7 @@ jobs:
             # A policy-sensitive path cannot use the local-review shortcut.
             if git diff --name-only "$checked"..HEAD | grep -Eq '(^\.github/|^infra/|^terraform/|(^|/)(auth|security)/|secret|credential|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Gemfile\.lock)$)'; then
               mode=full-ci-review-sensitive
-            elif ! git diff --quiet "$checked"..HEAD; then
+            elif ! git diff --quiet "$checked"..HEAD -- . ':(exclude)audit/reviews'; then   # attestation records are not code
               mode=secondmate-attestation-delta
             else
               mode=secondmate-attestation-covered
@@ -422,7 +430,7 @@ jobs:
             --report "$RUNNER_TEMP/checker.md" --prior "$RUNNER_TEMP/prior.json" --supervisor "$RUNNER_TEMP/supervisor.md" \
             --tests "$TEST_STATUS: $TEST_COMMAND" \
             --workflow-run-id "$GITHUB_RUN_ID" --check-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            --checker-verdict "$CHECKER_VERDICT" --notice "$RUNNER_TEMP/context-notice.md" --cursor "$RUNNER_TEMP/context-cursor.json" --waivers "$RUNNER_TEMP/waivers.json" \
+            --checker-verdict "$CHECKER_VERDICT" --notice "$RUNNER_TEMP/context-notice.md" --context-report "$RUNNER_TEMP/context-report.json" --cursor "$RUNNER_TEMP/context-cursor.json" --waivers "$RUNNER_TEMP/waivers.json" \
             --verdict-out "$RUNNER_TEMP/final-verdict.txt" --out "$RUNNER_TEMP/comment.md"
           echo "final_verdict=$(cat "$RUNNER_TEMP/final-verdict.txt")" >> "$GITHUB_OUTPUT"
 

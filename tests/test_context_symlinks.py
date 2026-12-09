@@ -1,108 +1,101 @@
-import json, os, pathlib, subprocess
+import json, pathlib
 import pytest
-from conftest import run
-from test_supervisor_context import att, attdir, build as ctx_build, mkrepo, text, KEY
-from test_mode_step import repo as wrepo, attestation, commit, mode, put, git as wgit   # noqa: F401  (wrepo = the mode-step workspace fixture)
+from conftest import load
+from ctx_helpers import att, build, mkrepo, text, KEY, MARK_FULL
 
+B = load("build-supervisor-context")
 CANARY = "CANARY-OUTSIDE-9f3a7c"
 
 
-def outside(tmp_path, key=KEY):
+def reviews(files): return {f"audit/reviews/{n}": t for n, t in files.items()}
+
+
+def outside(tmp_path):
     o = tmp_path.joinpath("outside"); o.mkdir()
-    f = o.joinpath("secret.json"); f.write_text(att(key, "outside", marker=CANARY)); return o, f
+    f = o.joinpath("secret.json"); f.write_text(att(KEY, "outside", marker=CANARY)); return o, f
 
 
-def scan(tmp_path, repo, base, r, out, notice):
-    blob = "\n".join([r.stdout, r.stderr, text(out), text(notice)])
+def check(tmp_path, repo, base, **kw):
+    r, out, notice = build(tmp_path, repo, base, **kw)
     assert r.returncode == 0, r.stderr
-    assert CANARY not in blob
-    return blob
+    ctx = text(out)
+    assert CANARY not in "\n".join([r.stdout, r.stderr, ctx.split("\n## Current diff")[0], text(notice)])   # (the PR's own diff may show its own files)
+    return r, ctx, text(notice)
 
 
-def test_file_symlink_to_outside_attestation_is_not_read(tmp_path):
-    repo, base = mkrepo(tmp_path, {"f.py": "x\n"}); o, f = outside(tmp_path)
-    attdir(repo, {"real.json": att(KEY, "real", marker="REAL-MARK")}); rv = repo / "audit" / "reviews"
-    (rv / "leak.json").symlink_to(f)
-    r, out, notice = ctx_build(tmp_path, repo, base)
-    blob = scan(tmp_path, repo, base, r, out, notice)
-    assert "skipped_non_regular=1" in r.stdout and "skipped_non_regular=1" in text(notice) and "leak.json" not in blob
-    assert text(out).count("REAL-MARK") == 1 and "attest_full=1" in r.stdout
-
-
-def test_symlink_chain_dir_symlink_fifo_and_inside_alias(tmp_path):
-    repo, base = mkrepo(tmp_path, {"f.py": "x\n"}); o, f = outside(tmp_path)
-    attdir(repo, {"real.json": att(KEY, "real", marker="REAL-MARK")}); rv = repo / "audit" / "reviews"
-    (rv / "l2.json").symlink_to(f); (rv / "l1.json").symlink_to(rv / "l2.json")       # chain, both ends symlinks
-    (rv / "alias.json").symlink_to(rv / "real.json")                                  # symlink pointing INSIDE to another attestation
-    (rv / "relalias.json").symlink_to("real.json")
-    (rv / "d.json").mkdir(); os.mkfifo(rv / "pipe.json")                              # directory + FIFO named *.json (must not block)
-    (rv / "dirlink.json").symlink_to(o, target_is_directory=True)
-    r, out, notice = ctx_build(tmp_path, repo, base)
-    scan(tmp_path, repo, base, r, out, notice)
-    assert "skipped_non_regular=7" in r.stdout and "skipped_non_regular=7" in text(notice)
-    assert text(out).count("REAL-MARK") == 1                                          # the alias never duplicates / replaces the real file
+def test_symlink_entries_in_the_base_tree_are_rejected_and_counted(tmp_path):
+    o, f = outside(tmp_path)
+    inside = reviews({"real.json": att(KEY, "real", marker="REAL-MARK")})
+    base_files = {**inside, "audit/reviews/leak.json": ("symlink", str(f)),                      # absolute link to an outside valid attestation
+                  "audit/reviews/rel.json": ("symlink", "real.json"), "audit/reviews/up.json": ("symlink", "../../../outside/secret.json"),
+                  "audit/reviews/chain.json": ("symlink", "rel.json"),
+                  "audit/reviews/sub.json": ("submodule", "a" * 40),                              # gitlink (mode 160000)
+                  "audit/reviews/tree.json/inner.json": att(KEY, "inner", marker=CANARY),        # a TREE named *.json
+                  "audit/reviews/.hidden.json": "{}", "audit/reviews/bad name.json": "{}"}        # names outside the safe pattern
+    repo, base = mkrepo(tmp_path, {"f.py": "x\n"}, base_files)
+    r, ctx, note = check(tmp_path, repo, base)
+    assert "skipped_non_regular=8" in r.stdout and "skipped_non_regular=8" in note
+    assert ctx.count("REAL-MARK") == 1 and "attest_full=1" in r.stdout          # the regular blob only, once
+    assert "leak.json" not in ctx + note and "sub.json" not in ctx + note       # entries are counted, never named or read
 
 
 @pytest.mark.parametrize("which", ["reviews", "audit"])
-def test_symlinked_audit_directories_are_not_followed(tmp_path, which):
-    repo, base = mkrepo(tmp_path, {"f.py": "x\n"}); o, f = outside(tmp_path)
-    if which == "reviews":
-        repo.joinpath("audit").mkdir(); (repo / "audit" / "reviews").symlink_to(o, target_is_directory=True)
-    else:
-        (o / "reviews").mkdir(); (o / "reviews" / "x.json").write_text(att(KEY, "x", marker=CANARY)); (repo / "audit").symlink_to(o, target_is_directory=True)
-    r, out, notice = ctx_build(tmp_path, repo, base)
-    scan(tmp_path, repo, base, r, out, notice)
-    assert "skipped_non_regular=1" in r.stdout and "attest_full=0" in r.stdout
+def test_symlinked_audit_directories_in_base_are_not_followed(tmp_path, which):
+    if which == "reviews": base_files = {"audit/reviews": ("symlink", "../docs-reviews"), "docs-reviews/x.json": att(KEY, "x", marker=CANARY)}
+    else: base_files = {"audit": ("symlink", "docs-audit"), "docs-audit/reviews/x.json": att(KEY, "x", marker=CANARY)}
+    repo, base = mkrepo(tmp_path, {"f.py": "x\n"}, base_files)
+    r, ctx, note = check(tmp_path, repo, base)
+    assert "skipped_non_regular=1" in r.stdout and "attest_full=0" in r.stdout and MARK_FULL not in ctx
 
 
-def test_hardlink_free_regular_files_still_work(tmp_path):
-    repo, base = mkrepo(tmp_path, {}); attdir(repo, {"a.json": att(KEY, "a", marker="OK-MARK")})
-    r, out, notice = ctx_build(tmp_path, repo, base)
-    assert text(out).count("OK-MARK") == 1 and "skipped_non_regular=0" in r.stdout and text(notice) == ""
+def test_pr_head_only_attestation_is_never_used(tmp_path):
+    base_files = reviews({"base.json": att("OTHR-1", "base", marker="BASE-MARK")})
+    repo, base = mkrepo(tmp_path, {"audit/reviews/pr.json": att(KEY, "pr", marker=CANARY), "f.py": "x\n"}, base_files)
+    (repo / "audit" / "reviews" / "untracked.json").write_text(att(KEY, "untracked", marker=CANARY))     # working tree files are ignored too
+    r, ctx, note = check(tmp_path, repo, base)
+    assert "attest_full=0" in r.stdout and "BASE-MARK" not in ctx and "- base OTHR-1 pass" in ctx and "ctx:attestation:pr]" not in ctx
 
 
-def test_file_count_and_size_limits(tmp_path):
-    B = __import__("conftest").load("build-supervisor-context")
-    repo, base = mkrepo(tmp_path, {}); attdir(repo, {"big.json": att(KEY, "big", size=300 * 1024, marker=CANARY)})
-    r, out, notice = ctx_build(tmp_path, repo, base)
-    assert CANARY not in text(out) and "- INVALID big.json" in text(out) and B.MAX_FILE == 256 * 1024
+def test_pr_cannot_replace_a_base_attestation(tmp_path):
+    repo, base = mkrepo(tmp_path, {"audit/reviews/m.json": att(KEY, "m", marker=CANARY, checked="d" * 40)}, reviews({"m.json": att(KEY, "m", marker=MARK_FULL)}))
+    r, ctx, note = check(tmp_path, repo, base)
+    attest = ctx.split("\n## Current diff")[0]
+    assert attest.count(MARK_FULL) == 1 and "dddddddddddd" not in attest             # the base version, not the PR's rewrite
 
 
-# ---- the real `Select review mode` step must not let a symlinked attestation pick a shortcut mode ----
-
-def test_mode_step_ignores_symlinked_attestations(wrepo, tmp_path):
-    c1 = commit(wrepo, "src/a.py"); valid = attestation(c1)
-    o = tmp_path / "outside"; o.mkdir(); (o / "att.json").write_text(json.dumps(valid))
-    rv = wrepo / "audit" / "reviews"; rv.mkdir(parents=True)
-    (rv / "a.json").symlink_to(o / "att.json")                                        # file symlink to a valid, key-matching outside attestation
-    assert mode(wrepo) == {"value": "full-ci-review", "checked_sha": ""}
-    (rv / "b.json").symlink_to(rv / "c.json"); (rv / "c.json").symlink_to(o / "att.json")   # chain
-    assert mode(wrepo)["value"] == "full-ci-review"
-    commit(wrepo, "docs/att.json", json.dumps(valid))
-    (rv / "d.json").symlink_to(wrepo / "docs" / "att.json")                           # symlink pointing inside the repo at a valid attestation
-    assert mode(wrepo, prior="2")["value"] == "incremental-ci-review"
+def test_oversize_and_file_count_limits(tmp_path, monkeypatch):
+    repo, base = mkrepo(tmp_path, {"f.py": "x\n"}, reviews({"big.json": att(KEY, "big", size=300 * 1024, marker=CANARY), "ok.json": att("OTHR-1", "ok")}))
+    r, ctx, note = check(tmp_path, repo, base)
+    assert "- INVALID big.json" in ctx and "- ok OTHR-1 pass" in ctx and B.MAX_FILE == 256 * 1024
+    repo2, base2 = mkrepo(tmp_path, {}, reviews({f"o{i}.json": att(f"OTHR-{i}", f"t{i}") for i in range(5)}), name="r2")
+    monkeypatch.setattr(B, "MAX_FILES", 3)
+    items, skipped, beyond = B.base_attestations(repo2, base2, KEY)
+    assert len(items) == 3 and beyond == 2 and skipped == 0
 
 
-def test_mode_step_ignores_symlinked_directories(wrepo, tmp_path):
-    c1 = commit(wrepo, "src/a.py"); o = tmp_path / "outside" / "reviews"; o.mkdir(parents=True); (o / "a.json").write_text(json.dumps(attestation(c1)))
-    wrepo.joinpath("audit").mkdir(); wrepo.joinpath("audit", "reviews").symlink_to(o, target_is_directory=True)
-    assert mode(wrepo)["value"] == "full-ci-review"
-    wrepo.joinpath("audit", "reviews").unlink(); wrepo.joinpath("audit").rmdir()
-    wrepo.joinpath("audit").symlink_to(tmp_path / "outside", target_is_directory=True)
-    assert mode(wrepo)["value"] == "full-ci-review"
+def test_regular_attestation_next_to_symlink_still_used(tmp_path):
+    o, f = outside(tmp_path)
+    repo, base = mkrepo(tmp_path, {}, {**reviews({"a.json": att(KEY, "a", marker="OK-MARK")}), "audit/reviews/z.json": ("symlink", str(f))})
+    r, ctx, note = check(tmp_path, repo, base)
+    assert ctx.count("OK-MARK") == 1 and "skipped_non_regular=1" in r.stdout
 
 
-def test_mode_step_regular_attestation_still_works_next_to_a_symlink(wrepo, tmp_path):
-    c1 = commit(wrepo, "src/a.py"); o = tmp_path / "o.json"; o.write_text("{}")
-    put(wrepo, attestation(c1), name="z-real.json"); (wrepo / "audit" / "reviews" / "a-link.json").symlink_to(o)
-    assert mode(wrepo)["value"] == "secondmate-attestation-covered"
+def test_no_audit_dir_in_base_is_fine(tmp_path):
+    repo, base = mkrepo(tmp_path, {"f.py": "x\n"})
+    r, ctx, note = check(tmp_path, repo, base)
+    assert "attest_full=0" in r.stdout and "skipped_non_regular=0" in r.stdout and note == ""
 
 
-def test_read_regular_rejects_paths_resolving_outside_the_root(tmp_path):
-    B = __import__("conftest").load("build-supervisor-context")
-    real, other = tmp_path.joinpath("real"), tmp_path.joinpath("other"); real.mkdir(); other.mkdir()
-    other.joinpath("x.json").write_text("{}"); real.joinpath("x.json").write_text("{}")
-    assert B.read_regular(str(real.joinpath("x.json")), os.path.realpath(real)) == b"{}"
-    assert B.read_regular(str(real.joinpath("x.json")), os.path.realpath(other)) is None     # regular file, but not inside the expected root
-    link = tmp_path.joinpath("linkdir"); link.symlink_to(other, target_is_directory=True)
-    assert B.read_regular(str(link.joinpath("x.json")), os.path.realpath(real)) is None      # reached through a symlinked parent directory
+def test_symlink_whose_target_text_is_valid_attestation_json_is_still_rejected(tmp_path):
+    """A symlink blob stores its TARGET STRING; a target that happens to be valid JSON must not be parsed as an attestation."""
+    compact = json.dumps(json.loads(att(KEY, "sneaky", size=0, marker=CANARY)), separators=(",", ":"))
+    assert "/" not in compact
+    repo, base = mkrepo(tmp_path, {"f.py": "x\n"}, {"audit/reviews/sneaky.json": ("symlink", compact), **reviews({"ok.json": att("OTHR-1", "ok")})})
+    r, ctx, note = check(tmp_path, repo, base)
+    assert "skipped_non_regular=1" in r.stdout and "attest_full=0" in r.stdout and "sneaky" not in ctx
+
+
+def test_regular_blobs_with_unsafe_names_are_rejected(tmp_path):
+    repo, base = mkrepo(tmp_path, {"f.py": "x\n"}, {f"audit/reviews/{n}": att(KEY, "bad", marker=CANARY) for n in (".hidden.json", "a b.json", "-x.json", "semi;colon.json")})
+    r, ctx, note = check(tmp_path, repo, base)
+    assert "skipped_non_regular=4" in r.stdout and "attest_full=0" in r.stdout
