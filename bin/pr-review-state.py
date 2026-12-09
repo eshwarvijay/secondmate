@@ -205,7 +205,10 @@ def render(args):
              "reviewed_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
     if cursor is not None: state["context_cursor"] = cursor
     supervisor = neut(pathlib.Path(args.supervisor).read_text(encoding="utf-8").strip()) if args.supervisor else ""
-    body = f"## Secondmate Review v{version} — {args.jira_key}\n\n**Status:** {status}  \n**Mode:** {args.mode}  \n**Reviewed SHA:** `{args.head_sha[:12]}` · **Base:** `{args.base_sha[:12]}`  \n**Prior review:** {prior_link}  \n**Tests:** {args.tests}  \n**Check:** {args.check_url}\n\n{gate}### Prior-finding resolution\n{resolution}\n\n### Findings in this review\n{listed}\n\n**Diagnostic:** {neut(envelope.get('diagnostic', '')) or 'None.'}\n\n{supervisor}\n\n<!-- secondmate-review-state:v1\n{state_json(state)}\n-->\n"
+    try: notice = neut(pathlib.Path(args.notice).read_text(encoding="utf-8", errors="replace").strip()) if args.notice else ""
+    except OSError: notice = ""
+    notice = f"### Context notice\n{notice}\n\n" if notice else ""
+    body = f"## Secondmate Review v{version} — {args.jira_key}\n\n**Status:** {status}  \n**Mode:** {args.mode}  \n**Reviewed SHA:** `{args.head_sha[:12]}` · **Base:** `{args.base_sha[:12]}`  \n**Prior review:** {prior_link}  \n**Tests:** {args.tests}  \n**Check:** {args.check_url}\n\n{gate}### Prior-finding resolution\n{resolution}\n\n### Findings in this review\n{listed}\n\n{notice}**Diagnostic:** {neut(envelope.get('diagnostic', '')) or 'None.'}\n\n{supervisor}\n\n<!-- secondmate-review-state:v1\n{state_json(state)}\n-->\n"
     pathlib.Path(args.out).write_text(body, encoding="utf-8")
     if args.verdict_out: pathlib.Path(args.verdict_out).write_text(effective + "\n", encoding="utf-8")
 
@@ -217,7 +220,7 @@ def main(argv):
     r = sub.add_parser("render")
     for n in ("repository", "head_sha", "base_sha", "jira_key", "mode", "report", "check_url", "out"): r.add_argument("--" + n.replace("_", "-"), required=True)
     r.add_argument("--pr", type=int, required=True); r.add_argument("--prior"); r.add_argument("--supervisor"); r.add_argument("--tests", default="not configured"); r.add_argument("--workflow-run-id", default="")
-    r.add_argument("--checker-verdict", required=True, help="strict verdict.py result: pass|fail|error (anything else = error)"); r.add_argument("--cursor"); r.add_argument("--waivers"); r.add_argument("--verdict-out")
+    r.add_argument("--notice"); r.add_argument("--checker-verdict", required=True, help="strict verdict.py result: pass|fail|error (anything else = error)"); r.add_argument("--cursor"); r.add_argument("--waivers"); r.add_argument("--verdict-out")
     m = sub.add_parser("prior-md"); m.add_argument("--prior", required=True); m.add_argument("--out", required=True); m.add_argument("--waivers")
     h = sub.add_parser("history")
     for n in ("comments", "repository", "trusted_login", "out"): h.add_argument("--" + n.replace("_", "-"), required=True)

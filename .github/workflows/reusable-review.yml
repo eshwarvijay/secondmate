@@ -344,6 +344,7 @@ jobs:
           AWS_REGION: ${{ inputs.aws-region }}
           PONYTAIL_VERSION: ${{ inputs.ponytail-version }}
           TEST_STATUS: ${{ steps.tests.outputs.status }}
+          JIRA_KEY: ${{ steps.context.outputs.jira_key }}
           REVIEW_MODE: ${{ steps.mode.outputs.value }}
           REVIEW_BASE_SHA: ${{ steps.context.outputs.base_sha }}
           ATTESTED_SHA: ${{ steps.mode.outputs.checked_sha }}
@@ -419,7 +420,7 @@ jobs:
             --report "$RUNNER_TEMP/checker.md" --prior "$RUNNER_TEMP/prior.json" --supervisor "$RUNNER_TEMP/supervisor.md" \
             --tests "$TEST_STATUS: $TEST_COMMAND" \
             --workflow-run-id "$GITHUB_RUN_ID" --check-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            --checker-verdict "$CHECKER_VERDICT" --cursor "$RUNNER_TEMP/context-cursor.json" --waivers "$RUNNER_TEMP/waivers.json" \
+            --checker-verdict "$CHECKER_VERDICT" --notice "$RUNNER_TEMP/context-notice.md" --cursor "$RUNNER_TEMP/context-cursor.json" --waivers "$RUNNER_TEMP/waivers.json" \
             --verdict-out "$RUNNER_TEMP/final-verdict.txt" --out "$RUNNER_TEMP/comment.md"
           echo "final_verdict=$(cat "$RUNNER_TEMP/final-verdict.txt")" >> "$GITHUB_OUTPUT"
 
