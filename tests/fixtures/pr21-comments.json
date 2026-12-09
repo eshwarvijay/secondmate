@@ -1,0 +1,86 @@
+[
+  {
+    "id": 7526701799,
+    "html_url": "https://github.com/example-org/example-repo/pull/21#issuecomment-7526701799",
+    "user": {
+      "login": "github-actions[bot]",
+      "type": "Bot"
+    },
+    "author_association": "NONE",
+    "created_at": "2026-12-08T18:22:30Z",
+    "updated_at": "2026-12-08T18:22:30Z",
+    "body": "## Secondmate Review v1 \u2014 PROJ-123\n\n**Status:** \u274c Needs changes  \n**Mode:** full-ci-review  \n**Reviewed SHA:** `4ef9e0220213` \u00b7 **Base:** `d50a923f4fbf`  \n**Prior review:** none  \n**Tests:** pass: pytest  \n**Check:** https://github.com/example-org/example-repo/actions/runs/1000\n\n### Prior-finding resolution\n- No prior findings to resolve.\n\n### Findings in this review\n- `F-8c0049bf6cd1` \u2014 src/module_1.py:10 Example finding 1\n- `F-4c78a0762d6e` \u2014 src/module_2.py:20 Example finding 2\n- `F-83824dd920d4` \u2014 src/module_3.py:30 Example finding 3\n- `F-1a7e8b0c67e7` \u2014 src/module_4.py:40 Example finding 4\n\n**Diagnostic:** None.\n\n### Supervisor decision \u2014 Ponytail\n\nAnonymised summary.\n\n<!-- secondmate-review-state:v1\n{\"schema_version\":1,\"repository\":\"example-org/example-repo\",\"pr_number\":21,\"review_version\":1,\"parent_comment_id\":null,\"head_sha\":\"4ef9e0220213ccd4be601024927aa2837626fe5c\",\"base_sha\":\"d50a923f4fbf720e4c23a199a2369436a538d0a0\",\"jira_key\":\"PROJ-123\",\"mode\":\"full-ci-review\",\"verdict\":\"fail\",\"open_findings\":[{\"id\":\"F-8c0049bf6cd1\",\"text\":\"src/module_1.py:10 Example finding 1\"},{\"id\":\"F-4c78a0762d6e\",\"text\":\"src/module_2.py:20 Example finding 2\"},{\"id\":\"F-83824dd920d4\",\"text\":\"src/module_3.py:30 Example finding 3\"},{\"id\":\"F-1a7e8b0c67e7\",\"text\":\"src/module_4.py:40 Example finding 4\"}],\"resolved_finding_ids\":[],\"still_open_finding_ids\":[],\"superseded_finding_ids\":[],\"new_finding_ids\":[\"F-1a7e8b0c67e7\",\"F-4c78a0762d6e\",\"F-83824dd920d4\",\"F-8c0049bf6cd1\"],\"lens_coverage\":{\"qa/coverage\":true,\"redteam/injection\":true,\"redteam/llm\":true,\"reverse-engineer/dataflow\":true,\"reverse-engineer/intent-vs-impl\":true},\"tests\":\"pass: pytest\",\"workflow_run_id\":\"1000\",\"findings_truncated\":false,\"reviewed_at\":\"2026-12-08T18:22:30Z\"}\n-->\n"
+  },
+  {
+    "id": 7527764514,
+    "html_url": "https://github.com/example-org/example-repo/pull/21#issuecomment-7527764514",
+    "user": {
+      "login": "github-actions[bot]",
+      "type": "Bot"
+    },
+    "author_association": "NONE",
+    "created_at": "2026-12-08T18:59:23Z",
+    "updated_at": "2026-12-08T18:59:23Z",
+    "body": "## Secondmate Review v1 \u2014 PROJ-123\n\n**Status:** \u274c Needs changes  \n**Mode:** full-ci-review  \n**Reviewed SHA:** `0f65c79645e8` \u00b7 **Base:** `4a79fcc06a43`  \n**Prior review:** none  \n**Tests:** pass: pytest  \n**Check:** https://github.com/example-org/example-repo/actions/runs/1004\n\n### Prior-finding resolution\n- No prior findings to resolve.\n\n### Findings in this review\n- `F-a0fef9ed0a19` \u2014 src/module_1.py:10 Example finding 1\n- `F-7d974f109031` \u2014 src/module_2.py:20 Example finding 2\n- `F-15114e8acef1` \u2014 src/module_3.py:30 Example finding 3\n- `F-ffa991d333d2` \u2014 src/module_4.py:40 Example finding 4\n- `F-b0703689dc35` \u2014 src/module_5.py:50 Example finding 5\n- `F-34e7167b92aa` \u2014 src/module_6.py:60 Example finding 6\n- `F-b6f8c3a48076` \u2014 src/module_7.py:70 Example finding 7\n- `F-e8b32f834c11` \u2014 src/module_8.py:80 Example finding 8\n\n**Diagnostic:** None.\n\n### Supervisor decision \u2014 Ponytail\n\nAnonymised summary.\n\n<!-- secondmate-review-state:v1\n{\"schema_version\":1,\"repository\":\"example-org/example-repo\",\"pr_number\":21,\"review_version\":1,\"parent_comment_id\":null,\"head_sha\":\"0f65c79645e836df9764dea4abc5e06d04d51f63\",\"base_sha\":\"4a79fcc06a437a75266ab154055b129ef35a0369\",\"jira_key\":\"PROJ-123\",\"mode\":\"full-ci-review\",\"verdict\":\"fail\",\"open_findings\":[{\"id\":\"F-a0fef9ed0a19\",\"text\":\"src/module_1.py:10 Example finding 1\"},{\"id\":\"F-7d974f109031\",\"text\":\"src/module_2.py:20 Example finding 2\"},{\"id\":\"F-15114e8acef1\",\"text\":\"src/module_3.py:30 Example finding 3\"},{\"id\":\"F-ffa991d333d2\",\"text\":\"src/module_4.py:40 Example finding 4\"},{\"id\":\"F-b0703689dc35\",\"text\":\"src/module_5.py:50 Example finding 5\"},{\"id\":\"F-34e7167b92aa\",\"text\":\"src/module_6.py:60 Example finding 6\"},{\"id\":\"F-b6f8c3a48076\",\"text\":\"src/module_7.py:70 Example finding 7\"},{\"id\":\"F-e8b32f834c11\",\"text\":\"src/module_8.py:80 Example finding 8\"}],\"resolved_finding_ids\":[],\"still_open_finding_ids\":[],\"superseded_finding_ids\":[],\"new_finding_ids\":[\"F-15114e8acef1\",\"F-34e7167b92aa\",\"F-7d974f109031\",\"F-a0fef9ed0a19\",\"F-b0703689dc35\",\"F-b6f8c3a48076\",\"F-e8b32f834c11\",\"F-ffa991d333d2\"],\"lens_coverage\":{\"qa/coverage\":true,\"redteam/access-control\":true,\"redteam/injection\":true,\"redteam/llm\":true,\"research/groundedness\":true,\"reverse-engineer/dataflow\":true,\"reverse-engineer/intent-vs-impl\":true},\"tests\":\"pass: pytest\",\"workflow_run_id\":\"1004\",\"findings_truncated\":false,\"reviewed_at\":\"2026-12-08T18:59:22Z\"}\n-->\n"
+  },
+  {
+    "id": 7528167068,
+    "html_url": "https://github.com/example-org/example-repo/pull/21#issuecomment-7528167068",
+    "user": {
+      "login": "github-actions[bot]",
+      "type": "Bot"
+    },
+    "author_association": "NONE",
+    "created_at": "2026-12-08T19:13:26Z",
+    "updated_at": "2026-12-08T19:13:26Z",
+    "body": "## Secondmate Review v1 \u2014 PROJ-123\n\n**Status:** \u274c Needs changes  \n**Mode:** full-ci-review  \n**Reviewed SHA:** `800aacfdc769` \u00b7 **Base:** `4a79fcc06a43`  \n**Prior review:** none  \n**Tests:** pass: pytest  \n**Check:** https://github.com/example-org/example-repo/actions/runs/1012\n\n### Prior-finding resolution\n- No prior findings to resolve.\n\n### Findings in this review\n- `F-ac9ed0481a5c` \u2014 src/module_1.py:10 Example finding 1\n- `F-bfff5065d9e1` \u2014 src/module_2.py:20 Example finding 2\n- `F-3a047b1c98f3` \u2014 src/module_3.py:30 Example finding 3\n- `F-8b3314bc7f7b` \u2014 src/module_4.py:40 Example finding 4\n- `F-89e4761a0431` \u2014 src/module_5.py:50 Example finding 5\n- `F-b18e7f5f72a4` \u2014 src/module_6.py:60 Example finding 6\n\n**Diagnostic:** None.\n\n### Supervisor decision \u2014 Ponytail\n\nAnonymised summary.\n\n<!-- secondmate-review-state:v1\n{\"schema_version\":1,\"repository\":\"example-org/example-repo\",\"pr_number\":21,\"review_version\":1,\"parent_comment_id\":null,\"head_sha\":\"800aacfdc769b31fba654c48e845c9ab4d0dfe85\",\"base_sha\":\"4a79fcc06a437a75266ab154055b129ef35a0369\",\"jira_key\":\"PROJ-123\",\"mode\":\"full-ci-review\",\"verdict\":\"fail\",\"open_findings\":[{\"id\":\"F-ac9ed0481a5c\",\"text\":\"src/module_1.py:10 Example finding 1\"},{\"id\":\"F-bfff5065d9e1\",\"text\":\"src/module_2.py:20 Example finding 2\"},{\"id\":\"F-3a047b1c98f3\",\"text\":\"src/module_3.py:30 Example finding 3\"},{\"id\":\"F-8b3314bc7f7b\",\"text\":\"src/module_4.py:40 Example finding 4\"},{\"id\":\"F-89e4761a0431\",\"text\":\"src/module_5.py:50 Example finding 5\"},{\"id\":\"F-b18e7f5f72a4\",\"text\":\"src/module_6.py:60 Example finding 6\"}],\"resolved_finding_ids\":[],\"still_open_finding_ids\":[],\"superseded_finding_ids\":[],\"new_finding_ids\":[\"F-3a047b1c98f3\",\"F-89e4761a0431\",\"F-8b3314bc7f7b\",\"F-ac9ed0481a5c\",\"F-b18e7f5f72a4\",\"F-bfff5065d9e1\"],\"lens_coverage\":{\"qa/coverage\":true,\"redteam/access-control\":true,\"redteam/injection\":true,\"redteam/llm\":true,\"research/groundedness\":true,\"reverse-engineer/dataflow\":true,\"reverse-engineer/intent-vs-impl\":true},\"tests\":\"pass: pytest\",\"workflow_run_id\":\"1012\",\"findings_truncated\":false,\"reviewed_at\":\"2026-12-08T19:13:24Z\"}\n-->\n"
+  },
+  {
+    "id": 7545597674,
+    "html_url": "https://github.com/example-org/example-repo/pull/21#issuecomment-7545597674",
+    "user": {
+      "login": "maintainer-user",
+      "type": "User"
+    },
+    "author_association": "MEMBER",
+    "created_at": "2026-12-09T08:50:27Z",
+    "updated_at": "2026-12-09T08:50:27Z",
+    "body": "Known limit noted by a maintainer: re-review claims depend on server-side state. (anonymised placeholder text)"
+  },
+  {
+    "id": 7555329815,
+    "html_url": "https://github.com/example-org/example-repo/pull/21#issuecomment-7555329815",
+    "user": {
+      "login": "github-actions[bot]",
+      "type": "Bot"
+    },
+    "author_association": "NONE",
+    "created_at": "2026-12-09T15:02:24Z",
+    "updated_at": "2026-12-09T15:02:24Z",
+    "body": "## Secondmate Review v1 \u2014 PROJ-123\n\n**Status:** \u274c Needs changes  \n**Mode:** full-ci-review  \n**Reviewed SHA:** `ec3f5c29f025` \u00b7 **Base:** `c10488300817`  \n**Prior review:** none  \n**Tests:** pass: pytest  \n**Check:** https://github.com/example-org/example-repo/actions/runs/1018\n\n### Prior-finding resolution\n- No prior findings to resolve.\n\n### Findings in this review\n- `F-08be7b064598` \u2014 src/module_1.py:10 Example finding 1\n- `F-9b76934d164b` \u2014 src/module_2.py:20 Example finding 2\n\n**Diagnostic:** None.\n\n### Supervisor decision \u2014 Ponytail\n\nAnonymised summary.\n\n<!-- secondmate-review-state:v1\n{\"schema_version\":1,\"repository\":\"example-org/example-repo\",\"pr_number\":21,\"review_version\":1,\"parent_comment_id\":null,\"head_sha\":\"ec3f5c29f0257fdd568691da9cb38b1db1f47729\",\"base_sha\":\"c104883008174f20496c3a86eeb41207dcde556b\",\"jira_key\":\"PROJ-123\",\"mode\":\"full-ci-review\",\"verdict\":\"fail\",\"open_findings\":[{\"id\":\"F-08be7b064598\",\"text\":\"src/module_1.py:10 Example finding 1\"},{\"id\":\"F-9b76934d164b\",\"text\":\"src/module_2.py:20 Example finding 2\"}],\"resolved_finding_ids\":[],\"still_open_finding_ids\":[],\"superseded_finding_ids\":[],\"new_finding_ids\":[\"F-08be7b064598\",\"F-9b76934d164b\"],\"lens_coverage\":{\"qa/coverage\":true,\"redteam/access-control\":true,\"redteam/injection\":true,\"redteam/llm\":true,\"research/groundedness\":true,\"reverse-engineer/dataflow\":true,\"reverse-engineer/intent-vs-impl\":true},\"tests\":\"pass: pytest\",\"workflow_run_id\":\"1018\",\"findings_truncated\":false,\"reviewed_at\":\"2026-12-09T15:02:23Z\"}\n-->\n"
+  },
+  {
+    "id": 7555939122,
+    "html_url": "https://github.com/example-org/example-repo/pull/21#issuecomment-7555939122",
+    "user": {
+      "login": "github-actions[bot]",
+      "type": "Bot"
+    },
+    "author_association": "NONE",
+    "created_at": "2026-12-09T15:21:08Z",
+    "updated_at": "2026-12-09T15:21:08Z",
+    "body": "## Secondmate Review v1 \u2014 PROJ-123\n\n**Status:** \u274c Needs changes  \n**Mode:** full-ci-review  \n**Reviewed SHA:** `f295e18b1715` \u00b7 **Base:** `b797013247e2`  \n**Prior review:** none  \n**Tests:** pass: pytest  \n**Check:** https://github.com/example-org/example-repo/actions/runs/1020\n\n### Prior-finding resolution\n- No prior findings to resolve.\n\n### Findings in this review\n- `F-32be7f1a7d9c` \u2014 src/module_1.py:10 Example finding 1\n- `F-cd0451534088` \u2014 src/module_2.py:20 Example finding 2\n- `F-f7f9441922a7` \u2014 src/module_3.py:30 Example finding 3\n\n**Diagnostic:** None.\n\n### Supervisor decision \u2014 Ponytail\n\nAnonymised summary.\n\n<!-- secondmate-review-state:v1\n{\"schema_version\":1,\"repository\":\"example-org/example-repo\",\"pr_number\":21,\"review_version\":1,\"parent_comment_id\":null,\"head_sha\":\"f295e18b1715c7692c573d2cc824ba5e161b0358\",\"base_sha\":\"b797013247e26def4ecc603bf69f5990837636a3\",\"jira_key\":\"PROJ-123\",\"mode\":\"full-ci-review\",\"verdict\":\"fail\",\"open_findings\":[{\"id\":\"F-32be7f1a7d9c\",\"text\":\"src/module_1.py:10 Example finding 1\"},{\"id\":\"F-cd0451534088\",\"text\":\"src/module_2.py:20 Example finding 2\"},{\"id\":\"F-f7f9441922a7\",\"text\":\"src/module_3.py:30 Example finding 3\"}],\"resolved_finding_ids\":[],\"still_open_finding_ids\":[],\"superseded_finding_ids\":[],\"new_finding_ids\":[\"F-32be7f1a7d9c\",\"F-cd0451534088\",\"F-f7f9441922a7\"],\"lens_coverage\":{\"qa/coverage\":true,\"redteam/access-control\":true,\"redteam/injection\":true,\"redteam/llm\":true,\"research/groundedness\":true,\"reverse-engineer/dataflow\":true,\"reverse-engineer/intent-vs-impl\":true},\"tests\":\"pass: pytest\",\"workflow_run_id\":\"1020\",\"findings_truncated\":false,\"reviewed_at\":\"2026-12-09T15:21:08Z\"}\n-->\n"
+  },
+  {
+    "id": 7556357844,
+    "html_url": "https://github.com/example-org/example-repo/pull/21#issuecomment-7556357844",
+    "user": {
+      "login": "github-actions[bot]",
+      "type": "Bot"
+    },
+    "author_association": "NONE",
+    "created_at": "2026-12-09T15:33:58Z",
+    "updated_at": "2026-12-09T15:33:58Z",
+    "body": "## Secondmate Review v1 \u2014 PROJ-123\n\n**Status:** \u274c Needs changes  \n**Mode:** full-ci-review  \n**Reviewed SHA:** `a0946f0e5e5c` \u00b7 **Base:** `b797013247e2`  \n**Prior review:** none  \n**Tests:** pass: pytest  \n**Check:** https://github.com/example-org/example-repo/actions/runs/1023\n\n### Prior-finding resolution\n- No prior findings to resolve.\n\n### Findings in this review\n- `F-24fe0d80316e` \u2014 src/module_1.py:10 Example finding 1\n- `F-b54630765315` \u2014 src/module_2.py:20 Example finding 2\n- `F-fdf2e5db3704` \u2014 src/module_3.py:30 Example finding 3\n\n**Diagnostic:** None.\n\n### Supervisor decision \u2014 Ponytail\n\nAnonymised summary.\n\n<!-- secondmate-review-state:v1\n{\"schema_version\":1,\"repository\":\"example-org/example-repo\",\"pr_number\":21,\"review_version\":1,\"parent_comment_id\":null,\"head_sha\":\"a0946f0e5e5c981757bf9f9fa4ffc562f80d1b5d\",\"base_sha\":\"b797013247e26def4ecc603bf69f5990837636a3\",\"jira_key\":\"PROJ-123\",\"mode\":\"full-ci-review\",\"verdict\":\"fail\",\"open_findings\":[{\"id\":\"F-24fe0d80316e\",\"text\":\"src/module_1.py:10 Example finding 1\"},{\"id\":\"F-b54630765315\",\"text\":\"src/module_2.py:20 Example finding 2\"},{\"id\":\"F-fdf2e5db3704\",\"text\":\"src/module_3.py:30 Example finding 3\"}],\"resolved_finding_ids\":[],\"still_open_finding_ids\":[],\"superseded_finding_ids\":[],\"new_finding_ids\":[\"F-24fe0d80316e\",\"F-b54630765315\",\"F-fdf2e5db3704\"],\"lens_coverage\":{\"qa/coverage\":true,\"redteam/access-control\":true,\"redteam/injection\":true,\"redteam/llm\":true,\"research/groundedness\":true,\"reverse-engineer/dataflow\":true,\"reverse-engineer/intent-vs-impl\":true},\"tests\":\"pass: pytest\",\"workflow_run_id\":\"1023\",\"findings_truncated\":false,\"reviewed_at\":\"2026-12-09T15:33:57Z\"}\n-->\n"
+  }
+]
