@@ -23,9 +23,13 @@ def title(text):
     return text if len(text) <= 120 else text[:119] + "…"
 
 def is_pass(state):
+    """Defensive re-check of the gate: a recorded non-pass final_verdict, or any open finding without a recorded waiver, is never a pass."""
+    if state.get("final_verdict", "pass") != "pass": return False
     if state.get("verdict") == "pass": return True
     waived = state.get("waived_findings") if "waived_findings" in state else state.get("waivers")
-    return state.get("verdict") == "fail" and not state.get("open_findings") and bool(waived)
+    covered = {w.get("finding_id", w.get("id")) for w in state.get("waivers", []) if isinstance(w, dict)}
+    return (state.get("verdict") == "fail" and bool(waived) and
+            all(isinstance(f, dict) and f.get("id") in covered for f in state.get("open_findings", [])))
 
 def summarize(history):
     first, texts = {}, {}
@@ -158,7 +162,7 @@ def main(argv):
         if a.cmd == "selfcheck": selfcheck()
         elif a.cmd == "render": return cmd_render(a)
         else: post(json.loads(pathlib.Path(a.body_adf).read_text(encoding="utf-8")), a.jira_key, a.pr, a.head_sha)
-    except (OSError, ValueError, RuntimeError, AssertionError) as exc:
+    except (OSError, ValueError, RuntimeError, AssertionError, TypeError, KeyError, AttributeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr); return 2
     return 0
 if __name__ == "__main__": sys.exit(main(sys.argv[1:]))

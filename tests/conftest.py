@@ -33,10 +33,13 @@ def report(tmp, verdict="fail", findings=(), **extra):
     return p
 
 
-def render(tmp, rep, *extra, head="a" * 40, name="comment.md"):
+def render(tmp, rep, *extra, head="a" * 40, name="comment.md", strict=None):
     out = pathlib.Path(tmp).joinpath(name)
+    if strict is None:   # default: a strict verdict.py result that agrees with the envelope
+        v = json.loads(pathlib.Path(rep).read_text().split("```json")[-1].split("```")[0])["verdict"]
+        strict = v if v in ("pass", "fail") else "error"
     r = run("pr-review-state.py", "render", "--repository", "o/r", "--pr", 5, "--head-sha", head, "--base-sha", "b" * 40,
-            "--jira-key", "PROJ-1", "--mode", "full-ci-review", "--report", rep, "--check-url", "http://x", "--out", out, *extra)
+            "--jira-key", "PROJ-1", "--mode", "full-ci-review", "--report", rep, "--check-url", "http://x", "--checker-verdict", strict, "--out", out, *extra)
     assert r.returncode == 0, r.stderr
     return out
 

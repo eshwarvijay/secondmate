@@ -66,3 +66,20 @@ def test_pagination_uses_next_link_helper():
 def test_run_script_uses_prior_md_and_review_context():
     sh = ROOT.joinpath("bin", "run-supervised-review.sh").read_text()
     assert "prior-md" in sh and "review-context.md" in sh and "jq -r 'if (.review_version" not in sh
+
+
+def test_no_step_condition_references_secrets_or_credentials():
+    # GitHub forbids the secrets context in `if:`; credentials live only in the posting step's env/run.
+    for s in STEPS:
+        cond = str(s.get("if", ""))
+        assert "secrets." not in cond and not any(c in cond for c in CRED), (s.get("name"), cond)
+    post = STEPS[idx("Post pass comment to Jira")]
+    assert all(c in yaml.safe_dump(post["env"]) for c in CRED)
+    assert "Jira pass comment skipped (missing comment credentials)" in post["run"]
+    assert not any("Note skipped" in s.get("name", "") for s in STEPS)
+
+
+def test_render_receives_strict_checker_verdict():
+    r = STEPS[idx("Render append-only review comment")]
+    assert r["env"]["CHECKER_VERDICT"] == "${{ steps.checker.outputs.verdict }}"
+    assert '--checker-verdict "$CHECKER_VERDICT"' in r["run"]

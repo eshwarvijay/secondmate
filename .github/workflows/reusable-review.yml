@@ -409,6 +409,7 @@ jobs:
           REVIEW_MODE: ${{ steps.mode.outputs.value }}
           TEST_STATUS: ${{ steps.tests.outputs.status }}
           TEST_COMMAND: ${{ inputs.test-command }}
+          CHECKER_VERDICT: ${{ steps.checker.outputs.verdict }}
         run: |
           set -euo pipefail
           python3 .secondmate-tools/bin/pr-review-state.py render \
@@ -418,7 +419,7 @@ jobs:
             --report "$RUNNER_TEMP/checker.md" --prior "$RUNNER_TEMP/prior.json" --supervisor "$RUNNER_TEMP/supervisor.md" \
             --tests "$TEST_STATUS: $TEST_COMMAND" \
             --workflow-run-id "$GITHUB_RUN_ID" --check-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            --cursor "$RUNNER_TEMP/context-cursor.json" --waivers "$RUNNER_TEMP/waivers.json" \
+            --checker-verdict "$CHECKER_VERDICT" --cursor "$RUNNER_TEMP/context-cursor.json" --waivers "$RUNNER_TEMP/waivers.json" \
             --verdict-out "$RUNNER_TEMP/final-verdict.txt" --out "$RUNNER_TEMP/comment.md"
           echo "final_verdict=$(cat "$RUNNER_TEMP/final-verdict.txt")" >> "$GITHUB_OUTPUT"
 
@@ -450,7 +451,8 @@ jobs:
 
       - name: Post pass comment to Jira
         id: jira_pass
-        if: steps.render.outputs.final_verdict == 'pass' && steps.tests.outputs.status == 'pass' && github.event.pull_request.head.repo.full_name == github.repository && (inputs.jira-comment-api-token-secret != '' || secrets.JIRA_COMMENT_API_TOKEN != '')
+        # Credentials are deliberately NOT tested in this `if:` (GitHub forbids the secrets context there): the script below skips with a ::notice:: when they are absent.
+        if: steps.render.outputs.final_verdict == 'pass' && steps.tests.outputs.status == 'pass' && github.event.pull_request.head.repo.full_name == github.repository
         continue-on-error: true
         # The ONLY step that sees the Jira comment credentials: every earlier step runs PR-controlled test code.
         env:
@@ -496,10 +498,6 @@ jobs:
           JIRA_BASE_URL="${JIRA_BASE_URL_SECRET:-$JIRA_BASE_URL_INPUT}" JIRA_COMMENT_EMAIL="$email" JIRA_COMMENT_API_TOKEN="$token" \
             python3 .secondmate-tools/bin/jira-pass-comment.py post --body-adf "$RUNNER_TEMP/jira-pass.json" \
             --jira-key "$JIRA_KEY" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA"
-
-      - name: Note skipped Jira pass comment
-        if: steps.render.outputs.final_verdict == 'pass' && steps.jira_pass.outcome == 'skipped'
-        run: echo '::notice::Jira pass comment skipped (missing comment credentials, or not configured)'
 
       - name: Enforce review result
         run: |

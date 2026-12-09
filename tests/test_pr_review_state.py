@@ -27,7 +27,7 @@ def test_select_relation_ancestor_and_rewritten(tmp_path):
     g("init", "-q"); repo.joinpath("f").write_text("1"); g("add", "f"); g("commit", "-qm", "1"); old = g("rev-parse", "HEAD")
     repo.joinpath("f").write_text("2"); g("commit", "-qam", "2"); new = g("rev-parse", "HEAD")
     g("checkout", "-q", "-b", "alt", old); repo.joinpath("f").write_text("3"); g("commit", "-qam", "3"); alt = g("rev-parse", "HEAD")
-    st = lambda sha: {"schema_version": 1, "repository": "o/r", "pr_number": 5, "review_version": 1, "head_sha": sha, "open_findings": []}
+    st = lambda sha: {"schema_version": 1, "repository": "o/r", "pr_number": 5, "review_version": 1, "head_sha": sha, "open_findings": [], "reviewed_at": "2026-01-01T00:00:00Z"}
     args = ("--repository", "o/r", "--pr", 5, "--trusted-login", "github-actions[bot]")
     cm = write_json(tmp_path / "c.json", [bot_comment(1, marker(st(old)))])
     assert select(tmp_path, cm, head=new, cwd=repo, args=args)["prior_relation"] == "ancestor"
@@ -51,7 +51,7 @@ def test_human_comment_with_valid_marker_is_ignored(gitrepo, tmp_path):
 
 
 def test_findings_truncated_and_bad_schema_rejected(gitrepo, tmp_path):
-    base = {"schema_version": 1, "repository": "o/r", "pr_number": 5, "review_version": 1, "head_sha": "a"}
+    base = {"schema_version": 1, "repository": "o/r", "pr_number": 5, "review_version": 1, "head_sha": "a" * 40, "reviewed_at": "2026-01-01T00:00:00Z"}
     cms = [bot_comment(1, marker(dict(base, schema_version=2))), bot_comment(2, marker(dict(base, findings_truncated=True))),
            bot_comment(3, "<!-- secondmate-review-state:v1 {not json} -->")]
     p = select(tmp_path, write_json(tmp_path / "c.json", cms), cwd=gitrepo, args=("--repository", "o/r", "--pr", 5, "--trusted-login", "github-actions[bot]"))
@@ -127,13 +127,14 @@ def test_cursor_carried_validated_and_replaced(tmp_path):
 
 
 def test_prior_md(tmp_path):
-    st = {"review_version": 3, "head_sha": "abc", "prior_relation": "rewritten", "open_findings": [{"id": "F-1", "text": "x <!-- y"}]}
+    st = {"schema_version": 1, "repository": "o/r", "pr_number": 5, "reviewed_at": "t", "review_version": 3, "head_sha": "abc0" * 10,
+          "prior_relation": "rewritten", "open_findings": [{"id": "F-" + "1" * 12, "text": "x <!-- y"}]}
     out = tmp_path / "prior.md"
     r = run("pr-review-state.py", "prior-md", "--prior", write_json(tmp_path / "p.json", st), "--waivers",
-            write_json(tmp_path / "w.json", [{"finding_id": "F-9"}]), "--out", out); assert r.returncode == 0, r.stderr
+            write_json(tmp_path / "w.json", [{"finding_id": "F-" + "9" * 12, "comment_id": 1, "login": "a", "reason": "r"}]), "--out", out); assert r.returncode == 0, r.stderr
     t = out.read_text()
-    assert "Prior CI review v3, SHA abc. Resolve every listed ID exactly once." in t and "history was rewritten" in t
-    assert "- F-1: x &lt;!-- y" in t and "F-9" in t
+    assert "Prior CI review v3, SHA " + "abc0" * 10 + ". Resolve every listed ID exactly once." in t and "history was rewritten" in t
+    assert "- F-" + "1" * 12 + ": x &lt;!-- y" in t and "F-" + "9" * 12 in t
     empty = tmp_path / "e.json"; empty.write_text("{}")
     run("pr-review-state.py", "prior-md", "--prior", empty, "--out", out); assert "No trusted prior" in out.read_text()
 
