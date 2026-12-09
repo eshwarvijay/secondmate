@@ -299,8 +299,10 @@ jobs:
           mode=full-ci-review
           checked=""
           attestation=""
-          if [ -d audit/reviews ]; then
+          if [ -d audit/reviews ] && [ ! -L audit ] && [ ! -L audit/reviews ]; then
             for candidate in audit/reviews/*.json; do
+              # PR-controlled files: never follow a symlink or accept a non-regular file as an attestation.
+              [ -L "$candidate" ] && continue
               [ -f "$candidate" ] || continue
               [ "$(jq -r '.jira_key // empty' "$candidate")" = '${{ steps.context.outputs.jira_key }}' ] && { attestation="$candidate"; break; }
             done
