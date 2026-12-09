@@ -32,6 +32,7 @@ att = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(att)
 
 BYTES_PER_TOKEN = 3
 DEFAULT_TOKENS, MIN_TOKENS, MAX_TOKENS = 350000, 3000, 800000
+DELIVERED_CAP = 5000        # delivered ids / changed paths kept in the report (render treats a truncated list conservatively)
 MIN_BYTES = 8192            # internal --max-bytes floor
 SKELETON = 4096             # headings, header lines, notice head, separator
 MAX_FILE, MAX_FILES, NAMES = 256 * 1024, 500, 30
@@ -256,11 +257,16 @@ def build(a):
         except (OSError, ValueError): rep = {}
         if not isinstance(rep, dict): rep = {}
     ids = lambda xs: [one(x, 120) for x in xs[:50]]
+    own = {f"ctx:attestation:{i['task']}" for i in items if i["name"] in shown_names} | ({"ctx:prior-state"} if "[ctx:prior-state]" in prior_t else set())
+    theirs = {x for x in rep.get("delivered_ids", []) if isinstance(x, str)} if isinstance(rep.get("delivered_ids"), list) else set()
+    delivered = sorted(theirs | own)
     rep.update({"v": 1,
         "attestations": {"full": len(mine_k) + len(ovl_k), "index": len([x for x in idx if x.startswith("- ")]), "invalid": len([i for i in items if not i["ok"]]),
                          "skipped_non_regular": skipped, "full_ids": [f"ctx:attestation:{i['task']}" for i in items if i["name"] in shown_names][:50],
                          "omitted_ids": ids(named.get("matching attestations omitted", []) + named.get("overlapping attestations omitted", []) + idx_omitted)},
         "diff": {"total_bytes": total, "included_bytes": used, "files": len(parts), "omitted_files": len(omitted), "omitted_names": ids(omitted)},
+        "delivered_ids": delivered[:DELIVERED_CAP], "delivered_ids_truncated": len(delivered) > DELIVERED_CAP or rep.get("delivered_ids_truncated") is True,
+        "changed_paths": changed[:DELIVERED_CAP], "changed_paths_truncated": len(changed) > DELIVERED_CAP,
         "cuts": len(lines), "cap_bytes": cap, "context_bytes": len(data), "context_tokens_est": est_tokens(len(data))})
     if a.report_out: pathlib.Path(a.report_out).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
     print(f"context: bytes={len(data)} tokens_est={est_tokens(len(data))} cap={cap} cap_tokens={est_tokens(cap)} diff_total={total} diff_included={used} "

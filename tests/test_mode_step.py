@@ -147,6 +147,23 @@ def test_unsafe_or_odd_names_never_shortcut(repo, name):
     assert mode(repo, base)["value"] == "full-ci-review"
 
 
+ODD = ["a\tb.json", "a\nb.json", "é.json", "x$(touch PWNED).json", "`touch PWNED`.json", "a'b.json", 'a"b.json', "a;b.json", "$IFS.json", "a|b.json", "-rf.json", "..json"]
+
+
+@pytest.mark.parametrize("name", ODD)
+def test_odd_filenames_in_the_base_tree_never_shortcut_or_execute(repo, name):
+    c1 = commit(repo, "src/a.py"); base = as_base(repo, attestation(c1), name=name)                  # valid, key-matching content under a hostile file name
+    assert mode(repo, base) == {"value": "full-ci-review", "checked_sha": ""}
+    assert not repo.joinpath("PWNED").exists() and not list(repo.glob("PWNED*"))
+
+
+def test_odd_filenames_do_not_disturb_a_good_attestation(repo):
+    c1 = commit(repo, "src/a.py")
+    for n in ODD: as_base(repo, attestation(c1, key="OTHR-9"), name=n)
+    base = as_base(repo, attestation(c1), name="good.json")
+    assert mode(repo, base) == {"value": "secondmate-attestation-covered", "checked_sha": c1} and not list(repo.glob("PWNED*"))
+
+
 def test_bad_base_sha_means_no_attestation(repo):
     c1 = commit(repo, "src/a.py"); as_base(repo, attestation(c1))
     for bad in ("", "main", "--help", "abc"):

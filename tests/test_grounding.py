@@ -16,7 +16,8 @@ def test_uncited_finding_is_flagged_but_still_listed_and_blocking(tmp_path):
     findings = ["bin/x.py:12 real issue", "vague concern with no evidence", "contradicts [ctx:pr-comment:5], the author agreed",
                 "times out at 10:30 against http://host:8080 only", "see [ctx:] and [ctx:X] and ctx:pr-comment:5 and x.py:abc"]
     vout = tmp_path / "v.txt"
-    c = comment(tmp_path, findings, "--verdict-out", vout).read_text(); st = S.parse_state(c)
+    resolving = write_json(tmp_path / "res.json", {"delivered_ids": ["ctx:pr-comment:5"], "changed_paths": ["bin/x.py"]})   # (citations only count when they resolve)
+    c = comment(tmp_path, findings, "--verdict-out", vout, "--context-report", resolving).read_text(); st = S.parse_state(c)
     ids = {f: S.finding_id("PROJ-1", f) for f in findings}
     assert st["ungrounded_finding_ids"] == sorted([ids[findings[1]], ids[findings[3]], ids[findings[4]]])
     for f in findings: assert f"`{ids[f]}`" in c and f in c                                   # nothing is ever dropped

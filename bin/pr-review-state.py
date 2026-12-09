@@ -16,7 +16,7 @@ Comments are durable review memory. Only state authored by the configured bot lo
 same repository+PR is eligible; the LATEST one wins. Ancestry of its head SHA is information
 only (amended/rebased PRs are the norm): prior["prior_relation"] = ancestor|rewritten|unknown.
 """
-import argparse, datetime as dt, hashlib, json, pathlib, re, subprocess, sys
+import argparse, datetime as dt, hashlib, json, os, pathlib, posixpath, re, stat, subprocess, sys
 
 MARKER = re.compile(r"<!-- secondmate-review-state:v1\s*(\{.*?\})\s*-->", re.S)
 LINK_NEXT = re.compile(r'<([^>]+)>\s*;[^,]*?\brel="?next"?', re.I)
@@ -119,8 +119,30 @@ def _n(d, *keys):
 def _ids30(d, *keys):
     for k in keys: d = d.get(k) if isinstance(d, dict) else None
     return [x for x in (d if isinstance(d, list) else []) if isstr(x) and SAFE_ID.fullmatch(x)]
-def context_used(path):
-    rep = safe_load(path, None) if path else None
+def _strs(rep, key, cap=5000):
+    v = rep.get(key) if isinstance(rep, dict) else None
+    return [x for x in v[:cap] if isstr(x)] if isinstance(v, list) else []
+def path_resolves(path, line, changed, root):
+    """A path:line citation resolves if the path is in the PR's changed paths, or is an existing regular, non-symlink file inside the
+    workspace; the line must be positive and (for a small file that is on disk) not beyond its last line."""
+    if line < 1 or not path or "\\" in path or "\0" in path or path.startswith("/") or ".." in path.split("/"): return False
+    norm = posixpath.normpath(path)
+    if norm in (".", "..") or norm.startswith("../"): return False
+    full = os.path.join(root, norm)
+    try: st = os.lstat(full)
+    except OSError: return norm in changed                       # deleted / not on disk: the changed-path membership is the only evidence
+    inside = os.path.realpath(full) == os.path.join(os.path.realpath(root), norm)
+    if not stat.S_ISREG(st.st_mode) or not inside: return norm in changed
+    if st.st_size > 2_000_000: return True
+    try: data = open(full, "rb").read()
+    except OSError: return norm in changed
+    return line <= data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+def grounded(text, rep, root=None):
+    """True only if the finding has at least one citation that RESOLVES (informational: never feeds the gate)."""
+    delivered = set(_strs(rep, "delivered_ids")); changed = set(_strs(rep, "changed_paths")); root = root or os.getcwd()
+    if any(m.group(0)[1:-1] in delivered for m in CTX.finditer(text)): return True
+    return any(path_resolves(m.group(0).rpartition(":")[0], int(m.group(0).rpartition(":")[2]), changed, root) for m in PATHLINE.finditer(text))
+def context_used(rep):
     if not isinstance(rep, dict): return "### Context used\ncontext report unavailable\n\n"
     pc = (lambda k: f"{_n(rep, k, 'new')} new / {_n(rep, k, 'edited')} edited / {_n(rep, k, 'unchanged')} unchanged, skipped: "
           f"{_n(rep, k, 'skipped_cap')} by cap, {_n(rep, k, 'skipped_untrusted')} untrusted, {_n(rep, k, 'skipped_excluded')} automation")
@@ -128,7 +150,7 @@ def context_used(path):
     skipped = (_ids30(rep, "pr_comments", "skipped_ids") + _ids30(rep, "jira_comments", "skipped_ids") + _ids30(rep, "attestations", "omitted_ids")
                + _ids30(rep, "diff", "omitted_names"))
     fmt = lambda ids: ", ".join(f"`{neut(i)}`" for i in ids[:30]) + (f" (+{len(ids) - 30} more)" if len(ids) > 30 else "") or "none"
-    lines = [f"- PR description: {_n(rep, 'pr_description', 'chars')} chars" + (" (edited)" if (rep.get("pr_description") or {}).get("edited") is True else ""),
+    lines = [f"- PR description: {_n(rep, 'pr_description', 'chars')} chars" + (" (edited)" if isinstance(rep.get("pr_description"), dict) and rep["pr_description"].get("edited") is True else ""),
              f"- PR comments: {pc('pr_comments')}",
              f"- Jira description: {_n(rep, 'jira_description', 'chars')} chars; acceptance criteria: {_n(rep, 'jira_ac', 'chars')} chars",
              f"- Jira comments: {pc('jira_comments')}",
@@ -136,6 +158,8 @@ def context_used(path):
              f"{_n(rep, 'attestations', 'skipped_non_regular')} non-regular entries skipped",
              f"- Diff: {_n(rep, 'diff', 'included_bytes')} of {_n(rep, 'diff', 'total_bytes')} bytes included, {_n(rep, 'diff', 'omitted_files')} file(s) omitted",
              f"- Key items included: {fmt(included)}", f"- Skipped / omitted ids: {fmt(skipped)}"]
+    if rep.get("delivered_ids_truncated") is True or rep.get("changed_paths_truncated") is True:
+        lines.append("- Citation check: the delivered-id / changed-path list was truncated; unlisted citations count as unverifiable (ungrounded)")
     return "### Context used\n" + "\n".join(lines) + "\n\n"
 
 REWRITTEN = "history was rewritten (rebase/amend) since that review; finding file:line may have moved"
@@ -218,8 +242,9 @@ def render(args):
                 "✅ resolved" if item in resolved else "↪ superseded" if item in superseded else "❌ still open")
     ids = sorted(((resolved | superseded | still) & old_ids) | {x["id"] for x in waived})
     resolution = "\n".join(f"- `{i}` {tag(i)}" for i in ids) or "- No prior findings to resolve."
-    ungrounded = sorted(x["id"] for x in findings if not (PATHLINE.search(x["text"]) or CTX.search(x["text"])))   # still listed, still blocking
-    listed = "\n".join(f"- `{item['id']}` {'⚠️ ungrounded (no path:line or [ctx:...] citation) ' if item['id'] in ungrounded else ''}— {neut(item['text'])}" for item in findings) or "- No findings."
+    ctx_report = safe_load(args.context_report, None) if args.context_report else None
+    ungrounded = sorted(x["id"] for x in findings if not grounded(x["text"], ctx_report))   # no RESOLVING citation: still listed, still blocking
+    listed = "\n".join(f"- `{item['id']}` {'⚠️ ungrounded (no citation that resolves to a delivered [ctx:...] id or an existing path:line) ' if item['id'] in ungrounded else ''}— {neut(item['text'])}" for item in findings) or "- No findings."
     gate = ""
     if waived: gate = (f"**Gate:** pass ({len(waived)} finding(s) waived by maintainers)\n\n" if effective == "pass" else
                        f"**Gate:** {effective} ({len(waived)} waived by maintainers, {len(open_findings)} still blocking)\n\n")
@@ -237,7 +262,7 @@ def render(args):
     supervisor = neut(pathlib.Path(args.supervisor).read_text(encoding="utf-8").strip()) if args.supervisor else ""
     try: notice = neut(pathlib.Path(args.notice).read_text(encoding="utf-8", errors="replace").strip()) if args.notice else ""
     except OSError: notice = ""
-    notice = (f"### Context notice\n{notice}\n\n" if notice else "") + context_used(args.context_report)
+    notice = (f"### Context notice\n{notice}\n\n" if notice else "") + context_used(ctx_report)
     body = f"## Secondmate Review v{version} — {args.jira_key}\n\n**Status:** {status}  \n**Mode:** {args.mode}  \n**Reviewed SHA:** `{args.head_sha[:12]}` · **Base:** `{args.base_sha[:12]}`  \n**Prior review:** {prior_link}  \n**Tests:** {args.tests}  \n**Check:** {args.check_url}\n\n{gate}### Prior-finding resolution\n{resolution}\n\n### Findings in this review\n{listed}\n\n{notice}**Diagnostic:** {neut(envelope.get('diagnostic', '')) or 'None.'}\n\n{supervisor}\n\n<!-- secondmate-review-state:v1\n{state_json(state)}\n-->\n"
     pathlib.Path(args.out).write_text(body, encoding="utf-8")
     if args.verdict_out: pathlib.Path(args.verdict_out).write_text(effective + "\n", encoding="utf-8")
