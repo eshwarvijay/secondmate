@@ -17,6 +17,8 @@ _spec = importlib.util.spec_from_file_location("pr_review_state", pathlib.Path(_
 prs = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(prs)
 
 DELIVERED_CAP = 5000   # delivered ids kept in the report (a truncated list makes unlisted citations unverifiable downstream)
+# The ONLY copy of the context caps (README's "Context caps" table documents them; tests/test_docs_defaults.py keeps both in sync).
+CAP_DEFAULTS = (("desc-cap", 100000), ("ac-cap", 50000), ("comment-cap", 30000), ("max-full", 1000), ("total-cap", 600000), ("max-listed", 2000))
 MAX_IDS = 50      # ids listed per cut/report line; the remainder is only counted
 TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
 WAIVE = re.compile(r"^secondmate:waive (F-[0-9a-f]{12})[ \t]+(\S.*)$")
@@ -178,8 +180,8 @@ def build(a):
     print(f"waivers={len(ws)} ids={','.join(w['finding_id'] for w in ws)}"); print(f"cursor={state}")
 
 def selfcheck():
-    defaults = dict(prior=None, jira_ac_field="", jira_excluded_authors="", desc_cap=100000, ac_cap=50000, comment_cap=30000,
-                    max_full=1000, total_cap=600000, max_listed=2000, trusted_login="bot[bot]", jira_key="K-1", out_report=None)
+    defaults = dict(prior=None, jira_ac_field="", jira_excluded_authors="", trusted_login="bot[bot]", jira_key="K-1", out_report=None,
+                    **{k.replace("-", "_"): v for k, v in CAP_DEFAULTS})
     with tempfile.TemporaryDirectory() as tmp:
         d = pathlib.Path(tmp)
         def w(name, value): d.joinpath(name).write_text(json.dumps(value)); return str(d.joinpath(name))
@@ -205,7 +207,7 @@ def main(argv):
     b = sub.add_parser("build")
     for n in ("pr", "pr-comments", "jira-issue", "jira-comments", "trusted-login", "jira-key", "out-context", "out-cursor", "out-waivers"): b.add_argument("--" + n, required=True)
     b.add_argument("--prior"); b.add_argument("--jira-ac-field", default=""); b.add_argument("--jira-excluded-authors", default="")
-    for n, v in (("desc-cap", 100000), ("ac-cap", 50000), ("comment-cap", 30000), ("max-full", 1000), ("total-cap", 600000), ("max-listed", 2000)): b.add_argument("--" + n, type=int, default=v)
+    for n, v in CAP_DEFAULTS: b.add_argument("--" + n, type=int, default=v)
     b.add_argument("--out-report")
     args = p.parse_args(argv)
     try:

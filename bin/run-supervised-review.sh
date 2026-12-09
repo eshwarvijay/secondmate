@@ -18,7 +18,7 @@ python3 "$here/pr-review-state.py" prior-md --prior "$RUNNER_TEMP/prior.json" "$
 review_context="$RUNNER_TEMP/review-context.md"; [ -s "$review_context" ] || review_context="$RUNNER_TEMP/jira.md"
 
 context="$RUNNER_TEMP/supervisor-context.md"
-# Bounded, deterministic, prioritised assembly (cap SM_CONTEXT_MAX_TOKENS, default 350000 estimated tokens; the diff has the highest priority):
+# Bounded, deterministic, prioritised assembly (cap SM_CONTEXT_MAX_TOKENS, default and range: README "Context caps" table; the diff has the highest priority):
 # see build-supervisor-context.py. Attestations are read ONLY from the PR's base commit tree; the file is handed to pig by PATH.
 python3 "$here/build-supervisor-context.py" build --review-context "$review_context" --prior-md "$RUNNER_TEMP/prior.md" \
   --test-status "$TEST_STATUS" --base-sha "$REVIEW_BASE_SHA" --repo "$GITHUB_WORKSPACE" --jira-key "$JIRA_KEY" \

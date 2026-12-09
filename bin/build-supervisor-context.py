@@ -3,7 +3,7 @@
 
   build-supervisor-context.py build --review-context F --prior-md F --test-status S --base-sha SHA --repo DIR --jira-key KEY \
     --out CONTEXT.md --notice-out NOTICE.md [--review-report F] [--report-out context-report.json] \
-    [--max-tokens N | env SM_CONTEXT_MAX_TOKENS] [--max-paths 20000]
+    [--max-tokens N | env SM_CONTEXT_MAX_TOKENS] [--max-paths N]
   build-supervisor-context.py selfcheck
 
 CAP: estimated tokens = ceil(bytes / 3) (conservative). Default 350000 tokens (= 1,050,000 bytes, ~40% of the smallest review model
@@ -31,7 +31,8 @@ _spec = importlib.util.spec_from_file_location("review_attestation", pathlib.Pat
 att = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(att)
 
 BYTES_PER_TOKEN = 3
-DEFAULT_TOKENS, MIN_TOKENS, MAX_TOKENS = 350000, 3000, 800000
+DEFAULT_TOKENS, MIN_TOKENS, MAX_TOKENS = 350000, 3000, 800000   # documented once, in README's "Context caps" table
+DEFAULT_MAX_PATHS = 20000
 DELIVERED_CAP = 5000        # delivered ids / changed paths kept in the report (render treats a truncated list conservatively)
 MIN_BYTES = 8192            # internal --max-bytes floor
 SKELETON = 4096             # headings, header lines, notice head, separator
@@ -282,7 +283,7 @@ def selfcheck():
         for n, v in (("rc.md", "ctx\n"), ("pr.md", "none\n")): pathlib.Path(t, n).write_text(v)
         ns = lambda **k: argparse.Namespace(**{**dict(review_context=str(pathlib.Path(t, "rc.md")), prior_md=str(pathlib.Path(t, "pr.md")), test_status="pass", base_sha=base,
             repo=str(d), jira_key="K-1", out=str(pathlib.Path(t, "o.md")), notice_out=str(pathlib.Path(t, "n.md")), review_report=None, report_out=None,
-            max_tokens=None, max_bytes=None, max_paths=20000), **k})
+            max_tokens=None, max_bytes=None, max_paths=DEFAULT_MAX_PATHS), **k})
         o, n = pathlib.Path(t, "o.md"), pathlib.Path(t, "n.md")
         build(ns()); assert not n.read_text() and "small" in o.read_text()
         build(ns(max_bytes=MIN_BYTES)); assert len(o.read_bytes()) <= MIN_BYTES and "## CONTEXT NOTICE" in o.read_text() and "b.txt" in n.read_text()
@@ -298,7 +299,7 @@ def main(argv):
     p = argparse.ArgumentParser(); sub = p.add_subparsers(dest="cmd", required=True); sub.add_parser("selfcheck")
     q = sub.add_parser("build")
     for n in ("review-context", "prior-md", "test-status", "base-sha", "repo", "jira-key", "out", "notice-out"): q.add_argument("--" + n, required=True)
-    q.add_argument("--review-report"); q.add_argument("--report-out"); q.add_argument("--max-tokens"); q.add_argument("--max-bytes"); q.add_argument("--max-paths", type=int, default=20000)
+    q.add_argument("--review-report"); q.add_argument("--report-out"); q.add_argument("--max-tokens"); q.add_argument("--max-bytes"); q.add_argument("--max-paths", type=int, default=DEFAULT_MAX_PATHS)
     a = p.parse_args(argv)
     try:
         if a.cmd == "selfcheck": selfcheck()
