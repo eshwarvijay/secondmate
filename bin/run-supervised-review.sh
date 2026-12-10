@@ -3,15 +3,15 @@
 set -euo pipefail
 
 : "${RUNNER_TEMP:?}" "${GITHUB_WORKSPACE:?}" "${JIRA_KEY:?}" "${SM_CHECKER_MODEL:?}" "${SUPERVISOR_MODEL:?}" "${AWS_REGION:?}"
-: "${BEDROCK_GCP_PROJECT:?}" "${BEDROCK_CREDENTIALS_SECRET:?}" "${AWS_PROFILE_NAME:?}"
+: "${CLOUDSDK_CONFIG:?}" "${BEDROCK_GCP_PROJECT:?}" "${BEDROCK_CREDENTIALS_SECRET:?}" "${AWS_PROFILE_NAME:?}"
 
 credentials="$RUNNER_TEMP/secondmate-bedrock-credentials"
 trap 'rm -f "$credentials"' EXIT
 umask 077
-gcloud secrets versions access latest --project="$BEDROCK_GCP_PROJECT" --secret="$BEDROCK_CREDENTIALS_SECRET" > "$credentials"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+"$here/sm-gcloud" secrets versions access latest --project="$BEDROCK_GCP_PROJECT" --secret="$BEDROCK_CREDENTIALS_SECRET" > "$credentials"
 test -s "$credentials"
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 waivers_arg=(); [ -s "$RUNNER_TEMP/waivers.json" ] && waivers_arg=(--waivers "$RUNNER_TEMP/waivers.json")
 python3 "$here/pr-review-state.py" prior-md --prior "$RUNNER_TEMP/prior.json" "${waivers_arg[@]}" --out "$RUNNER_TEMP/prior.md"
 # Untrusted PR/Jira context (incremental, capped); falls back to the plain Jira text if the builder step produced nothing.

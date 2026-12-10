@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# The ONLY way this repo's workflow/scripts call gcloud. Fails closed unless gcloud runs against the per-run
+# isolated CLOUDSDK_CONFIG (never the shared runner's persistent one), with ambient credential/identity
+# overrides removed, and only after bin/verify-gcloud-identity.sh has written the verified marker.
+# `sm-gcloud --check-config` only validates the config dir (used by verify before it writes the marker).
+# Threat model: defends against LEFTOVER state from earlier jobs and OTHER OS users (0700 random dir under the runner's
+# private RUNNER_TEMP, validated at call time). A concurrent process running as the SAME OS user as the runner is out of
+# scope: it already owns the dir, the environment and every credential file. These checks are a best-effort fail-closed
+# guard, not a TOCTOU-proof lock.
+set -euo pipefail
+d="${CLOUDSDK_CONFIG:-}"
+bad() { echo "sm-gcloud: $1" >&2; exit 1; }
+# Config dir must be exactly what the isolate step made: absolute, a real dir (no symlink, no symlinked parent), ours, mode 700.
+case "$d" in /*) ;; *) bad 'CLOUDSDK_CONFIG must be set to an absolute path' ;; esac
+{ [ ! -L "$d" ] && [ -d "$d" ] && [ -O "$d" ]; } || bad 'CLOUDSDK_CONFIG must be a real directory owned by the current user (not a symlink)'
+[ "$(stat -c %a "$d" 2>/dev/null || stat -f %Lp "$d")" = 700 ] || bad 'CLOUDSDK_CONFIG must have mode 700'
+[ "$(cd -P "$d" && pwd -P)" = "$d" ] || bad 'CLOUDSDK_CONFIG must be a canonical path (no symlinked components)'
+[ "${1:-}" != --check-config ] || exit 0
+# SM_GCLOUD_PREVERIFY=1 is set only by verify-gcloud-identity.sh (and the best-effort cleanup).
+m="$d/.sm-identity-verified"
+if [ "${SM_GCLOUD_PREVERIFY:-}" != 1 ] && { [ -L "$m" ] || [ ! -f "$m" ] || [ ! -O "$m" ]; }; then
+  bad 'gcloud identity not verified for this run (missing or unsafe .sm-identity-verified)'
+fi
+exec env -u GOOGLE_APPLICATION_CREDENTIALS -u CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE -u CLOUDSDK_CORE_ACCOUNT \
+  -u CLOUDSDK_AUTH_ACCESS_TOKEN_FILE -u CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT -u CLOUDSDK_ACTIVE_CONFIG_NAME \
+  -u SM_GCLOUD_PREVERIFY gcloud "$@"

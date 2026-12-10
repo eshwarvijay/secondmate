@@ -110,6 +110,11 @@ on:
         required: false
         type: string
         default: github-actions[bot]
+      expected-gcloud-account:
+        description: Optional gcloud account the review job must run as (for example the runner VM's service account). Empty skips the identity check.
+        required: false
+        type: string
+        default: ""
       lenses:
         required: false
         type: string
@@ -162,6 +167,24 @@ jobs:
           path: .secondmate-tools
           fetch-depth: 1
 
+      # Not job-level env: the `runner` context is unavailable in jobs.<id>.env, so a step exports the per-run dir via GITHUB_ENV.
+      - name: Isolate gcloud configuration
+        run: |
+          set -euo pipefail
+          # The shared runner's persistent gcloud login may belong to another repo's job: use a private per-run config dir.
+          : "${RUNNER_TEMP:?}" "${GITHUB_RUN_ID:?}" "${GITHUB_RUN_ATTEMPT:?}"
+          umask 077
+          # Unpredictable name: a concurrent process on the shared runner cannot pre-create or swap in a symlink for it.
+          dir="$(mktemp -d "$RUNNER_TEMP/secondmate-gcloud-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
+          dir="$(cd -P "$dir" && pwd -P)"   # canonical path: the gcloud wrapper rejects any path with a symlinked component
+          [ ! -L "$dir" ] && [ -O "$dir" ] && [ -z "$(ls -A "$dir")" ] && [ "$(stat -c %a "$dir" 2>/dev/null || stat -f %Lp "$dir")" = 700 ] || { echo "Unsafe gcloud config dir: $dir" >&2; exit 1; }
+          echo "CLOUDSDK_CONFIG=$dir" >> "$GITHUB_ENV"
+
+      - name: Verify gcloud identity
+        env:
+          EXPECTED_GCLOUD_ACCOUNT: ${{ inputs.expected-gcloud-account }}
+        run: .secondmate-tools/bin/verify-gcloud-identity.sh
+
       - name: Install PiG
         env:
           PIG_VERSION: ${{ inputs.pig-version }}
@@ -211,8 +234,8 @@ jobs:
               echo 'Provide GitHub Jira secrets or the GCP Secret Manager project and both secret names.' >&2
               exit 2
             }
-            JIRA_EMAIL="$(gcloud secrets versions access latest --secret="$JIRA_EMAIL_SECRET" --project="$JIRA_GCP_PROJECT")"
-            JIRA_API_TOKEN="$(gcloud secrets versions access latest --secret="$JIRA_API_TOKEN_SECRET" --project="$JIRA_GCP_PROJECT")"
+            JIRA_EMAIL="$(.secondmate-tools/bin/sm-gcloud secrets versions access latest --secret="$JIRA_EMAIL_SECRET" --project="$JIRA_GCP_PROJECT")"
+            JIRA_API_TOKEN="$(.secondmate-tools/bin/sm-gcloud secrets versions access latest --secret="$JIRA_API_TOKEN_SECRET" --project="$JIRA_GCP_PROJECT")"
           fi
           test -n "$JIRA_BASE_URL" && test -n "$JIRA_EMAIL" && test -n "$JIRA_API_TOKEN" || {
             echo 'Jira base URL, email, and token must all be non-empty.' >&2
@@ -487,8 +510,8 @@ jobs:
           email="${COMMENT_EMAIL_VALUE:-}"; token="${COMMENT_TOKEN_VALUE:-}"
           if [ -z "$email" ] || [ -z "$token" ]; then
             if [ -n "$JIRA_GCP_PROJECT" ] && [ -n "$COMMENT_EMAIL_SECRET" ] && [ -n "$COMMENT_TOKEN_SECRET" ]; then
-              email="$(gcloud secrets versions access latest --secret="$COMMENT_EMAIL_SECRET" --project="$JIRA_GCP_PROJECT" 2>/dev/null || true)"
-              token="$(gcloud secrets versions access latest --secret="$COMMENT_TOKEN_SECRET" --project="$JIRA_GCP_PROJECT" 2>/dev/null || true)"
+              email="$(.secondmate-tools/bin/sm-gcloud secrets versions access latest --secret="$COMMENT_EMAIL_SECRET" --project="$JIRA_GCP_PROJECT" 2>/dev/null || true)"
+              token="$(.secondmate-tools/bin/sm-gcloud secrets versions access latest --secret="$COMMENT_TOKEN_SECRET" --project="$JIRA_GCP_PROJECT" 2>/dev/null || true)"
             fi
           fi
           if [ -z "$email" ] || [ -z "$token" ]; then
@@ -514,3 +537,30 @@ jobs:
         run: |
           test '${{ steps.tests.outputs.status }}' = pass
           test '${{ steps.render.outputs.final_verdict }}' = pass
+
+      - name: Clean up gcloud configuration and credential files
+        if: always()
+        run: |
+          # Best effort, never fails the job; only ever deletes our own per-run dir directly under RUNNER_TEMP.
+          # Threat model: defends against leftover state and other OS users. A concurrent process running as the runner's own
+          # OS user is out of scope (it already owns this dir, the environment and every credential file); the checks below
+          # are a best-effort guard against a substituted dir at check time, not a TOCTOU-proof lock.
+          sid() { stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null; }
+          d="${CLOUDSDK_CONFIG:-}"
+          rt="$(cd -P "${RUNNER_TEMP:-/nonexistent}" 2>/dev/null && pwd -P)" || rt=""
+          if [ -n "$d" ] && [ -n "$rt" ] && [ "$(dirname "$d")" = "$rt" ] && case "$(basename "$d")" in secondmate-gcloud-*) true ;; *) false ;; esac; then
+            if [ -L "$d" ]; then
+              rm -f -- "$d" || true   # never follow a symlink: drop the link only
+            elif [ -d "$d" ]; then
+              id0="$(sid "$d")" || id0=""
+              # Slow part first, then re-validate right before deleting (same dir identity, still ours, still canonical).
+              [ -x .secondmate-tools/bin/sm-gcloud ] && SM_GCLOUD_PREVERIFY=1 .secondmate-tools/bin/sm-gcloud auth revoke --all >/dev/null 2>&1 || true
+              if [ -n "$id0" ] && [ ! -L "$d" ] && [ -O "$d" ] && [ "$(cd -P "$d" 2>/dev/null && pwd -P)" = "$d" ] && [ "$(sid "$d")" = "$id0" ]; then
+                rm -rf -- "$d" || true
+              else
+                echo "::warning::gcloud config dir changed during cleanup; not deleting $d"
+              fi
+            fi
+          fi
+          [ -z "${RUNNER_TEMP:-}" ] || rm -f -- "$RUNNER_TEMP/secondmate-bedrock-credentials" || true
+          exit 0
