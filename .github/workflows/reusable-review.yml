@@ -174,10 +174,10 @@ jobs:
           # The shared runner's persistent gcloud login may belong to another repo's job: use a private per-run config dir.
           : "${RUNNER_TEMP:?}" "${GITHUB_RUN_ID:?}" "${GITHUB_RUN_ATTEMPT:?}"
           umask 077
-          dir="$RUNNER_TEMP/secondmate-gcloud-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          rm -rf -- "$dir"   # stale dir of the same name; run id/attempt are trusted values, no PR input
-          mkdir -p -m 700 "$dir"
-          [ -O "$dir" ] && [ -z "$(ls -A "$dir")" ] && [ "$(stat -c %a "$dir" 2>/dev/null || stat -f %Lp "$dir")" = 700 ] || { echo "Unsafe gcloud config dir: $dir" >&2; exit 1; }
+          # Unpredictable name: a concurrent process on the shared runner cannot pre-create or swap in a symlink for it.
+          dir="$(mktemp -d "$RUNNER_TEMP/secondmate-gcloud-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
+          dir="$(cd -P "$dir" && pwd -P)"   # canonical path: the gcloud wrapper rejects any path with a symlinked component
+          [ ! -L "$dir" ] && [ -O "$dir" ] && [ -z "$(ls -A "$dir")" ] && [ "$(stat -c %a "$dir" 2>/dev/null || stat -f %Lp "$dir")" = 700 ] || { echo "Unsafe gcloud config dir: $dir" >&2; exit 1; }
           echo "CLOUDSDK_CONFIG=$dir" >> "$GITHUB_ENV"
 
       - name: Verify gcloud identity
@@ -543,9 +543,14 @@ jobs:
         run: |
           # Best effort, never fails the job; only ever deletes our own per-run dir directly under RUNNER_TEMP.
           d="${CLOUDSDK_CONFIG:-}"
-          if [ -n "$d" ] && [ -n "${RUNNER_TEMP:-}" ] && [ "$(dirname "$d")" = "$RUNNER_TEMP" ] && case "$(basename "$d")" in secondmate-gcloud-*) true ;; *) false ;; esac; then
-            [ -d "$d" ] && [ -x .secondmate-tools/bin/sm-gcloud ] && SM_GCLOUD_PREVERIFY=1 .secondmate-tools/bin/sm-gcloud auth revoke --all >/dev/null 2>&1 || true
-            rm -rf -- "$d" || true
+          rt="$(cd -P "${RUNNER_TEMP:-/nonexistent}" 2>/dev/null && pwd -P)" || rt=""
+          if [ -n "$d" ] && [ -n "$rt" ] && [ "$(dirname "$d")" = "$rt" ] && case "$(basename "$d")" in secondmate-gcloud-*) true ;; *) false ;; esac; then
+            if [ -L "$d" ]; then
+              rm -f -- "$d" || true   # never follow a symlink: drop the link only
+            else
+              [ -d "$d" ] && [ -x .secondmate-tools/bin/sm-gcloud ] && SM_GCLOUD_PREVERIFY=1 .secondmate-tools/bin/sm-gcloud auth revoke --all >/dev/null 2>&1 || true
+              rm -rf -- "$d" || true
+            fi
           fi
           [ -z "${RUNNER_TEMP:-}" ] || rm -f -- "$RUNNER_TEMP/secondmate-bedrock-credentials" || true
           exit 0

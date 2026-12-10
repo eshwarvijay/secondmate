@@ -1,4 +1,5 @@
 import os
+import pathlib
 import re
 import stat
 import subprocess
@@ -25,6 +26,11 @@ def run_script(text, env, cwd):
     return subprocess.run(["bash", "-c", text], env={**base, **env}, cwd=cwd, capture_output=True, text=True)
 
 
+def priv(tmp_path, name="cfg"):
+    d = tmp_path.resolve() / name; d.mkdir(exist_ok=True); d.chmod(0o700)
+    return d
+
+
 def shim(tmp_path, body):
     d = tmp_path / "shimbin"; d.mkdir(exist_ok=True)
     p = d / "gcloud"; p.write_text("#!/usr/bin/env bash\n" + body); p.chmod(0o755)
@@ -38,20 +44,24 @@ def test_isolate_step_order_and_text():
     assert [s.get("uses", "").split("@")[0] for s in STEPS[:i]] == ["actions/checkout"] * 2 and i == 2
     assert NAMES.index(VERIFY) == i + 1
     run = step(ISO)["run"]
-    assert "umask 077" in run and "mkdir -p -m 700" in run and "CLOUDSDK_CONFIG=$dir" in run and ">> \"$GITHUB_ENV\"" in run
+    assert "umask 077" in run and "mktemp -d" in run and "CLOUDSDK_CONFIG=$dir" in run and ">> \"$GITHUB_ENV\"" in run
     assert "$RUNNER_TEMP/secondmate-gcloud-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" in run
     assert "CLOUDSDK_CONFIG" not in (wf["jobs"]["review"].get("env") or {})
 
 
 def test_isolate_script_really_creates_private_dir(tmp_path):
     env_file, tmp = tmp_path / "ghenv", tmp_path / "tmp"; tmp.mkdir()
+    tmp = tmp.resolve()
     env = {"GITHUB_ENV": str(env_file), "RUNNER_TEMP": str(tmp), "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "3"}
-    (tmp / "secondmate-gcloud-42-3").mkdir(); (tmp / "secondmate-gcloud-42-3" / "stale").write_text("x")   # stale dir is wiped
-    r = run_script(step(ISO)["run"], env, tmp_path)
-    assert r.returncode == 0, r.stderr
-    d = tmp / "secondmate-gcloud-42-3"
-    assert stat.S_IMODE(d.stat().st_mode) == 0o700 and list(d.iterdir()) == []
-    assert env_file.read_text() == f"CLOUDSDK_CONFIG={d}\n"
+    dirs = []
+    for _ in range(2):   # same run id/attempt twice (a re-run): different unpredictable dirs
+        r = run_script(step(ISO)["run"], env, tmp_path)
+        assert r.returncode == 0, r.stderr
+        d = pathlib.Path(env_file.read_text().splitlines()[-1].split("=", 1)[1])
+        assert d.parent == tmp and re.fullmatch(r"secondmate-gcloud-42-3-[A-Za-z0-9]{6}", d.name), d
+        assert stat.S_IMODE(d.stat().st_mode) == 0o700 and list(d.iterdir()) == [] and not d.is_symlink()
+        dirs.append(d)
+    assert dirs[0] != dirs[1] and len(env_file.read_text().splitlines()) == 2
 
 
 # ---- ordering ------------------------------------------------------------------------------------
@@ -72,6 +82,7 @@ def test_cleanup_step_is_last_and_always():
 
 
 def test_cleanup_script_removes_own_dir_and_credentials_but_refuses_outside_path(tmp_path):
+    tmp_path = tmp_path.resolve()
     tmp, outside = tmp_path / "tmp", tmp_path / "outside" / "secondmate-gcloud-1-1"
     cfg = tmp / "secondmate-gcloud-1-1"; cfg.mkdir(parents=True); (cfg / "creds.db").write_text("x")
     outside.mkdir(parents=True); (outside / "keep").write_text("x")
@@ -89,7 +100,8 @@ def test_cleanup_script_removes_own_dir_and_credentials_but_refuses_outside_path
 
 
 def test_cleanup_revokes_inside_isolated_config_only(tmp_path):
-    tmp = tmp_path / "tmp"; cfg = tmp / "secondmate-gcloud-9-1"; cfg.mkdir(parents=True)
+    tmp_path = tmp_path.resolve()
+    tmp = tmp_path / "tmp"; cfg = tmp / "secondmate-gcloud-9-1"; cfg.mkdir(parents=True); cfg.chmod(0o700)
     (tmp_path / ".secondmate-tools").symlink_to(ROOT)
     log = tmp_path / "log"
     env = shim(tmp_path, f'echo "$CLOUDSDK_CONFIG $*" >> {log}\n')
@@ -106,7 +118,7 @@ def test_wrapper_source_unsets_ambient_credentials():
 
 
 def test_wrapper_strips_ambient_env_and_keeps_config(tmp_path):
-    cfg = tmp_path / "cfg"; cfg.mkdir(); (cfg / ".sm-identity-verified").touch()
+    cfg = priv(tmp_path); (cfg / ".sm-identity-verified").touch()
     out = tmp_path / "env.txt"
     env = {**shim(tmp_path, f"env > {out}\n"), "CLOUDSDK_CONFIG": str(cfg), **{v: "leak" for v in AMBIENT}}
     r = subprocess.run([str(SM_GCLOUD), "projects", "list"], env={**env, "HOME": str(tmp_path)}, capture_output=True, text=True)
@@ -116,7 +128,7 @@ def test_wrapper_strips_ambient_env_and_keeps_config(tmp_path):
 
 
 def test_wrapper_fails_closed(tmp_path):
-    cfg = tmp_path / "cfg"; cfg.mkdir()
+    cfg = priv(tmp_path)
     ran = tmp_path / "ran"
     base = {**shim(tmp_path, f"touch {ran}\n"), "HOME": str(tmp_path)}
     def call(extra): return subprocess.run([str(SM_GCLOUD), "x"], env={**base, **extra}, capture_output=True, text=True)
@@ -129,7 +141,7 @@ def test_wrapper_fails_closed(tmp_path):
 # ---- verify script -------------------------------------------------------------------------------
 
 def verify(tmp_path, account, expected, auth_list=None):
-    cfg = tmp_path / "cfg"; cfg.mkdir(exist_ok=True)
+    cfg = priv(tmp_path)
     al = auth_list if auth_list is not None else ""
     body = ('case "$*" in\n  "config get-value account") echo "' + account + '" ;;\n  "auth list --format=value(account)") echo "' + al + '" ;;\n'
             f'  *) echo {FAKE_TOKEN} ;;\nesac\n')
@@ -205,3 +217,59 @@ def test_expected_account_input_reaches_verify_only_via_env():
     s = step(VERIFY)
     assert s["env"]["EXPECTED_GCLOUD_ACCOUNT"] == "${{ inputs.expected-gcloud-account }}"
     assert not any("inputs.expected-gcloud-account" in st.get("run", "") for st in STEPS)
+
+
+# ---- config-dir substitution (symlink / mode / relative / parent symlink / marker symlink) ----------
+
+def call_wrapper(tmp_path, cfg, preverify=False, tool=SM_GCLOUD, extra=None):
+    env = {**shim(tmp_path, "echo REAL-GCLOUD-RAN\n"), "HOME": str(tmp_path), "CLOUDSDK_CONFIG": str(cfg), **(extra or {})}
+    if preverify: env["SM_GCLOUD_PREVERIFY"] = "1"
+    return subprocess.run([str(tool), "x"], env=env, capture_output=True, text=True, cwd=tmp_path)
+
+
+def test_symlinked_config_is_refused_everywhere_and_target_never_written(tmp_path):
+    real = priv(tmp_path, "foreign"); (real / ".sm-identity-verified").touch()
+    link = tmp_path.resolve() / "link"; link.symlink_to(real)
+    for pre in (False, True):
+        r = call_wrapper(tmp_path, link, preverify=pre)
+        assert r.returncode != 0 and "REAL-GCLOUD-RAN" not in r.stdout, pre
+    (real / ".sm-identity-verified").unlink()
+    r = subprocess.run([str(VERIFY_SH)], env={**shim(tmp_path, "echo acct@x\n"), "HOME": str(tmp_path), "CLOUDSDK_CONFIG": str(link)}, capture_output=True, text=True)
+    assert r.returncode != 0 and list(real.iterdir()) == []
+
+
+def test_verify_refuses_if_dir_is_swapped_before_marker_write(tmp_path):
+    cfg = priv(tmp_path); real = priv(tmp_path, "foreign")
+    swap = f'rm -rf "{cfg}"; ln -s "{real}" "{cfg}"; echo a@x\n'   # the fake gcloud swaps the dir mid-run
+    r = subprocess.run([str(VERIFY_SH)], env={**shim(tmp_path, swap), "HOME": str(tmp_path), "CLOUDSDK_CONFIG": str(cfg)}, capture_output=True, text=True)
+    assert r.returncode != 0 and list(real.iterdir()) == []
+
+
+def test_bad_config_dirs_are_refused(tmp_path):
+    t = tmp_path.resolve()
+    open_dir = t / "open"; open_dir.mkdir(); open_dir.chmod(0o755)
+    (t / "real").mkdir(); (t / "real" / "sub").mkdir(); (t / "real" / "sub").chmod(0o700); (t / "plink").symlink_to(t / "real")
+    for bad in (open_dir, t / "plink" / "sub", "relative/dir", str(priv(tmp_path)) + "/", t / "missing"):
+        for pre in (False, True):
+            r = call_wrapper(tmp_path, bad, preverify=pre)
+            assert r.returncode != 0 and "REAL-GCLOUD-RAN" not in r.stdout, (bad, pre)
+    assert call_wrapper(tmp_path, priv(tmp_path), preverify=True).returncode == 0   # control: a good dir passes
+
+
+def test_symlinked_marker_is_refused(tmp_path):
+    cfg = priv(tmp_path); target = tmp_path / "t"; target.write_text("")
+    (cfg / ".sm-identity-verified").symlink_to(target)
+    assert call_wrapper(tmp_path, cfg).returncode != 0
+    assert call_wrapper(tmp_path, cfg, preverify=True).returncode == 0   # preverify never needs the marker
+    r = subprocess.run([str(VERIFY_SH)], env={**shim(tmp_path, "echo a@x\n"), "HOME": str(tmp_path), "CLOUDSDK_CONFIG": str(cfg)}, capture_output=True, text=True)
+    assert r.returncode == 0 and not (cfg / ".sm-identity-verified").is_symlink() and target.read_text() == ""   # verify replaced the link, not the target
+
+
+def test_cleanup_does_not_follow_symlink(tmp_path):
+    t = tmp_path.resolve(); tmp = t / "tmp"; tmp.mkdir()
+    target = t / "foreign"; target.mkdir(); (target / "keep").write_text("x")
+    link = tmp / "secondmate-gcloud-5-1-abcdef"; link.symlink_to(target)
+    (t / ".secondmate-tools").symlink_to(ROOT); log = t / "log"
+    env = shim(tmp_path, f"echo called >> {log}\n")
+    assert run_script(step(CLEAN)["run"], {**env, "RUNNER_TEMP": str(tmp), "CLOUDSDK_CONFIG": str(link)}, t).returncode == 0
+    assert not link.is_symlink() and (target / "keep").exists() and not log.exists()

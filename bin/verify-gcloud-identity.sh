@@ -7,6 +7,7 @@
 set -euo pipefail
 : "${CLOUDSDK_CONFIG:?CLOUDSDK_CONFIG must point at the isolated gcloud directory}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+"$here/sm-gcloud" --check-config   # refuse (exit 1) before anything is read or written in a substituted dir
 g() { SM_GCLOUD_PREVERIFY=1 "$here/sm-gcloud" "$@"; }
 trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
 acct="$(g config get-value account 2>/dev/null | head -n1 | trim || true)"
@@ -20,5 +21,9 @@ elif [ "$acct" != "$expected" ]; then
   echo "ERROR: gcloud identity mismatch: expected '$expected' but gcloud reports '$acct'" >&2
   exit 1
 fi
+# Re-check the dir, then create the marker exclusively (noclobber = O_EXCL, never writes through a symlink).
+"$here/sm-gcloud" --check-config
 umask 077
-: > "$CLOUDSDK_CONFIG/.sm-identity-verified"
+m="$CLOUDSDK_CONFIG/.sm-identity-verified"
+rm -f -- "$m"
+( set -o noclobber; : > "$m" )
