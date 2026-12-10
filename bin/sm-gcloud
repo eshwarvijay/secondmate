@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# The ONLY way this repo's workflow/scripts call gcloud. Fails closed unless gcloud runs against the per-run
+# isolated CLOUDSDK_CONFIG (never the shared runner's persistent one), with ambient credential/identity
+# overrides removed, and only after bin/verify-gcloud-identity.sh has written the verified marker.
+set -euo pipefail
+d="${CLOUDSDK_CONFIG:-}"
+[ -n "$d" ] && [ -d "$d" ] || { echo 'sm-gcloud: CLOUDSDK_CONFIG must be set to an existing isolated directory' >&2; exit 1; }
+# SM_GCLOUD_PREVERIFY=1 is set only by verify-gcloud-identity.sh (and the best-effort cleanup).
+if [ "${SM_GCLOUD_PREVERIFY:-}" != 1 ] && [ ! -f "$d/.sm-identity-verified" ]; then
+  echo 'sm-gcloud: gcloud identity not verified for this run (missing .sm-identity-verified)' >&2; exit 1
+fi
+exec env -u GOOGLE_APPLICATION_CREDENTIALS -u CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE -u CLOUDSDK_CORE_ACCOUNT \
+  -u CLOUDSDK_AUTH_ACCESS_TOKEN_FILE -u CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT -u CLOUDSDK_ACTIVE_CONFIG_NAME \
+  -u SM_GCLOUD_PREVERIFY gcloud "$@"
