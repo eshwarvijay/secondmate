@@ -1,3 +1,4 @@
+import re
 import pathlib
 import yaml
 from conftest import ROOT
@@ -38,7 +39,7 @@ def test_posting_step_conditions_and_hardening():
     assert "github.event.pull_request.head.repo.full_name == github.repository" in cond
     assert s["continue-on-error"] is True
     run = s["run"]
-    assert "git -C .secondmate-tools status --porcelain" in run and run.count("::add-mask::") == 2
+    assert 'verify-tools-integrity.sh" ||' in run and "exit 0" in run and run.count("::add-mask::") == 2
     assert "Jira pass comment skipped (missing comment credentials)" in run
     assert run.index("history") < run.index("jira-pass-comment.py render") < run.index("jira-pass-comment.py post")
     assert idx("Publish append-only review comment") < idx("Post pass comment to Jira") < idx("Enforce review result")
@@ -83,3 +84,103 @@ def test_render_receives_strict_checker_verdict():
     r = STEPS[idx("Render append-only review comment")]
     assert r["env"]["CHECKER_VERDICT"] == "${{ steps.checker.outputs.verdict }}"
     assert '--checker-verdict "$CHECKER_VERDICT"' in r["run"]
+
+
+
+# ---- supply-chain / tool-isolation hardening of the reusable workflow (YAML-structure tests) ----------
+
+FULL = WF.read_text()
+BIN_TEXTS = {p.name: p.read_text() for p in ROOT.joinpath("bin").iterdir() if p.is_file() and p.suffix in (".sh", ".py", ".md", ".ts", "") and p.name != "__pycache__"}
+
+
+def code(run): return "\n".join(l for l in run.splitlines() if not l.lstrip().startswith("#") and "# public" not in l)
+
+
+def test_no_pipe_to_shell_anywhere():
+    for n, text in [("workflow", FULL), *BIN_TEXTS.items()]:
+        bad = [l for l in text.splitlines() if re.search(r"\|\s*(sudo\s+)?(ba|z)?sh(\s|$)", l) and not l.lstrip().startswith("#")]
+        assert not bad, (n, bad)
+    assert "pi-in-go.dev/install.sh" not in FULL and "npm install" not in FULL
+
+
+def test_every_action_is_pinned_to_a_commit_sha():
+    uses = [s["uses"] for s in STEPS if "uses" in s]
+    assert len(uses) >= 3
+    for u in uses:
+        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", u), u
+    assert re.search(r"actions/checkout@[0-9a-f]{40} # v4\.2\.2", FULL) and re.search(r"actions/upload-artifact@[0-9a-f]{40} # v4\.6\.2", FULL)
+
+
+def test_no_secondmate_tools_path_inside_workspace_anywhere_executable():
+    assert ".secondmate-tools" not in FULL
+    assert not [n for n, t in BIN_TEXTS.items() if ".secondmate-tools" in t]
+
+
+def test_tools_dir_is_fresh_under_runner_temp_and_exported():
+    s = STEPS[idx("Fetch pinned Secondmate tools")]
+    run = s["run"]
+    assert STEPS.index(s) == 1 and "uses" not in s
+    assert 'mktemp -d "$RUNNER_TEMP/secondmate-tools-XXXXXX"' in run and 'git -C "$dir" fetch -q --depth 1' in run and "checkout -q --detach FETCH_HEAD" in run
+    assert "chmod -R go-w" in run and "status --porcelain --ignored" in run and "SM_TOOLS_DIR=$dir" in run and "SM_TOOLS_SHA=$sha" in run
+    assert "PYTHONDONTWRITEBYTECODE=1" in run and '>> "$GITHUB_ENV"' in run
+    assert "{40}" in run and '"$sha" != "$TOOLS_REF"' in run          # a 40-hex ref must be exactly what was fetched
+    assert "persist-credentials" not in str(s) and "token" not in code(run).lower()   # public repo, no credentials involved
+
+
+def test_every_pr_checkout_drops_its_credentials():
+    cos = [s for s in STEPS if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert cos and all(s["with"]["persist-credentials"] is False for s in cos)
+    assert not [s for s in cos if "repository" in s["with"]]   # the tools are never checked out into the workspace
+
+
+def test_tests_step_uses_separate_user_when_configured_and_warns_otherwise():
+    s = STEPS[idx("Run deterministic checks")]
+    run = s["run"]
+    assert s["env"]["PR_TEST_USER"] == "${{ inputs.pr-test-user }}" and s["env"]["TEST_COMMAND"] == "${{ inputs.test-command }}"
+    assert 'if [ -n "$PR_TEST_USER" ]' in run and '"$SM_TOOLS_DIR/bin/run-pr-tests.sh" --user "$PR_TEST_USER"' in run
+    assert '-- "$TEST_COMMAND"' in run and "inputs." not in run          # the command only ever travels through env/argv
+    assert "::warning::pr-test-user is not set" in run and 'bash -o pipefail -c "$TEST_COMMAND"' in run   # documented legacy path
+    assert run.index("run-pr-tests.sh") < run.index("rc=$?") < run.index('echo "status=')                # trusted code derives status
+
+
+def test_integrity_verified_before_reviewer_before_render_and_before_jira_comment():
+    v1, v2 = idx("Verify tools integrity before review"), idx("Verify tools integrity before render")
+    assert idx("Run deterministic checks") < v1 < idx("Run checker or attest covered work") < v2 < idx("Render append-only review comment")
+    for i in (v1, v2):
+        assert STEPS[i]["run"].strip() == '"$SM_TOOLS_DIR/bin/verify-tools-integrity.sh"' and "if" not in STEPS[i] and "continue-on-error" not in STEPS[i]
+    assert 'verify-tools-integrity.sh" ||' in STEPS[idx("Post pass comment to Jira")]["run"]
+
+
+def test_new_inputs_default_empty_strings():
+    inp = wf[True]["workflow_call"]["inputs"]
+    for k in ("pr-test-user", "staged-credentials-dir"):
+        assert inp[k]["default"] == "" and inp[k]["required"] is False and inp[k]["type"] == "string"
+
+
+def test_staged_credentials_only_read_through_the_dir_input():
+    assert "/etc/rfp-review" not in FULL and not [n for n, t in BIN_TEXTS.items() if "/etc/rfp-review" in t]
+    users = [s["name"] for s in STEPS if "staged-credentials-dir" in yaml.safe_dump(s)]
+    assert users == ["Read PR identity and Jira requirements", "Run checker or attest covered work"]
+    for n in users:
+        assert STEPS[idx(n)]["env"]["STAGED_CREDENTIALS_DIR"] == "${{ inputs.staged-credentials-dir }}"
+    ctx = STEPS[idx("Read PR identity and Jira requirements")]["run"]
+    assert "jira-email" in ctx and "jira-api-token" in ctx and '"$STAGED_CREDENTIALS_DIR/$1"' in ctx
+    assert not [s["name"] for s in STEPS if "STAGED_CREDENTIALS_DIR/bedrock-credentials" in s.get("run", "")]    # read only by run-supervised-review.sh
+    assert 'staged="$STAGED_CREDENTIALS_DIR/bedrock-credentials"' in BIN_TEXTS["run-supervised-review.sh"]
+    assert '"$here/sm-gcloud" secrets' in BIN_TEXTS["run-supervised-review.sh"] and '"$SM_TOOLS_DIR/bin/sm-gcloud" secrets' in ctx   # legacy flow kept
+
+
+def test_pinned_installs_run_from_the_tools_dir():
+    pig, pony = STEPS[idx("Install PiG")]["run"], STEPS[idx("Install upstream Ponytail skill")]["run"]
+    assert '"$SM_TOOLS_DIR/bin/install-pig.sh" --version "$PIG_VERSION" --pins-dir "$SM_TOOLS_DIR/bin/pins"' in pig
+    assert '"$SM_TOOLS_DIR/bin/install-ponytail.sh" --version "$PONYTAIL_VERSION" --pins-dir "$SM_TOOLS_DIR/bin/pins"' in pony
+    assert "curl" not in code(pig + pony) and "npm" not in code(pony).replace("opencode-ponytail", "")
+    assert "bin/pins" in wf[True]["workflow_call"]["inputs"]["pig-version"]["description"]
+    assert ROOT.joinpath("bin", "pins", "pig-0.7.0.sha256").read_text().count("\n") == 4
+
+
+def test_supervised_review_derives_every_executable_from_the_tools_dir():
+    src = BIN_TEXTS["run-supervised-review.sh"]
+    assert '"${SM_TOOLS_DIR:?}"' in src and 'SUPERVISOR_PROMPT="$SM_TOOLS_DIR/bin/supervisor-prompt.md"' in src
+    assert '"$SM_TOOLS_DIR/bin/launch-checker.sh"' in src
+    assert not {"SUPERVISOR_PROMPT", "SUPERVISOR_VALIDATOR"} & set(STEPS[idx("Run checker or attest covered work")]["env"])

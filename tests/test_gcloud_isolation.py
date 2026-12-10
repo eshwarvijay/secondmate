@@ -41,7 +41,7 @@ def shim(tmp_path, body):
 
 def test_isolate_step_order_and_text():
     i = NAMES.index(ISO)
-    assert [s.get("uses", "").split("@")[0] for s in STEPS[:i]] == ["actions/checkout"] * 2 and i == 2
+    assert [s.get("uses", "").split("@")[0] for s in STEPS[:i]] == ["actions/checkout", ""] and NAMES[1] == "Fetch pinned Secondmate tools" and i == 2
     assert NAMES.index(VERIFY) == i + 1
     run = step(ISO)["run"]
     assert "umask 077" in run and "mktemp -d" in run and "CLOUDSDK_CONFIG=$dir" in run and ">> \"$GITHUB_ENV\"" in run
@@ -102,9 +102,8 @@ def test_cleanup_script_removes_own_dir_and_credentials_but_refuses_outside_path
 def test_cleanup_revokes_inside_isolated_config_only(tmp_path):
     tmp_path = tmp_path.resolve()
     tmp = tmp_path / "tmp"; cfg = tmp / "secondmate-gcloud-9-1"; cfg.mkdir(parents=True); cfg.chmod(0o700)
-    (tmp_path / ".secondmate-tools").symlink_to(ROOT)
     log = tmp_path / "log"
-    env = shim(tmp_path, f'echo "$CLOUDSDK_CONFIG $*" >> {log}\n')
+    env = {**shim(tmp_path, f'echo "$CLOUDSDK_CONFIG $*" >> {log}\n'), "SM_TOOLS_DIR": str(ROOT)}
     assert run_script(step(CLEAN)["run"], {**env, "RUNNER_TEMP": str(tmp), "CLOUDSDK_CONFIG": str(cfg)}, tmp_path).returncode == 0
     assert log.read_text() == f"{cfg} auth revoke --all\n" and not cfg.exists()
 
@@ -194,7 +193,7 @@ def test_no_gcloud_invocation_outside_wrapper_and_verify():
         except UnicodeDecodeError: continue
         bad += [(p.name, n, l.strip()) for n, l in enumerate(text.splitlines(), 1) if not l.lstrip().startswith("#") and CMD.search(l)]
     assert not bad, bad
-    assert ".secondmate-tools/bin/sm-gcloud" in WF.read_text() and '"$here/sm-gcloud"' in ROOT.joinpath("bin", "run-supervised-review.sh").read_text()
+    assert '"$SM_TOOLS_DIR/bin/sm-gcloud"' in WF.read_text() and '"$here/sm-gcloud"' in ROOT.joinpath("bin", "run-supervised-review.sh").read_text()
 
 
 def test_every_sm_gcloud_call_in_workflow_is_after_verify():
@@ -269,8 +268,8 @@ def test_cleanup_does_not_follow_symlink(tmp_path):
     t = tmp_path.resolve(); tmp = t / "tmp"; tmp.mkdir()
     target = t / "foreign"; target.mkdir(); (target / "keep").write_text("x")
     link = tmp / "secondmate-gcloud-5-1-abcdef"; link.symlink_to(target)
-    (t / ".secondmate-tools").symlink_to(ROOT); log = t / "log"
-    env = shim(tmp_path, f"echo called >> {log}\n")
+    log = t / "log"
+    env = {**shim(tmp_path, f"echo called >> {log}\n"), "SM_TOOLS_DIR": str(ROOT)}
     assert run_script(step(CLEAN)["run"], {**env, "RUNNER_TEMP": str(tmp), "CLOUDSDK_CONFIG": str(link)}, t).returncode == 0
     assert not link.is_symlink() and (target / "keep").exists() and not log.exists()
 
@@ -278,8 +277,7 @@ def test_cleanup_does_not_follow_symlink(tmp_path):
 def test_cleanup_revalidates_after_revoke_and_keeps_a_swapped_dir(tmp_path):
     t = tmp_path.resolve(); tmp = t / "tmp"; tmp.mkdir()
     cfg = tmp / "secondmate-gcloud-6-1-abcdef"; cfg.mkdir(); cfg.chmod(0o700)
-    (t / ".secondmate-tools").symlink_to(ROOT)
     # the fake `auth revoke` replaces the dir with a different real (canonical, ours, 0700) dir holding a file
     swap = f'if [ "$1 $2" = "auth revoke" ]; then rm -rf "{cfg}"; mkdir -m 700 "{cfg}"; echo x > "{cfg}/foreign"; fi\n'
-    r = run_script(step(CLEAN)["run"], {**shim(tmp_path, swap), "RUNNER_TEMP": str(tmp), "CLOUDSDK_CONFIG": str(cfg)}, t)
+    r = run_script(step(CLEAN)["run"], {**shim(tmp_path, swap), "SM_TOOLS_DIR": str(ROOT), "RUNNER_TEMP": str(tmp), "CLOUDSDK_CONFIG": str(cfg)}, t)
     assert r.returncode == 0 and (cfg / "foreign").exists() and "::warning::" in r.stdout and "not deleting" in r.stdout
