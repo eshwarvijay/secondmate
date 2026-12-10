@@ -9,9 +9,15 @@ on:
         type: string
         default: eshwarvijay/secondmate
       secondmate-ref:
+        description: FULL 40- or 64-hex commit SHA of the Secondmate tools to run. Required (empty or a branch/tag name fails closed) unless allow-unpinned-tools-ref is true.
         required: false
         type: string
-        default: main
+        default: ""
+      allow-unpinned-tools-ref:
+        description: Legacy opt-out. When true, secondmate-ref may be a branch or tag; the executable tools are then MUTABLE and the integrity check only proves the checkout is self-consistent, not that it is the reviewed code. A loud warning is printed.
+        required: false
+        type: boolean
+        default: false
       runner:
         required: false
         type: string
@@ -176,18 +182,28 @@ jobs:
         env:
           TOOLS_REPO: ${{ inputs.secondmate-repository }}
           TOOLS_REF: ${{ inputs.secondmate-ref }}
+          ALLOW_UNPINNED: ${{ inputs.allow-unpinned-tools-ref }}
         run: |
           set -euo pipefail
           : "${RUNNER_TEMP:?}"
           printf '%s' "$TOOLS_REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' || { echo 'secondmate-repository must be owner/name.' >&2; exit 2; }
-          printf '%s' "$TOOLS_REF" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' || { echo 'secondmate-ref has unsafe characters.' >&2; exit 2; }
+          # The ref must be an immutable commit SHA: a branch tip "verified" against itself proves nothing.
+          if printf '%s' "$TOOLS_REF" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$'; then
+            pinned=1
+          elif [ "$ALLOW_UNPINNED" = true ] && printf '%s' "$TOOLS_REF" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$'; then
+            pinned=0
+            echo "::warning::allow-unpinned-tools-ref is true: secondmate-ref '$TOOLS_REF' is mutable, so the executable review tools are NOT pinned. The integrity check only proves the checkout is self-consistent."
+          else
+            echo "secondmate-ref must be a full 40-hex (or 64-hex) commit SHA (got '${TOOLS_REF:-<empty>}'). Pin the reviewed tools commit, or set allow-unpinned-tools-ref: true to accept a mutable branch (not recommended)." >&2
+            exit 2
+          fi
           dir="$(mktemp -d "$RUNNER_TEMP/secondmate-tools-XXXXXX")"
           dir="$(cd -P "$dir" && pwd -P)"
           git -C "$dir" init -q
           git -C "$dir" fetch -q --depth 1 "https://github.com/$TOOLS_REPO" "$TOOLS_REF"   # public repo: no token
           git -C "$dir" checkout -q --detach FETCH_HEAD
           sha="$(git -C "$dir" rev-parse HEAD)"
-          if printf '%s' "$TOOLS_REF" | grep -Eq '^[0-9a-f]{40}$' && [ "$sha" != "$TOOLS_REF" ]; then
+          if [ "$pinned" = 1 ] && [ "$sha" != "$TOOLS_REF" ]; then
             echo "Fetched $sha but $TOOLS_REF was requested." >&2; exit 1
           fi
           [ -z "$(git -C "$dir" status --porcelain --ignored)" ] || { echo 'Fresh tools checkout is not clean.' >&2; exit 1; }

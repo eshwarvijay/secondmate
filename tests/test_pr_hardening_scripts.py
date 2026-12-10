@@ -306,9 +306,9 @@ def test_verify_ignores_a_booby_trapped_git_config(tmp_path):
 
 # ---- the real 'Fetch pinned Secondmate tools' step against a local remote ----------------------------------------
 
-def run_fetch(tmp_path, ref, repo="o/r", remote=None):
+def run_fetch(tmp_path, ref, repo="o/r", remote=None, allow=False):
     rt = tmp_path / "rt"; rt.mkdir(exist_ok=True); genv = tmp_path / "ghenv"; genv.write_text("")
-    env = {**os.environ, "RUNNER_TEMP": str(rt), "GITHUB_ENV": str(genv), "TOOLS_REPO": repo, "TOOLS_REF": ref,
+    env = {**os.environ, "RUNNER_TEMP": str(rt), "GITHUB_ENV": str(genv), "TOOLS_REPO": repo, "TOOLS_REF": ref, "ALLOW_UNPINNED": "true" if allow else "false",
            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.file://{remote}/.insteadOf", "GIT_CONFIG_VALUE_0": "https://github.com/"}
     r = sh(["bash", "-c", STEPS["Fetch pinned Secondmate tools"]["run"]], env=env, cwd=tmp_path)
     return r, rt, dict(l.split("=", 1) for l in genv.read_text().splitlines())
@@ -323,9 +323,10 @@ def remote(tmp_path):
 
 def test_fetch_step_creates_pinned_readonly_tools_dir_outside_workspace(tmp_path, remote):
     base, d, sha = remote
-    for ref in (sha, "main"):
+    for ref in (sha,):
         r, rt, env = run_fetch(tmp_path, ref, remote=base)
         assert r.returncode == 0, r.stderr
+        assert "::warning::" not in r.stdout                               # a pinned SHA is silent
         tools = pathlib_resolve(env["SM_TOOLS_DIR"])
         assert tools.parent == rt.resolve() and tools.name.startswith("secondmate-tools-") and env["SM_TOOLS_SHA"] == sha and env["PYTHONDONTWRITEBYTECODE"] == "1"
         assert git(tools, "rev-parse", "HEAD") == sha and git(tools, "status", "--porcelain", "--ignored") == ""
@@ -340,9 +341,29 @@ def pathlib_resolve(p):
     return pathlib.Path(p).resolve()
 
 
+@pytest.mark.parametrize("ref", ["main", "", "v1", "refs/heads/main", "HEAD", "abc1234", "SHA"])
+def test_fetch_step_refuses_a_mutable_or_short_ref_by_default(tmp_path, remote, ref):
+    base, d, sha = remote
+    ref = sha[:7] if ref == "abc1234" else sha[:39] if ref == "SHA" else ref
+    r, rt, env = run_fetch(tmp_path, ref, remote=base)
+    assert r.returncode == 2 and "full 40-hex" in r.stderr and "allow-unpinned-tools-ref" in r.stderr
+    assert "SM_TOOLS_DIR" not in env and not list(rt.glob("secondmate-tools-*"))      # nothing was fetched at all
+
+
+def test_fetch_step_optout_allows_a_branch_with_a_loud_warning(tmp_path, remote):
+    base, d, sha = remote
+    r, rt, env = run_fetch(tmp_path, "main", remote=base, allow=True)
+    assert r.returncode == 0, r.stderr
+    assert "::warning::allow-unpinned-tools-ref is true" in r.stdout and "mutable" in r.stdout and "self-consistent" in r.stdout
+    assert env["SM_TOOLS_SHA"] == sha
+    for bad in ("", "--upload-pack=x", "bad ref"):      # the opt-out is not a bypass of the character check
+        r, rt, env = run_fetch(tmp_path, bad, remote=base, allow=True)
+        assert r.returncode == 2, bad
+
+
 def test_fetch_step_rejects_unsafe_inputs_and_wrong_sha(tmp_path, remote):
     base, d, sha = remote
-    for repo, ref in (("o/r", "--upload-pack=touch /tmp/x"), ("o/r", "-x"), ("../etc/r", "main"), ("o r/x", "main"), ("o/r", "bad ref"), ("o/r", "0" * 40)):
+    for repo, ref in (("o/r", "--upload-pack=touch /tmp/x"), ("o/r", "-x"), ("../etc/r", sha), ("o r/x", sha), ("o/r", "bad ref"), ("o/r", "0" * 40)):
         r, rt, env = run_fetch(tmp_path, ref, repo=repo, remote=base)
         assert r.returncode != 0 and "SM_TOOLS_DIR" not in env, (repo, ref)
 

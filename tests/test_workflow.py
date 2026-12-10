@@ -184,3 +184,39 @@ def test_supervised_review_derives_every_executable_from_the_tools_dir():
     assert '"${SM_TOOLS_DIR:?}"' in src and 'SUPERVISOR_PROMPT="$SM_TOOLS_DIR/bin/supervisor-prompt.md"' in src
     assert '"$SM_TOOLS_DIR/bin/launch-checker.sh"' in src
     assert not {"SUPERVISOR_PROMPT", "SUPERVISOR_VALIDATOR"} & set(STEPS[idx("Run checker or attest covered work")]["env"])
+
+
+def test_tools_ref_must_be_a_full_sha_unless_explicitly_opted_out():
+    inp = wf[True]["workflow_call"]["inputs"]
+    assert inp["secondmate-ref"]["default"] == "" and inp["secondmate-ref"]["required"] is False       # no mutable default
+    o = inp["allow-unpinned-tools-ref"]
+    assert o["type"] == "boolean" and o["default"] is False and o["required"] is False
+    s = STEPS[idx("Fetch pinned Secondmate tools")]
+    assert s["env"]["ALLOW_UNPINNED"] == "${{ inputs.allow-unpinned-tools-ref }}"
+    run = s["run"]
+    assert "[0-9a-f]{40}|[0-9a-f]{64}" in run and '"$ALLOW_UNPINNED" = true' in run and "::warning::allow-unpinned-tools-ref is true" in run
+    assert run.index("exit 2") < run.index("git -C \"$dir\" init")            # refusal happens before anything is created or fetched
+    assert 'if [ "$pinned" = 1 ] && [ "$sha" != "$TOOLS_REF" ]' in run
+
+
+def test_docs_claim_pinning_only_where_enforced_and_document_the_residual_and_ci():
+    readme, arch = ROOT.joinpath("README.md").read_text(), ROOT.joinpath("docs", "ARCHITECTURE.md").read_text()
+    for t in (readme, arch):
+        assert "allow-unpinned-tools-ref" in t and "Require workflows to pass" in t and "CODEOWNERS" in t and "pull_request_target" in t
+        assert "writer" in t.lower() and "tests.yml" in t
+    assert "full 40-hex" in readme and "full 40-hex" in arch
+
+
+def test_repo_tests_workflow_is_pinned_least_privilege_and_runs_the_docker_reproduction():
+    p = ROOT.joinpath(".github", "workflows", "tests.yml"); t = p.read_text(); w = yaml.safe_load(t)
+    assert set(w[True]) == {"pull_request", "push"} and w[True]["push"]["branches"] == ["main"]
+    assert w["permissions"] == {"contents": "read"} and "secrets." not in t and "permissions" not in w["jobs"]["tests"]
+    assert w["jobs"]["tests"]["runs-on"] == "ubuntu-latest"
+    uses = [s["uses"] for s in w["jobs"]["tests"]["steps"] if "uses" in s]
+    assert uses and all(re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", u) for u in uses)
+    assert all(re.search(re.escape(u) + r" # v\d", t) for u in uses)
+    checkout = next(s for s in w["jobs"]["tests"]["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] is False
+    runs = "\n".join(s.get("run", "") for s in w["jobs"]["tests"]["steps"])
+    assert "pip install" in runs and "pytest" in runs and "pyyaml" in runs.lower()
+    assert "SM_DOCKER_TESTS=1 python3 -B -m pytest tests -q" in runs
