@@ -218,5 +218,25 @@ def test_repo_tests_workflow_is_pinned_least_privilege_and_runs_the_docker_repro
     checkout = next(s for s in w["jobs"]["tests"]["steps"] if s.get("uses", "").startswith("actions/checkout@"))
     assert checkout["with"]["persist-credentials"] is False
     runs = "\n".join(s.get("run", "") for s in w["jobs"]["tests"]["steps"])
-    assert "pip install" in runs and "pytest" in runs and "pyyaml" in runs.lower()
+    assert "pytest" in runs
+    pip = [l.strip() for l in runs.splitlines() if "pip install" in l]
+    assert pip == ["python3 -m pip install --require-hashes --no-deps -r tests/requirements-ci.txt"]   # nothing unpinned/unhashed
+    py = next(s for s in w["jobs"]["tests"]["steps"] if s.get("uses", "").startswith("actions/setup-python@"))
+    assert re.fullmatch(r"\d+\.\d+\.\d+", py["with"]["python-version"])                                # exact interpreter, not the image default
     assert "SM_DOCKER_TESTS=1 python3 -B -m pytest tests -q" in runs
+
+
+def test_ci_requirements_are_hash_locked_with_every_dependency_hashed():
+    lines = ROOT.joinpath("tests", "requirements-ci.txt").read_text().splitlines()
+    reqs = [i for i, l in enumerate(lines) if re.match(r"^[A-Za-z0-9_.-]+==[^\s;]+( ;.*)? \\$", l)]
+    assert {lines[i].split("==")[0].lower() for i in reqs} >= {"pytest", "pyyaml", "pluggy", "iniconfig", "packaging"}   # transitive deps are listed
+    for i in reqs:
+        block = []
+        for l in lines[i + 1:]:
+            if not l.startswith("    "): break
+            block.append(l.strip())
+        assert any(re.match(r"--hash=sha256:[0-9a-f]{64}( \\)?$", b) for b in block), lines[i]
+    # no requirement line without a pin or hash anywhere (editable/URL/unpinned entries)
+    assert not [l for l in lines if l and not l.startswith(("#", " ")) and l not in {lines[i] for i in reqs}]
+    assert "--generate-hashes" in lines[3] and "requirements-ci.in" in lines[3]                       # the compile command is documented in the header
+    assert ROOT.joinpath("tests", "requirements-ci.in").read_text().split() == ["pytest", "pyyaml"]

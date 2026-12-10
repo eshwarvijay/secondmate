@@ -20,8 +20,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: "3.12"
+          python-version: "3.12.10"   # exact: tests/requirements-ci.txt is locked for CPython 3.12 on Linux
       - name: Install test dependencies
-        run: python3 -m pip install pytest pyyaml
+        run: python3 -m pip install --require-hashes --no-deps -r tests/requirements-ci.txt
       - name: Run tests (including the docker isolation reproduction)
         run: SM_DOCKER_TESTS=1 python3 -B -m pytest tests -q
