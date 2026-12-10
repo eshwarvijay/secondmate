@@ -542,14 +542,24 @@ jobs:
         if: always()
         run: |
           # Best effort, never fails the job; only ever deletes our own per-run dir directly under RUNNER_TEMP.
+          # Threat model: defends against leftover state and other OS users. A concurrent process running as the runner's own
+          # OS user is out of scope (it already owns this dir, the environment and every credential file); the checks below
+          # are a best-effort guard against a substituted dir at check time, not a TOCTOU-proof lock.
+          sid() { stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null; }
           d="${CLOUDSDK_CONFIG:-}"
           rt="$(cd -P "${RUNNER_TEMP:-/nonexistent}" 2>/dev/null && pwd -P)" || rt=""
           if [ -n "$d" ] && [ -n "$rt" ] && [ "$(dirname "$d")" = "$rt" ] && case "$(basename "$d")" in secondmate-gcloud-*) true ;; *) false ;; esac; then
             if [ -L "$d" ]; then
               rm -f -- "$d" || true   # never follow a symlink: drop the link only
-            else
-              [ -d "$d" ] && [ -x .secondmate-tools/bin/sm-gcloud ] && SM_GCLOUD_PREVERIFY=1 .secondmate-tools/bin/sm-gcloud auth revoke --all >/dev/null 2>&1 || true
-              rm -rf -- "$d" || true
+            elif [ -d "$d" ]; then
+              id0="$(sid "$d")" || id0=""
+              # Slow part first, then re-validate right before deleting (same dir identity, still ours, still canonical).
+              [ -x .secondmate-tools/bin/sm-gcloud ] && SM_GCLOUD_PREVERIFY=1 .secondmate-tools/bin/sm-gcloud auth revoke --all >/dev/null 2>&1 || true
+              if [ -n "$id0" ] && [ ! -L "$d" ] && [ -O "$d" ] && [ "$(cd -P "$d" 2>/dev/null && pwd -P)" = "$d" ] && [ "$(sid "$d")" = "$id0" ]; then
+                rm -rf -- "$d" || true
+              else
+                echo "::warning::gcloud config dir changed during cleanup; not deleting $d"
+              fi
             fi
           fi
           [ -z "${RUNNER_TEMP:-}" ] || rm -f -- "$RUNNER_TEMP/secondmate-bedrock-credentials" || true

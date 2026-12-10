@@ -273,3 +273,13 @@ def test_cleanup_does_not_follow_symlink(tmp_path):
     env = shim(tmp_path, f"echo called >> {log}\n")
     assert run_script(step(CLEAN)["run"], {**env, "RUNNER_TEMP": str(tmp), "CLOUDSDK_CONFIG": str(link)}, t).returncode == 0
     assert not link.is_symlink() and (target / "keep").exists() and not log.exists()
+
+
+def test_cleanup_revalidates_after_revoke_and_keeps_a_swapped_dir(tmp_path):
+    t = tmp_path.resolve(); tmp = t / "tmp"; tmp.mkdir()
+    cfg = tmp / "secondmate-gcloud-6-1-abcdef"; cfg.mkdir(); cfg.chmod(0o700)
+    (t / ".secondmate-tools").symlink_to(ROOT)
+    # the fake `auth revoke` replaces the dir with a different real (canonical, ours, 0700) dir holding a file
+    swap = f'if [ "$1 $2" = "auth revoke" ]; then rm -rf "{cfg}"; mkdir -m 700 "{cfg}"; echo x > "{cfg}/foreign"; fi\n'
+    r = run_script(step(CLEAN)["run"], {**shim(tmp_path, swap), "RUNNER_TEMP": str(tmp), "CLOUDSDK_CONFIG": str(cfg)}, t)
+    assert r.returncode == 0 and (cfg / "foreign").exists() and "::warning::" in r.stdout and "not deleting" in r.stdout

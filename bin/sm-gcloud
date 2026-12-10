@@ -3,6 +3,10 @@
 # isolated CLOUDSDK_CONFIG (never the shared runner's persistent one), with ambient credential/identity
 # overrides removed, and only after bin/verify-gcloud-identity.sh has written the verified marker.
 # `sm-gcloud --check-config` only validates the config dir (used by verify before it writes the marker).
+# Threat model: defends against LEFTOVER state from earlier jobs and OTHER OS users (0700 random dir under the runner's
+# private RUNNER_TEMP, validated at call time). A concurrent process running as the SAME OS user as the runner is out of
+# scope: it already owns the dir, the environment and every credential file. These checks are a best-effort fail-closed
+# guard, not a TOCTOU-proof lock.
 set -euo pipefail
 d="${CLOUDSDK_CONFIG:-}"
 bad() { echo "sm-gcloud: $1" >&2; exit 1; }
