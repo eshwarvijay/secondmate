@@ -10,7 +10,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Claude_Code-plugin-6E56CF?style=flat-square" alt="Claude Code plugin" />
-  <img src="https://img.shields.io/badge/version-0.1.51-4C8BF5?style=flat-square" alt="version 0.1.51" />
+  <img src="https://img.shields.io/badge/version-0.1.52-4C8BF5?style=flat-square" alt="version 0.1.52" />
   <img src="https://img.shields.io/badge/bash_+_python-informational?style=flat-square" alt="bash + python" />
   <img src="https://img.shields.io/badge/license-MIT-3FB950?style=flat-square" alt="MIT" />
   <img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/eshwarvijay/secondmate/main/.github/badge-clones.json&style=flat-square" alt="clones" />
@@ -109,6 +109,11 @@ flowchart LR
 | `bin/jira-pass-comment.py` | Renders (`render`, exit 3 unless the final state is a pass) and idempotently posts (`post`, urllib only, one comment per PR via a comment property) a short Jira "automated review passed" comment built from review history; never transitions an issue, HTTP errors print status only; `selfcheck` |
 | `bin/sm-gcloud` | The only way the review workflow/scripts call `gcloud`: fails closed unless `CLOUDSDK_CONFIG` is the per-run isolated dir and the identity marker exists, and runs gcloud with ambient credential/identity env vars removed (`env -u`) |
 | `bin/verify-gcloud-identity.sh` | Logs the gcloud account for the run and fails unless it equals `EXPECTED_GCLOUD_ACCOUNT` (when set); writes the marker `sm-gcloud` requires |
+| `bin/verify-tools-integrity.sh` | Fails closed (exit 1) unless `$SM_TOOLS_DIR` is a plain git checkout at exactly `$SM_TOOLS_SHA` with an empty `git status --porcelain --ignored` (an edited script, a planted `json.py` or a `__pycache__` all show up); ignores a booby-trapped `.git/config` (`core.fsmonitor`/hooks). The workflow runs it before the reviewer, before the render step and in the Jira pass-comment step; `--selfcheck` |
+| `bin/run-pr-tests.sh` | `--user U --workspace W --log FILE -- '<cmd>'`: runs the PR's own test command as a separate unprivileged OS user (`sudo -n -u U`). Exit 2 and nothing run unless `sudo -n -u U` works AND an isolation self-test passes as U (TCP connect to `169.254.169.254:80` fails; `$SM_TOOLS_DIR`, `$RUNNER_TEMP` and W are not writable). Then: wipe `/home/U/work`, copy W with `tar` (symlinks archived, never followed), run `env -i HOME=/home/U PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 CI=true TERM=dumb bash -o pipefail -c 'cd /home/U/work && <cmd>'` with output teed to FILE, then always kill every remaining process of U and remove the work dir. Exit status = the command's; `--selfcheck` |
+| `bin/install-pig.sh` | `--version V --pins-dir bin/pins --install-dir D [--archive PATH]`: installs PiG only if the archive's sha256 equals the line for this platform in `bin/pins/pig-<V>.sha256` (verified BEFORE extracting; only the regular file `pig-<V>-<platform>/pig` is extracted, links rejected; missing pin/platform line/mismatch = exit 2, nothing installed); download from the pinned GitHub release URL with `curl --proto =https --tlsv1.2`; `--selfcheck` |
+| `bin/install-ponytail.sh` | `--version V --pins-dir bin/pins --dest D [--tarball PATH]`: same for the `opencode-ponytail` npm tarball against the SRI in `bin/pins/ponytail-<V>.integrity`; extracted with `tar` (no npm, no lifecycle scripts) to `D/node_modules/opencode-ponytail`; links/traversal rejected; `--selfcheck` |
+| `bin/pins/` | Reviewed pin files for the two installers (`pig-0.7.0.sha256`, `ponytail-4.7.3.integrity`). They live in the tools repo on purpose: a caller cannot bump a downloaded binary without bumping the reviewed `secondmate-ref` SHA |
 | `bin/build-supervisor-context.py` | Assembles the bounded, prioritised supervisor context. Cap in ESTIMATED TOKENS (`ceil(bytes/3)`), default/range/flag/env in the **Context caps** table; an out-of-range value exits 2 and the output is ALWAYS <= the cap. Priority when the cap bites: (a) the full diff (cut only at file boundaries), (b) header + review-context, (c) prior-state text, (d) full attestation(s) matching the PR's Jira key, (e) trusted comments, (f) full attestations of other tasks that OVERLAP the changed paths, (g) changed-paths list, (h) one-line index of ALL remaining attestations, (i) unchanged-comment listings. Every cut is announced in a `## CONTEXT NOTICE` (counts + names/ids) and in the PR comment (`### Context notice`); `context-report.json` (counts + ids only) feeds the comment's `### Context used`. `selfcheck` |
 | `bin/build-supervisor-context.py` (security) | Attestations are read ONLY from the PR's BASE commit tree (`git ls-tree`/`git cat-file` argv lists; regular blobs `audit/reviews/<safe-name>.json` only, symlinks/submodules/trees rejected and counted as `skipped_non_regular`, <= 256 KiB, <= 500 files) - never from the PR checkout; the review never reads `audit/flow`, `audit/decision` or `decisions.jsonl`. Overlap rule: path tokens (`dir/file.ext[:LINE]`) in an attestation's findings/diagnostics equal a changed path, or sit in the same parent directory (<= 3 components deep) as one. `--base-sha` must be a full hex SHA. |
 | `bin/dispatch-report.py` | Parses a sub-supervisor's final output for the fan-out pattern below — exactly one of `SM_DONE_MERGED:<sha>` / `SM_STUCK_NEED_HUMAN:<reason>` / `SM_REFUSED:<reason>` / `SM_READY_UNMERGED:<sha>`, anchored at start-of-line so a tag echoed mid-prose (e.g. from the sub-supervisor's own instructions) can't be mistaken for the real signal; last matching line wins → exit `0` done-merged / `1` refused / `2` stuck / `3` no tag found / `4` ready-unmerged. `SM_READY_UNMERGED` (exit 4) is distinct from `SM_DONE_MERGED` (exit 0): it means a batch-trigger sub-supervisor reached verify-gate PASS without merging itself, never conflated with "integration done" |
@@ -192,11 +197,24 @@ jobs:
 
 The caller must grant `contents: read`, `pull-requests: write`, and `checks: write`, configure
 `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` as secrets. The workflow installs the
-pinned [PiG](https://pi-in-go.dev/) release and uses its `pig` binary; the runner still needs
+hash-pinned [PiG](https://pi-in-go.dev/) release (`bin/pins/`, no `curl | sh`) and uses its `pig` binary; the runner still needs
 `jq`, `gh`, Python 3, Git, and approved Bedrock inference-profile access. The workflow creates an
 append-only v1/v2/... comment conversation; only a trusted bot's latest state for the PR is used
 as the next review's memory. It skips fork PRs rather than exposing secrets. Set the workflow's
 `secondmate-repository`/`secondmate-ref` inputs when publishing from another organization.
+
+### Hardened tools, PR-test user, staged credentials and pinned downloads
+
+Three review findings are closed by construction (not by comment):
+
+- **Tools outside the PR workspace.** Step `Fetch pinned Secondmate tools` does `git init` + `git fetch --depth 1` + `checkout --detach` of `secondmate-repository`@`secondmate-ref` into a fresh `mktemp -d "$RUNNER_TEMP/secondmate-tools-XXXXXX"` (public repo, no token), checks `rev-parse HEAD` equals a 40-hex ref, a clean `git status --porcelain --ignored`, `chmod -R go-w`, and exports `SM_TOOLS_DIR`, `SM_TOOLS_SHA` and `PYTHONDONTWRITEBYTECODE=1`. Nothing executable is read from the workspace any more (no `.secondmate-tools/` path exists), so PR test code cannot overwrite or shadow a script. `bin/verify-tools-integrity.sh` re-checks that tree right before the reviewer step, right before the render step and in the Jira pass-comment step. The PR checkout uses `persist-credentials: false`. Pass a full commit SHA as `secondmate-ref` to pin the tools exactly.
+- **PR tests as another OS user** (input `pr-test-user`, default empty). When set, step `Run deterministic checks` calls `bin/run-pr-tests.sh`, which runs `test-command` on a copy of the workspace as that user (see the table row for the self-test and scrubbed environment) and the TRUSTED step derives `status` from its exit code. The runner provides the user: passwordless `sudo -n -u <user>` for the runner user, HOME `/home/<user>`, no read access to `/opt/actions-runner`, `RUNNER_TEMP` or the staged dir, `uv`/`node` in `/usr/local/bin`, and the metadata server blocked for every non-root OS user. When empty the old same-user `bash -c` path remains with a `::warning::` (legacy, documented weaker mode: the PR's tests can tamper with the review).
+- **Staged credentials** (input `staged-credentials-dir`, default empty, e.g. `/etc/rfp-review/secrets`). When set, the Jira-context step reads `jira-email` / `jira-api-token` and `run-supervised-review.sh` copies `bedrock-credentials` (umask 077, to `$RUNNER_TEMP/secondmate-bedrock-credentials`, removed on exit) from that root-owned dir instead of calling `sm-gcloud` (which can no longer work once the metadata server is blocked). Each file must be a regular, non-empty, non-symlink file or the run fails closed; values are masked, never echoed; trailing newlines are stripped. When empty the `sm-gcloud` flow is unchanged. The Jira pass comment still uses `JIRA_COMMENT_*` GitHub secrets (or `sm-gcloud` if a caller configured it) and is skipped when unavailable.
+- **Pinned downloads.** No `curl | sh`: `bin/install-pig.sh` and `bin/install-ponytail.sh` verify a sha256 / npm SRI pin from `bin/pins/` before extracting. Every `uses:` is pinned to a commit SHA (`actions/checkout` v4.2.2, `actions/upload-artifact` v4.6.2, `actions/github-script` v7.0.1). Other downloads in the review path: none (GitHub/Jira API JSON is data, `jq`/`git`/`python3` come from the runner image).
+
+**Bumping pig or ponytail** (a PR to this repo, then bump the callers' `secondmate-ref` SHA): get the digests with `gh release view vX.Y.Z -R Pi-in-Go/PiG --json assets` (use the `digest` of the four `pig-X.Y.Z-{linux,darwin}-{amd64,arm64}.tar.gz` assets of an immutable release) and write them as `<sha256>  <archive name>` lines to `bin/pins/pig-X.Y.Z.sha256`; for ponytail use `npm view opencode-ponytail@X.Y.Z dist.integrity` as the single line of `bin/pins/ponytail-X.Y.Z.integrity`. Commit the pin file, then set `pig-version` / `ponytail-version` in the caller. A version without a pin file fails closed.
+
+Tests: `tests/test_workflow.py` (structure: no pipe-to-shell, SHA-pinned actions, no tools path in the workspace, integrity ordering), `tests/test_pr_hardening_scripts.py` (installers, `run-pr-tests.sh` with a fake `sudo`, the real fetch/context steps) and the opt-in container reproduction `SM_DOCKER_TESTS=1 pytest tests/test_pr_test_isolation_docker.py` (ubuntu:22.04, real users, a fake metadata server and the runner's iptables guard: all attacks fail isolated, succeed in the legacy same-user control).
 
 ### gcloud isolation on shared runners
 
@@ -208,7 +226,7 @@ On a shared self-hosted runner another repo's job can leave a keyed service-acco
 - **Cleans up**: the final `if: always()` step best-effort revokes inside the isolated config, re-validates the dir (same device:inode as before the revoke, not a symlink, owned, canonical; otherwise it warns and deletes nothing), then deletes it plus the Bedrock credentials temp file.
 - **Threat model**: this defends against leftover state from earlier jobs and against other OS users. A concurrent process running as the runner's own OS user is out of scope (it already owns the dir, the environment and every credential file); the checks are a best-effort fail-closed guard at check time, not a TOCTOU-proof lock.
 
-Ask the runner admin: no keyed-SA login may persist across jobs (deploy workflows should use an isolated `CLOUDSDK_CONFIG` or `gcloud auth revoke`; reset the VM's gcloud config). A dedicated runner is the longer-term fix. Not changed: the deterministic test step runs PR-controlled code, which can still reach the VM metadata identity (pre-existing, out of scope).
+Ask the runner admin: no keyed-SA login may persist across jobs (deploy workflows should use an isolated `CLOUDSDK_CONFIG` or `gcloud auth revoke`; reset the VM's gcloud config). A dedicated runner is the longer-term fix. With `pr-test-user` + `staged-credentials-dir` (see above) the PR-controlled test step no longer shares the OS user and the runner VM blocks the metadata server for non-root users; without them that exposure remains (legacy mode).
 
 ### Verification notes
 
@@ -275,6 +293,10 @@ credentials only you can supply.
 |---|---|---|
 | `SM_CHECKER_HARNESS` | `pi` | checker CLI |
 | `SM_CHECKER_PROVIDER` | `amazon-bedrock` | checker provider |
+| `SM_TOOLS_DIR` / `SM_TOOLS_SHA` | set by the workflow | absolute path / commit sha of the pinned tools checkout outside the PR workspace; read by `bin/verify-tools-integrity.sh`, `bin/run-pr-tests.sh` and `bin/run-supervised-review.sh` |
+| `STAGED_CREDENTIALS_DIR` | empty | root-owned dir with `bedrock-credentials`, `jira-email`, `jira-api-token`; set from the `staged-credentials-dir` input, read by `bin/run-supervised-review.sh` (empty = `sm-gcloud` flow) |
+| `SM_PR_TEST_HOME_BASE` | `/home` | `bin/run-pr-tests.sh`: parent of the PR-test user's home (tests only) |
+| `SM_PR_TEST_PROBE` | `169.254.169.254:80` | `bin/run-pr-tests.sh`: host:port its isolation self-test must NOT be able to connect to (tests only) |
 | `SM_CONTEXT_MAX_TOKENS` | `350000` (range 3000..800000) | total cap, in estimated tokens, of the CI supervisor context built by `bin/build-supervisor-context.py` (`--max-tokens` wins; see the **Context caps** table) |
 | `SM_CHECKER_MODEL` | `global.openai.gpt-5.6-terra` | checker model (a **different family** than the maker) |
 | `SM_CHECKER_THINKING` | `high` | checker reasoning effort |
@@ -333,6 +355,8 @@ bin/verdict.py selfcheck && bin/loop-guard.sh selfcheck && bin/verify-gate.sh --
   && bin/hold-watch.sh --selfcheck \
   && bin/pr-review-context.py selfcheck && bin/jira-pass-comment.py selfcheck && bin/build-supervisor-context.py selfcheck \
   && bin/review-attestation.py selfcheck \
+  && bin/verify-tools-integrity.sh --selfcheck && bin/run-pr-tests.sh --selfcheck \
+  && bin/install-pig.sh --selfcheck && bin/install-ponytail.sh --selfcheck \
   && echo ALL_OK
 claude plugin validate .
 ```

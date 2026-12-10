@@ -21,7 +21,7 @@ on:
         required: true
         type: string
       pig-version:
-        description: PiG version to install from the verified upstream release archive.
+        description: PiG version to install. The archive is downloaded from the upstream release and installed ONLY if its sha256 equals the pin in bin/pins/pig-<version>.sha256 of the (reviewed, pinned) tools repo.
         required: false
         type: string
         default: 0.7.0
@@ -46,7 +46,7 @@ on:
         type: string
         default: ""
       ponytail-version:
-        description: Optional exact npm version of the upstream Ponytail skill to load into PiG.
+        description: Optional exact npm version of the upstream Ponytail skill to load into PiG. Installed ONLY if the registry tarball matches the integrity pin in bin/pins/ponytail-<version>.integrity of the tools repo.
         required: false
         type: string
         default: ""
@@ -115,6 +115,16 @@ on:
         required: false
         type: string
         default: ""
+      pr-test-user:
+        description: OS user (passwordless `sudo -n -u`, no read access to the runner dir/RUNNER_TEMP/staged dir, metadata server blocked) that runs the PR's test-command. Empty = legacy mode, the PR tests share the reviewer's OS user (weaker).
+        required: false
+        type: string
+        default: ""
+      staged-credentials-dir:
+        description: Root-owned dir provided by the runner with the files bedrock-credentials, jira-email and jira-api-token. When set, the trusted steps read their secrets from it instead of calling gcloud. Empty = legacy sm-gcloud flow.
+        required: false
+        type: string
+        default: ""
       lenses:
         required: false
         type: string
@@ -154,18 +164,40 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout reviewed PR
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+          persist-credentials: false   # no token left in .git/config for PR test code to steal
 
-      - name: Checkout Secondmate tools
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.secondmate-repository }}
-          ref: ${{ inputs.secondmate-ref }}
-          path: .secondmate-tools
-          fetch-depth: 1
+      # The tools must live OUTSIDE the PR workspace: PR test code can write the workspace, so a tools checkout inside it could be
+      # overwritten or shadowed (a planted json.py next to a script) and make the verdict steps return `pass` without a real review.
+      - name: Fetch pinned Secondmate tools
+        env:
+          TOOLS_REPO: ${{ inputs.secondmate-repository }}
+          TOOLS_REF: ${{ inputs.secondmate-ref }}
+        run: |
+          set -euo pipefail
+          : "${RUNNER_TEMP:?}"
+          printf '%s' "$TOOLS_REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' || { echo 'secondmate-repository must be owner/name.' >&2; exit 2; }
+          printf '%s' "$TOOLS_REF" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' || { echo 'secondmate-ref has unsafe characters.' >&2; exit 2; }
+          dir="$(mktemp -d "$RUNNER_TEMP/secondmate-tools-XXXXXX")"
+          dir="$(cd -P "$dir" && pwd -P)"
+          git -C "$dir" init -q
+          git -C "$dir" fetch -q --depth 1 "https://github.com/$TOOLS_REPO" "$TOOLS_REF"   # public repo: no token
+          git -C "$dir" checkout -q --detach FETCH_HEAD
+          sha="$(git -C "$dir" rev-parse HEAD)"
+          if printf '%s' "$TOOLS_REF" | grep -Eq '^[0-9a-f]{40}$' && [ "$sha" != "$TOOLS_REF" ]; then
+            echo "Fetched $sha but $TOOLS_REF was requested." >&2; exit 1
+          fi
+          [ -z "$(git -C "$dir" status --porcelain --ignored)" ] || { echo 'Fresh tools checkout is not clean.' >&2; exit 1; }
+          chmod -R go-w "$dir"
+          {
+            echo "SM_TOOLS_DIR=$dir"
+            echo "SM_TOOLS_SHA=$sha"
+            echo "PYTHONDONTWRITEBYTECODE=1"
+          } >> "$GITHUB_ENV"
+          SM_TOOLS_DIR="$dir" SM_TOOLS_SHA="$sha" "$dir/bin/verify-tools-integrity.sh"
 
       # Not job-level env: the `runner` context is unavailable in jobs.<id>.env, so a step exports the per-run dir via GITHUB_ENV.
       - name: Isolate gcloud configuration
@@ -183,7 +215,8 @@ jobs:
       - name: Verify gcloud identity
         env:
           EXPECTED_GCLOUD_ACCOUNT: ${{ inputs.expected-gcloud-account }}
-        run: .secondmate-tools/bin/verify-gcloud-identity.sh
+        run: |
+          "$SM_TOOLS_DIR/bin/verify-gcloud-identity.sh"
 
       - name: Install PiG
         env:
@@ -191,7 +224,8 @@ jobs:
           PIG_INSTALL_DIR: ${{ runner.temp }}/pig-bin
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error --location https://pi-in-go.dev/install.sh | sh
+          # Pinned: the archive hash comes from bin/pins in the reviewed tools checkout; nothing is piped to a shell.
+          "$SM_TOOLS_DIR/bin/install-pig.sh" --version "$PIG_VERSION" --pins-dir "$SM_TOOLS_DIR/bin/pins" --install-dir "$PIG_INSTALL_DIR"
           "$PIG_INSTALL_DIR/pig" --version
           echo "$PIG_INSTALL_DIR" >> "$GITHUB_PATH"
 
@@ -202,8 +236,8 @@ jobs:
           PONYTAIL_DIR: ${{ runner.temp }}/ponytail
         run: |
           set -euo pipefail
-          # No lifecycle scripts run in the credential-bearing review job.
-          npm install --ignore-scripts --no-save --prefix "$PONYTAIL_DIR" "opencode-ponytail@$PONYTAIL_VERSION"
+          # Integrity-pinned tarball, extracted with tar: npm is not used and no lifecycle script can run.
+          "$SM_TOOLS_DIR/bin/install-ponytail.sh" --version "$PONYTAIL_VERSION" --pins-dir "$SM_TOOLS_DIR/bin/pins" --dest "$PONYTAIL_DIR"
           test -f "$PONYTAIL_DIR/node_modules/opencode-ponytail/skills/ponytail/SKILL.md"
 
       - name: Read PR identity and Jira requirements
@@ -218,6 +252,7 @@ jobs:
           JIRA_EMAIL_SECRET_VALUE: ${{ secrets.JIRA_EMAIL }}
           JIRA_API_TOKEN_SECRET_VALUE: ${{ secrets.JIRA_API_TOKEN }}
           JIRA_AC_FIELD: ${{ inputs.jira-acceptance-criteria-field }}
+          STAGED_CREDENTIALS_DIR: ${{ inputs.staged-credentials-dir }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BRANCH: ${{ github.event.pull_request.head.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -229,13 +264,23 @@ jobs:
           JIRA_BASE_URL="${JIRA_BASE_URL_SECRET:-$JIRA_BASE_URL_INPUT}"
           JIRA_EMAIL="${JIRA_EMAIL_SECRET_VALUE:-}"
           JIRA_API_TOKEN="${JIRA_API_TOKEN_SECRET_VALUE:-}"
-          if [ -z "$JIRA_EMAIL" ] || [ -z "$JIRA_API_TOKEN" ]; then
+          staged() { # runner-staged file: regular, non-symlink, non-empty; command substitution strips the trailing newline
+            local f="$STAGED_CREDENTIALS_DIR/$1"
+            { [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ]; } || { echo "Missing, empty or non-regular staged credential: $1" >&2; return 1; }
+            cat "$f"
+          }
+          if [ -n "$JIRA_EMAIL" ] && [ -n "$JIRA_API_TOKEN" ]; then
+            :
+          elif [ -n "$STAGED_CREDENTIALS_DIR" ]; then
+            JIRA_EMAIL="$(staged jira-email)" || exit 2
+            JIRA_API_TOKEN="$(staged jira-api-token)" || exit 2
+          else
             test -n "$JIRA_GCP_PROJECT" && test -n "$JIRA_EMAIL_SECRET" && test -n "$JIRA_API_TOKEN_SECRET" || {
               echo 'Provide GitHub Jira secrets or the GCP Secret Manager project and both secret names.' >&2
               exit 2
             }
-            JIRA_EMAIL="$(.secondmate-tools/bin/sm-gcloud secrets versions access latest --secret="$JIRA_EMAIL_SECRET" --project="$JIRA_GCP_PROJECT")"
-            JIRA_API_TOKEN="$(.secondmate-tools/bin/sm-gcloud secrets versions access latest --secret="$JIRA_API_TOKEN_SECRET" --project="$JIRA_GCP_PROJECT")"
+            JIRA_EMAIL="$("$SM_TOOLS_DIR/bin/sm-gcloud" secrets versions access latest --secret="$JIRA_EMAIL_SECRET" --project="$JIRA_GCP_PROJECT")"
+            JIRA_API_TOKEN="$("$SM_TOOLS_DIR/bin/sm-gcloud" secrets versions access latest --secret="$JIRA_API_TOKEN_SECRET" --project="$JIRA_GCP_PROJECT")"
           fi
           test -n "$JIRA_BASE_URL" && test -n "$JIRA_EMAIL" && test -n "$JIRA_API_TOKEN" || {
             echo 'Jira base URL, email, and token must all be non-empty.' >&2
@@ -286,12 +331,12 @@ jobs:
               -D "$headers" -o "$page" "$url"
             jq -s '.[0] + .[1]' "$RUNNER_TEMP/comments.json" "$page" > "$RUNNER_TEMP/comments.next.json"
             mv "$RUNNER_TEMP/comments.next.json" "$RUNNER_TEMP/comments.json"
-            url="$(python3 .secondmate-tools/bin/pr-review-state.py next-link --headers "$headers")"
+            url="$(python3 "$SM_TOOLS_DIR"/bin/pr-review-state.py next-link --headers "$headers")"
           done
           curl --fail --silent --show-error --location \
             -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
             -o "$RUNNER_TEMP/pr.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/${{ github.event.pull_request.number }}"
-          python3 .secondmate-tools/bin/pr-review-state.py select \
+          python3 "$SM_TOOLS_DIR"/bin/pr-review-state.py select \
             --comments "$RUNNER_TEMP/comments.json" --repository "$GITHUB_REPOSITORY" \
             --pr "${{ github.event.pull_request.number }}" --head-sha "${{ steps.context.outputs.head_sha }}" \
             --trusted-login '${{ inputs.trusted-bot-login }}' --out "$RUNNER_TEMP/prior.json"
@@ -307,7 +352,7 @@ jobs:
         run: |
           set -euo pipefail
           # No secrets here. Output is untrusted reference text, a read cursor and verified maintainer waivers.
-          python3 .secondmate-tools/bin/pr-review-context.py build \
+          python3 "$SM_TOOLS_DIR"/bin/pr-review-context.py build \
             --pr "$RUNNER_TEMP/pr.json" --pr-comments "$RUNNER_TEMP/comments.json" \
             --jira-issue "$RUNNER_TEMP/jira-issue.json" --jira-comments "$RUNNER_TEMP/jira-comments.json" \
             --prior "$RUNNER_TEMP/prior.json" --trusted-login "$TRUSTED_LOGIN" --jira-key "$JIRA_KEY" \
@@ -338,7 +383,7 @@ jobs:
               [ "$(jq -r '.jira_key // empty' "$work/${path##*/}" 2>/dev/null)" = '${{ steps.context.outputs.jira_key }}' ] && { attestation="$work/${path##*/}"; break; }
             done < <(git ls-tree -z "$base" -- audit/reviews/ 2>/dev/null)
           fi
-          if [ -n "$attestation" ] && python3 .secondmate-tools/bin/review-attestation.py validate "$attestation" >/dev/null && \
+          if [ -n "$attestation" ] && python3 "$SM_TOOLS_DIR"/bin/review-attestation.py validate "$attestation" >/dev/null && \
              git merge-base --is-ancestor "$(jq -r .checked_sha "$attestation")" HEAD; then
             checked="$(jq -r .checked_sha "$attestation")"
             # A policy-sensitive path cannot use the local-review shortcut.
@@ -359,12 +404,24 @@ jobs:
         id: tests
         env:
           TEST_COMMAND: ${{ inputs.test-command }}
+          PR_TEST_USER: ${{ inputs.pr-test-user }}
         run: |
           set +e
-          bash -o pipefail -c "$TEST_COMMAND" 2>&1 | tee "$RUNNER_TEMP/tests.log"
-          rc=${PIPESTATUS[0]}
+          if [ -n "$PR_TEST_USER" ]; then
+            # PR code runs as another OS user (copy of the workspace, scrubbed env); THIS trusted step derives `status` from its exit code.
+            "$SM_TOOLS_DIR/bin/run-pr-tests.sh" --user "$PR_TEST_USER" --workspace "$GITHUB_WORKSPACE" --log "$RUNNER_TEMP/tests.log" -- "$TEST_COMMAND"
+            rc=$?
+          else
+            echo "::warning::pr-test-user is not set: the PR's tests run as the reviewer's own OS user and can tamper with the review (legacy, weaker mode)."
+            bash -o pipefail -c "$TEST_COMMAND" 2>&1 | tee "$RUNNER_TEMP/tests.log"
+            rc=${PIPESTATUS[0]}
+          fi
           echo "status=$([ "$rc" -eq 0 ] && echo pass || echo fail)" >> "$GITHUB_OUTPUT"
           exit 0
+
+      - name: Verify tools integrity before review
+        run: |
+          "$SM_TOOLS_DIR/bin/verify-tools-integrity.sh"
 
       - name: Run checker or attest covered work
         id: checker
@@ -386,8 +443,7 @@ jobs:
           BEDROCK_CREDENTIALS_SECRET: ${{ inputs.bedrock-credentials-secret }}
           AWS_PROFILE_NAME: ${{ inputs.aws-profile }}
           PONYTAIL_SKILL: ${{ runner.temp }}/ponytail/node_modules/opencode-ponytail/skills/ponytail/SKILL.md
-          SUPERVISOR_PROMPT: .secondmate-tools/bin/supervisor-prompt.md
-          SUPERVISOR_VALIDATOR: .secondmate-tools/bin/supervisor-review.py
+          STAGED_CREDENTIALS_DIR: ${{ inputs.staged-credentials-dir }}
         run: |
           set -euo pipefail
           if false; then
@@ -411,7 +467,7 @@ jobs:
               skill_args=(--skill "$RUNNER_TEMP/ponytail/node_modules/opencode-ponytail/skills/ponytail/SKILL.md")
             fi
             set +e
-            .secondmate-tools/bin/launch-checker.sh --addendum "$RUNNER_TEMP/addendum.md" --lens "$REVIEW_LENSES" --diff-base "$base" --repo "$GITHUB_WORKSPACE" -- "${skill_args[@]}" -p 'Perform the PR review and return the required checker envelope.' > "$RUNNER_TEMP/checker.md"
+            "$SM_TOOLS_DIR/bin/launch-checker.sh" --addendum "$RUNNER_TEMP/addendum.md" --lens "$REVIEW_LENSES" --diff-base "$base" --repo "$GITHUB_WORKSPACE" -- "${skill_args[@]}" -p 'Perform the PR review and return the required checker envelope.' > "$RUNNER_TEMP/checker.md"
             rc=$?
             set -e
             if [ "$rc" -ne 0 ] && [ ! -s "$RUNNER_TEMP/checker.md" ]; then
@@ -419,19 +475,29 @@ jobs:
             fi
           fi
           fi
-          test -n "$BEDROCK_GCP_PROJECT" && test -n "$BEDROCK_CREDENTIALS_SECRET" && test -n "$PONYTAIL_VERSION" && test -n "$SUPERVISOR_MODEL" && test -n "$SM_CHECKER_MODEL" || {
-            echo 'Supervisor requires Bedrock GCP project, credentials secret, and pinned Ponytail version.' >&2
+          if [ -z "$STAGED_CREDENTIALS_DIR" ]; then
+            test -n "$BEDROCK_GCP_PROJECT" && test -n "$BEDROCK_CREDENTIALS_SECRET" || {
+              echo 'Supervisor requires staged-credentials-dir, or the Bedrock GCP project and credentials secret.' >&2
+              exit 2
+            }
+          fi
+          test -n "$PONYTAIL_VERSION" && test -n "$SUPERVISOR_MODEL" && test -n "$SM_CHECKER_MODEL" || {
+            echo 'Supervisor requires a pinned Ponytail version, supervisor model and checker model.' >&2
             exit 2
           }
-          .secondmate-tools/bin/run-supervised-review.sh
+          "$SM_TOOLS_DIR/bin/run-supervised-review.sh"
           # Do not ask verdict.py to record a lens ledger in the checked-out PR repository.
           # Preserve fail (exit 1) rather than collapsing every nonzero exit into error.
           set +e
-          verdict="$(python3 .secondmate-tools/bin/verdict.py "$RUNNER_TEMP/checker.md" 2>/dev/null)"
+          verdict="$(python3 "$SM_TOOLS_DIR"/bin/verdict.py "$RUNNER_TEMP/checker.md" 2>/dev/null)"
           verdict_rc=$?
           set -e
           case "$verdict_rc" in 0) verdict=pass ;; 1) verdict=fail ;; *) verdict=error ;; esac
           echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+
+      - name: Verify tools integrity before render
+        run: |
+          "$SM_TOOLS_DIR/bin/verify-tools-integrity.sh"
 
       - name: Render append-only review comment
         id: render
@@ -446,7 +512,7 @@ jobs:
           CHECKER_VERDICT: ${{ steps.checker.outputs.verdict }}
         run: |
           set -euo pipefail
-          python3 .secondmate-tools/bin/pr-review-state.py render \
+          python3 "$SM_TOOLS_DIR"/bin/pr-review-state.py render \
             --repository "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" \
             --head-sha "$HEAD_SHA" --base-sha "$BASE_SHA" \
             --jira-key "$JIRA_KEY" --mode "$REVIEW_MODE" \
@@ -477,7 +543,7 @@ jobs:
             });
 
       - name: Publish checker report artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: secondmate-review-${{ github.event.pull_request.head.sha }}
           path: ${{ runner.temp }}/checker.md
@@ -504,25 +570,23 @@ jobs:
           TRUSTED_LOGIN: ${{ inputs.trusted-bot-login }}
         run: |
           set -euo pipefail
-          if [ -n "$(git -C .secondmate-tools status --porcelain)" ]; then
-            echo '::warning::.secondmate-tools was modified during the run; skipping the Jira pass comment.'; exit 0
-          fi
+          "$SM_TOOLS_DIR/bin/verify-tools-integrity.sh" || { echo '::warning::The tools checkout was modified during the run; skipping the Jira pass comment.'; exit 0; }
           email="${COMMENT_EMAIL_VALUE:-}"; token="${COMMENT_TOKEN_VALUE:-}"
           if [ -z "$email" ] || [ -z "$token" ]; then
             if [ -n "$JIRA_GCP_PROJECT" ] && [ -n "$COMMENT_EMAIL_SECRET" ] && [ -n "$COMMENT_TOKEN_SECRET" ]; then
-              email="$(.secondmate-tools/bin/sm-gcloud secrets versions access latest --secret="$COMMENT_EMAIL_SECRET" --project="$JIRA_GCP_PROJECT" 2>/dev/null || true)"
-              token="$(.secondmate-tools/bin/sm-gcloud secrets versions access latest --secret="$COMMENT_TOKEN_SECRET" --project="$JIRA_GCP_PROJECT" 2>/dev/null || true)"
+              email="$("$SM_TOOLS_DIR/bin/sm-gcloud" secrets versions access latest --secret="$COMMENT_EMAIL_SECRET" --project="$JIRA_GCP_PROJECT" 2>/dev/null || true)"
+              token="$("$SM_TOOLS_DIR/bin/sm-gcloud" secrets versions access latest --secret="$COMMENT_TOKEN_SECRET" --project="$JIRA_GCP_PROJECT" 2>/dev/null || true)"
             fi
           fi
           if [ -z "$email" ] || [ -z "$token" ]; then
             echo '::notice::Jira pass comment skipped (missing comment credentials)'; exit 0
           fi
           echo "::add-mask::$email"; echo "::add-mask::$token"
-          python3 .secondmate-tools/bin/pr-review-state.py history \
+          python3 "$SM_TOOLS_DIR"/bin/pr-review-state.py history \
             --comments "$RUNNER_TEMP/comments.json" --repository "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" \
             --trusted-login "$TRUSTED_LOGIN" --current-comment "$RUNNER_TEMP/comment.md" --out "$RUNNER_TEMP/history.json"
           set +e
-          python3 .secondmate-tools/bin/jira-pass-comment.py render --history "$RUNNER_TEMP/history.json" \
+          python3 "$SM_TOOLS_DIR"/bin/jira-pass-comment.py render --history "$RUNNER_TEMP/history.json" \
             --jira-key "$JIRA_KEY" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" --tests-log "$RUNNER_TEMP/tests.log" \
             --out "$RUNNER_TEMP/jira-pass.txt" --out-adf "$RUNNER_TEMP/jira-pass.json"
           rc=$?
@@ -530,7 +594,7 @@ jobs:
           if [ "$rc" -eq 3 ]; then echo '::notice::Final state is not a pass; no Jira comment.'; exit 0; fi
           [ "$rc" -eq 0 ] || exit "$rc"
           JIRA_BASE_URL="${JIRA_BASE_URL_SECRET:-$JIRA_BASE_URL_INPUT}" JIRA_COMMENT_EMAIL="$email" JIRA_COMMENT_API_TOKEN="$token" \
-            python3 .secondmate-tools/bin/jira-pass-comment.py post --body-adf "$RUNNER_TEMP/jira-pass.json" \
+            python3 "$SM_TOOLS_DIR"/bin/jira-pass-comment.py post --body-adf "$RUNNER_TEMP/jira-pass.json" \
             --jira-key "$JIRA_KEY" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA"
 
       - name: Enforce review result
@@ -554,7 +618,7 @@ jobs:
             elif [ -d "$d" ]; then
               id0="$(sid "$d")" || id0=""
               # Slow part first, then re-validate right before deleting (same dir identity, still ours, still canonical).
-              [ -x .secondmate-tools/bin/sm-gcloud ] && SM_GCLOUD_PREVERIFY=1 .secondmate-tools/bin/sm-gcloud auth revoke --all >/dev/null 2>&1 || true
+              [ -n "${SM_TOOLS_DIR:-}" ] && [ -x "$SM_TOOLS_DIR/bin/sm-gcloud" ] && SM_GCLOUD_PREVERIFY=1 "$SM_TOOLS_DIR/bin/sm-gcloud" auth revoke --all >/dev/null 2>&1 || true
               if [ -n "$id0" ] && [ ! -L "$d" ] && [ -O "$d" ] && [ "$(cd -P "$d" 2>/dev/null && pwd -P)" = "$d" ] && [ "$(sid "$d")" = "$id0" ]; then
                 rm -rf -- "$d" || true
               else
@@ -563,4 +627,9 @@ jobs:
             fi
           fi
           [ -z "${RUNNER_TEMP:-}" ] || rm -f -- "$RUNNER_TEMP/secondmate-bedrock-credentials" || true
+          # The per-run tools checkout (read-only for others): only a secondmate-tools-* dir directly under RUNNER_TEMP, never a symlink.
+          t="${SM_TOOLS_DIR:-}"
+          if [ -n "$t" ] && [ -n "$rt" ] && [ "$(dirname "$t")" = "$rt" ] && case "$(basename "$t")" in secondmate-tools-*) true ;; *) false ;; esac && [ -d "$t" ] && [ ! -L "$t" ]; then
+            chmod -R u+w "$t" 2>/dev/null || true; rm -rf -- "$t" || true
+          fi
           exit 0

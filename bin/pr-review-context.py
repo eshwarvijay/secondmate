@@ -12,7 +12,7 @@ entry keeps that entry (still "read"), so unchanged-but-unlisted items are not r
 """
 import argparse, hashlib, importlib.util, json, pathlib, re, sys, tempfile
 
-sys.dont_write_bytecode = True  # never dirty .secondmate-tools (the Jira-comment step checks it is untampered)
+sys.dont_write_bytecode = True  # never dirty the tools dir (verify-tools-integrity.sh checks it is untampered)
 _spec = importlib.util.spec_from_file_location("pr_review_state", pathlib.Path(__file__).with_name("pr-review-state.py"))
 prs = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(prs)
 
