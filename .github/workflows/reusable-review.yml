@@ -85,6 +85,26 @@ on:
         required: false
         type: string
         default: ""
+      jira-comment-email-secret:
+        description: Secret Manager secret (in jira-gcp-project) with the email of the Jira account that posts the pass comment. Optional.
+        required: false
+        type: string
+        default: ""
+      jira-comment-api-token-secret:
+        description: Secret Manager secret (in jira-gcp-project) with that account's API token. Empty disables the Jira pass comment unless the JIRA_COMMENT_* secrets are set.
+        required: false
+        type: string
+        default: ""
+      jira-comment-excluded-authors:
+        description: Comma-separated Jira accountIds, display names or emails whose comments are never fed to the reviewer (automation).
+        required: false
+        type: string
+        default: ""
+      jira-acceptance-criteria-field:
+        description: Optional Jira custom field id (customfield_NNNNN) holding acceptance criteria.
+        required: false
+        type: string
+        default: ""
       trusted-bot-login:
         description: Login allowed to supply prior hidden review state.
         required: false
@@ -105,6 +125,10 @@ on:
       JIRA_EMAIL:
         required: false
       JIRA_API_TOKEN:
+        required: false
+      JIRA_COMMENT_EMAIL:
+        required: false
+      JIRA_COMMENT_API_TOKEN:
         required: false
 
 permissions:
@@ -170,6 +194,7 @@ jobs:
           JIRA_BASE_URL_SECRET: ${{ secrets.JIRA_BASE_URL }}
           JIRA_EMAIL_SECRET_VALUE: ${{ secrets.JIRA_EMAIL }}
           JIRA_API_TOKEN_SECRET_VALUE: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_AC_FIELD: ${{ inputs.jira-acceptance-criteria-field }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BRANCH: ${{ github.event.pull_request.head.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -199,10 +224,28 @@ jobs:
           test -n "$key" || { echo 'Missing Jira key in PR branch or title.' >&2; exit 2; }
           printf 'jira_key=%s\nbase_sha=%s\nhead_sha=%s\n' "$key" "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
           # Credentials are used only as curl options. Do not print curl's request or response headers.
+          fields=summary,description
+          if [ -n "$JIRA_AC_FIELD" ]; then
+            printf '%s' "$JIRA_AC_FIELD" | grep -Eq '^customfield_[0-9]+$' || { echo 'jira-acceptance-criteria-field must look like customfield_12345.' >&2; exit 2; }
+            fields="$fields,$JIRA_AC_FIELD"
+          fi
           curl --fail --silent --show-error -u "$JIRA_EMAIL:$JIRA_API_TOKEN" \
-            -H 'Accept: application/json' "$JIRA_BASE_URL/rest/api/3/issue/$key?fields=summary,description&expand=renderedFields" \
-            | jq -r --arg key "$key" '. as $issue | ($issue.renderedFields.description // $issue.fields.description // "") as $body | "# Jira " + $key + ": " + $issue.fields.summary + "\n\n" + (if $body | type == "string" then $body else ($body | tojson) end)' \
-            > "$RUNNER_TEMP/jira.md"
+            -H 'Accept: application/json' "$JIRA_BASE_URL/rest/api/3/issue/$key?fields=$fields&expand=renderedFields" \
+            > "$RUNNER_TEMP/jira-issue.json"
+          jq -r --arg key "$key" '. as $issue | ($issue.renderedFields.description // $issue.fields.description // "") as $body | "# Jira " + $key + ": " + $issue.fields.summary + "\n\n" + (if $body | type == "string" then $body else ($body | tojson) end)' \
+            "$RUNNER_TEMP/jira-issue.json" > "$RUNNER_TEMP/jira.md"
+          # Read-only comment history for the untrusted review context (capped at 5 pages; failure is non-fatal).
+          printf '{"comments":[]}\n' > "$RUNNER_TEMP/jira-comments.json"
+          start=0
+          for _ in 1 2 3 4 5; do
+            curl --fail --silent --show-error -u "$JIRA_EMAIL:$JIRA_API_TOKEN" -H 'Accept: application/json' \
+              "$JIRA_BASE_URL/rest/api/3/issue/$key/comment?maxResults=100&orderBy=-created&startAt=$start" \
+              -o "$RUNNER_TEMP/jira-comments.page.json" || { echo '::warning::Could not read Jira comments; continuing without them.'; break; }
+            jq -s '{comments: (.[0].comments + .[1].comments)}' "$RUNNER_TEMP/jira-comments.json" "$RUNNER_TEMP/jira-comments.page.json" > "$RUNNER_TEMP/jira-comments.next.json"
+            mv "$RUNNER_TEMP/jira-comments.next.json" "$RUNNER_TEMP/jira-comments.json"
+            n="$(jq '.comments | length' "$RUNNER_TEMP/jira-comments.page.json")"; start=$((start + n))
+            [ "$n" -gt 0 ] && [ "$start" -lt "$(jq '.total // 0' "$RUNNER_TEMP/jira-comments.page.json")" ] || break
+          done
 
       - name: Load only the latest trusted prior review state
         id: prior
@@ -220,13 +263,34 @@ jobs:
               -D "$headers" -o "$page" "$url"
             jq -s '.[0] + .[1]' "$RUNNER_TEMP/comments.json" "$page" > "$RUNNER_TEMP/comments.next.json"
             mv "$RUNNER_TEMP/comments.next.json" "$RUNNER_TEMP/comments.json"
-            url="$(python3 -c 'import re, sys; match = re.search(r"<([^>]+)>;\\s*rel=\\\"next\\\"", open(sys.argv[1]).read(), re.I); print(match.group(1) if match else "")' "$headers")"
+            url="$(python3 .secondmate-tools/bin/pr-review-state.py next-link --headers "$headers")"
           done
+          curl --fail --silent --show-error --location \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            -o "$RUNNER_TEMP/pr.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/${{ github.event.pull_request.number }}"
           python3 .secondmate-tools/bin/pr-review-state.py select \
             --comments "$RUNNER_TEMP/comments.json" --repository "$GITHUB_REPOSITORY" \
             --pr "${{ github.event.pull_request.number }}" --head-sha "${{ steps.context.outputs.head_sha }}" \
             --trusted-login '${{ inputs.trusted-bot-login }}' --out "$RUNNER_TEMP/prior.json"
           jq -r '.review_version // 0' "$RUNNER_TEMP/prior.json" | xargs -I{} echo "prior_version={}" >> "$GITHUB_OUTPUT"
+
+      - name: Build untrusted review context
+        id: review_context
+        env:
+          JIRA_KEY: ${{ steps.context.outputs.jira_key }}
+          TRUSTED_LOGIN: ${{ inputs.trusted-bot-login }}
+          JIRA_AC_FIELD: ${{ inputs.jira-acceptance-criteria-field }}
+          JIRA_EXCLUDED_AUTHORS: ${{ inputs.jira-comment-excluded-authors }}
+        run: |
+          set -euo pipefail
+          # No secrets here. Output is untrusted reference text, a read cursor and verified maintainer waivers.
+          python3 .secondmate-tools/bin/pr-review-context.py build \
+            --pr "$RUNNER_TEMP/pr.json" --pr-comments "$RUNNER_TEMP/comments.json" \
+            --jira-issue "$RUNNER_TEMP/jira-issue.json" --jira-comments "$RUNNER_TEMP/jira-comments.json" \
+            --prior "$RUNNER_TEMP/prior.json" --trusted-login "$TRUSTED_LOGIN" --jira-key "$JIRA_KEY" \
+            --jira-ac-field "$JIRA_AC_FIELD" --jira-excluded-authors "$JIRA_EXCLUDED_AUTHORS" \
+            --out-context "$RUNNER_TEMP/review-context.md" --out-cursor "$RUNNER_TEMP/context-cursor.json" \
+            --out-waivers "$RUNNER_TEMP/waivers.json" --out-report "$RUNNER_TEMP/review-context-report.json"
 
       - name: Select review mode
         id: mode
@@ -235,11 +299,21 @@ jobs:
           mode=full-ci-review
           checked=""
           attestation=""
-          if [ -d audit/reviews ]; then
-            for candidate in audit/reviews/*.json; do
-              [ -f "$candidate" ] || continue
-              [ "$(jq -r '.jira_key // empty' "$candidate")" = '${{ steps.context.outputs.jira_key }}' ] && { attestation="$candidate"; break; }
-            done
+          base='${{ steps.context.outputs.base_sha }}'
+          # Attestations are read ONLY from the PR's BASE commit tree, never from the PR checkout (a PR can add or alter files there,
+          # e.g. attest an earlier SHA of its own branch to get a delta-only review). Regular blobs only: symlinks (120000),
+          # submodules, trees and odd names are ignored.
+          work="$(mktemp -d)"
+          if printf '%s' "$base" | grep -Eq '^[0-9a-f]{40}([0-9a-f]{24})?$'; then
+            while IFS= read -r -d '' entry; do
+              meta="${entry%%$'\t'*}"; path="${entry#*$'\t'}"
+              read -r emode _ eobj <<<"$meta"   # a 100644/100755 entry is always a blob
+              case "$emode" in 100644|100755) ;; *) continue ;; esac
+              printf '%s' "$path" | grep -Eq '^audit/reviews/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$' || continue
+              [ "$(git cat-file -s "$eobj")" -le 262144 ] || continue
+              git cat-file blob "$eobj" > "$work/${path##*/}"
+              [ "$(jq -r '.jira_key // empty' "$work/${path##*/}" 2>/dev/null)" = '${{ steps.context.outputs.jira_key }}' ] && { attestation="$work/${path##*/}"; break; }
+            done < <(git ls-tree -z "$base" -- audit/reviews/ 2>/dev/null)
           fi
           if [ -n "$attestation" ] && python3 .secondmate-tools/bin/review-attestation.py validate "$attestation" >/dev/null && \
              git merge-base --is-ancestor "$(jq -r .checked_sha "$attestation")" HEAD; then
@@ -247,7 +321,7 @@ jobs:
             # A policy-sensitive path cannot use the local-review shortcut.
             if git diff --name-only "$checked"..HEAD | grep -Eq '(^\.github/|^infra/|^terraform/|(^|/)(auth|security)/|secret|credential|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Gemfile\.lock)$)'; then
               mode=full-ci-review-sensitive
-            elif ! git diff --quiet "$checked"..HEAD; then
+            elif ! git diff --quiet "$checked"..HEAD -- . ':(exclude)audit/reviews'; then   # attestation records are not code
               mode=secondmate-attestation-delta
             else
               mode=secondmate-attestation-covered
@@ -280,6 +354,7 @@ jobs:
           AWS_REGION: ${{ inputs.aws-region }}
           PONYTAIL_VERSION: ${{ inputs.ponytail-version }}
           TEST_STATUS: ${{ steps.tests.outputs.status }}
+          JIRA_KEY: ${{ steps.context.outputs.jira_key }}
           REVIEW_MODE: ${{ steps.mode.outputs.value }}
           REVIEW_BASE_SHA: ${{ steps.context.outputs.base_sha }}
           ATTESTED_SHA: ${{ steps.mode.outputs.checked_sha }}
@@ -336,6 +411,7 @@ jobs:
           echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
 
       - name: Render append-only review comment
+        id: render
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ steps.context.outputs.head_sha }}
@@ -344,6 +420,7 @@ jobs:
           REVIEW_MODE: ${{ steps.mode.outputs.value }}
           TEST_STATUS: ${{ steps.tests.outputs.status }}
           TEST_COMMAND: ${{ inputs.test-command }}
+          CHECKER_VERDICT: ${{ steps.checker.outputs.verdict }}
         run: |
           set -euo pipefail
           python3 .secondmate-tools/bin/pr-review-state.py render \
@@ -353,7 +430,9 @@ jobs:
             --report "$RUNNER_TEMP/checker.md" --prior "$RUNNER_TEMP/prior.json" --supervisor "$RUNNER_TEMP/supervisor.md" \
             --tests "$TEST_STATUS: $TEST_COMMAND" \
             --workflow-run-id "$GITHUB_RUN_ID" --check-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            --out "$RUNNER_TEMP/comment.md"
+            --checker-verdict "$CHECKER_VERDICT" --notice "$RUNNER_TEMP/context-notice.md" --context-report "$RUNNER_TEMP/context-report.json" --cursor "$RUNNER_TEMP/context-cursor.json" --waivers "$RUNNER_TEMP/waivers.json" \
+            --verdict-out "$RUNNER_TEMP/final-verdict.txt" --out "$RUNNER_TEMP/comment.md"
+          echo "final_verdict=$(cat "$RUNNER_TEMP/final-verdict.txt")" >> "$GITHUB_OUTPUT"
 
       - name: Publish append-only review comment
         # GitHub's maintained Octokit client avoids the self-hosted runner's malformed
@@ -381,7 +460,57 @@ jobs:
           path: ${{ runner.temp }}/checker.md
           retention-days: 30
 
+      - name: Post pass comment to Jira
+        id: jira_pass
+        # Credentials are deliberately NOT tested in this `if:` (GitHub forbids the secrets context there): the script below skips with a ::notice:: when they are absent.
+        if: steps.render.outputs.final_verdict == 'pass' && steps.tests.outputs.status == 'pass' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        # The ONLY step that sees the Jira comment credentials: every earlier step runs PR-controlled test code.
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          JIRA_BASE_URL_INPUT: ${{ inputs.jira-base-url }}
+          JIRA_BASE_URL_SECRET: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_GCP_PROJECT: ${{ inputs.jira-gcp-project }}
+          COMMENT_EMAIL_SECRET: ${{ inputs.jira-comment-email-secret }}
+          COMMENT_TOKEN_SECRET: ${{ inputs.jira-comment-api-token-secret }}
+          COMMENT_EMAIL_VALUE: ${{ secrets.JIRA_COMMENT_EMAIL }}
+          COMMENT_TOKEN_VALUE: ${{ secrets.JIRA_COMMENT_API_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ steps.context.outputs.head_sha }}
+          JIRA_KEY: ${{ steps.context.outputs.jira_key }}
+          TRUSTED_LOGIN: ${{ inputs.trusted-bot-login }}
+        run: |
+          set -euo pipefail
+          if [ -n "$(git -C .secondmate-tools status --porcelain)" ]; then
+            echo '::warning::.secondmate-tools was modified during the run; skipping the Jira pass comment.'; exit 0
+          fi
+          email="${COMMENT_EMAIL_VALUE:-}"; token="${COMMENT_TOKEN_VALUE:-}"
+          if [ -z "$email" ] || [ -z "$token" ]; then
+            if [ -n "$JIRA_GCP_PROJECT" ] && [ -n "$COMMENT_EMAIL_SECRET" ] && [ -n "$COMMENT_TOKEN_SECRET" ]; then
+              email="$(gcloud secrets versions access latest --secret="$COMMENT_EMAIL_SECRET" --project="$JIRA_GCP_PROJECT" 2>/dev/null || true)"
+              token="$(gcloud secrets versions access latest --secret="$COMMENT_TOKEN_SECRET" --project="$JIRA_GCP_PROJECT" 2>/dev/null || true)"
+            fi
+          fi
+          if [ -z "$email" ] || [ -z "$token" ]; then
+            echo '::notice::Jira pass comment skipped (missing comment credentials)'; exit 0
+          fi
+          echo "::add-mask::$email"; echo "::add-mask::$token"
+          python3 .secondmate-tools/bin/pr-review-state.py history \
+            --comments "$RUNNER_TEMP/comments.json" --repository "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" \
+            --trusted-login "$TRUSTED_LOGIN" --current-comment "$RUNNER_TEMP/comment.md" --out "$RUNNER_TEMP/history.json"
+          set +e
+          python3 .secondmate-tools/bin/jira-pass-comment.py render --history "$RUNNER_TEMP/history.json" \
+            --jira-key "$JIRA_KEY" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" --tests-log "$RUNNER_TEMP/tests.log" \
+            --out "$RUNNER_TEMP/jira-pass.txt" --out-adf "$RUNNER_TEMP/jira-pass.json"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 3 ]; then echo '::notice::Final state is not a pass; no Jira comment.'; exit 0; fi
+          [ "$rc" -eq 0 ] || exit "$rc"
+          JIRA_BASE_URL="${JIRA_BASE_URL_SECRET:-$JIRA_BASE_URL_INPUT}" JIRA_COMMENT_EMAIL="$email" JIRA_COMMENT_API_TOKEN="$token" \
+            python3 .secondmate-tools/bin/jira-pass-comment.py post --body-adf "$RUNNER_TEMP/jira-pass.json" \
+            --jira-key "$JIRA_KEY" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA"
+
       - name: Enforce review result
         run: |
           test '${{ steps.tests.outputs.status }}' = pass
-          test '${{ steps.checker.outputs.verdict }}' = pass
+          test '${{ steps.render.outputs.final_verdict }}' = pass

@@ -5,43 +5,191 @@
     --head-sha SHA --trusted-login LOGIN [--out prior.json]
   pr-review-state.py render --repository OWNER/REPO --pr N --head-sha SHA --base-sha SHA \
     --jira-key KEY --mode MODE --report checker.md --check-url URL \
-    [--prior prior.json] [--tests STATUS] [--out comment.md]
+    [--prior prior.json] [--tests STATUS] [--cursor c.json] [--waivers w.json] \
+    [--verdict-out FILE] [--out comment.md]
+  pr-review-state.py prior-md --prior prior.json --out prior.md [--waivers w.json]
+  pr-review-state.py history --comments comments.json --repository R --pr N --trusted-login L \
+    [--current-comment comment.md] --out history.json
+  pr-review-state.py next-link --headers FILE      # GitHub Link-header pagination
 
-Comments are durable review memory. Only state authored by the configured bot login and
-whose reviewed SHA remains an ancestor of the current PR head is eligible.
+Comments are durable review memory. Only state authored by the configured bot login for the
+same repository+PR is eligible; the LATEST one wins. Ancestry of its head SHA is information
+only (amended/rebased PRs are the norm): prior["prior_relation"] = ancestor|rewritten|unknown.
 """
-import argparse, datetime as dt, hashlib, json, pathlib, re, subprocess, sys
+import argparse, datetime as dt, hashlib, json, os, pathlib, posixpath, re, stat, subprocess, sys
 
 MARKER = re.compile(r"<!-- secondmate-review-state:v1\s*(\{.*?\})\s*-->", re.S)
+LINK_NEXT = re.compile(r'<([^>]+)>\s*;[^,]*?\brel="?next"?', re.I)
 VALID = {"pass", "fail", "error", "refused"}
 
 
 def load_json(path): return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
 def dump(value, path): pathlib.Path(path).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-def ancestor(old, head):
-    return subprocess.run(["git", "merge-base", "--is-ancestor", old, head]).returncode == 0
+PATHLINE = re.compile(r"(?<![\w./@+:-])(?=[\w./@+-]*[A-Za-z])(?=[\w./@+-]*[./])[\w./@+-]+:\d+")     # a path:line citation (as verdict.py's location rule)
+CTX = re.compile(r"\[ctx:[a-z]+(?:-[a-z]+)*(?::[\w.-]+)?\]")                     # a context-item citation, e.g. [ctx:pr-comment:123]
+SAFE_ID = re.compile(r"[\w:.@+/-]{1,120}")
+HEX = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+FID = re.compile(r"F-[0-9a-f]{12}")
+EMPTY = {"review_version": 0, "open_findings": []}
+isint = lambda v: type(v) is int
+isstr = lambda v: isinstance(v, str)
+def relation(old, head):
+    if not (isstr(old) and isstr(head) and HEX.fullmatch(old) and HEX.fullmatch(head)): return "unknown"
+    try: rc = subprocess.run(["git", "merge-base", "--is-ancestor", old, head], capture_output=True).returncode
+    except (OSError, ValueError): return "unknown"
+    return {0: "ancestor", 1: "rewritten"}.get(rc, "unknown")
+def neut(text): return str(text).replace("<!--", "&lt;!--")
+def state_json(state): return json.dumps(state, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e")
+def valid_cursor(c):
+    ok = lambda m: isinstance(m, dict) and all(isinstance(k, str) and isinstance(v, dict) and
+        isinstance(v.get("updated_at"), str) and isinstance(v.get("sha256"), str) for k, v in m.items())
+    return (isinstance(c, dict) and c.get("v") == 1 and
+            all(isinstance(c.get(k), str) for k in ("pr_description_sha256", "jira_description_sha256", "jira_ac_sha256")) and
+            ok(c.get("pr_comments")) and ok(c.get("jira_comments")))
+def safe_load(path, default):
+    try: return load_json(path)
+    except (OSError, ValueError, TypeError): return default
+def parse_state(body):
+    matches = MARKER.findall(body) if isstr(body) else []   # last marker wins: a fake marker earlier in the body cannot override
+    if not matches: return None
+    try: state = json.loads(matches[-1])
+    except ValueError: return None
+    return state if isinstance(state, dict) else None
+
+def _findings(v):
+    if not (isinstance(v, list) and all(isinstance(f, dict) and isstr(f.get("id")) and FID.fullmatch(f["id"]) and isstr(f.get("text")) for f in v)): return None
+    return [{"id": f["id"], "text": f["text"]} for f in v]
+def _waivers(v):
+    if not (isinstance(v, list) and all(isinstance(w, dict) and isstr(w.get("finding_id")) and FID.fullmatch(w["finding_id"]) and isstr(w.get("login"))
+                                        and (isint(w.get("comment_id")) or isstr(w.get("comment_id"))) and isstr(w.get("reason", "")) for w in v)): return None
+    return [{"finding_id": w["finding_id"], "comment_id": w["comment_id"], "login": w["login"], "reason": w.get("reason", "")} for w in v]
+def _ids(v): return v if isinstance(v, list) and all(isstr(x) for x in v) else None
+def _lens(v): return v if isinstance(v, dict) and all(isstr(k) and isinstance(x, bool) for k, x in v.items()) else None
+def _cur(v): return v if valid_cursor(v) else None
+def _str(v): return v if isstr(v) else None
+def _int0(v): return v if isint(v) or v is None else None
+def _in(*ok): return lambda v: v if isstr(v) and v in ok else None
+OPT = {"waived_findings": _findings, "waivers": _waivers, "lens_coverage": _lens, "context_cursor": _cur, "resolved_finding_ids": _ids,
+       "still_open_finding_ids": _ids, "superseded_finding_ids": _ids, "new_finding_ids": _ids, "base_sha": _str, "jira_key": _str, "mode": _str,
+       "tests": _str, "workflow_run_id": _str, "comment_url": _str, "reason": _str, "comment_id": _int0, "parent_comment_id": _int0,
+       "findings_truncated": lambda v: v if isinstance(v, bool) else None, "verdict": _in(*VALID), "final_verdict": _in(*VALID),
+       "prior_relation": _in("ancestor", "rewritten", "unknown"), "ungrounded_finding_ids": _ids}
+def sanitize(state):
+    """Return a fresh, fully type-checked copy of a persisted state, or None. A bad required field rejects the state;
+    a bad optional field is dropped. Nothing downstream ever sees an unvalidated field."""
+    if not isinstance(state, dict): return None
+    open_f = _findings(state.get("open_findings", []))
+    if not (type(state.get("schema_version")) is int and state["schema_version"] == 1 and isstr(state.get("repository")) and isint(state.get("pr_number"))
+            and isint(state.get("review_version")) and isstr(state.get("head_sha")) and HEX.fullmatch(state["head_sha"])
+            and isstr(state.get("reviewed_at")) and open_f is not None): return None
+    out = {k: state[k] for k in ("schema_version", "repository", "pr_number", "review_version", "head_sha", "reviewed_at")}
+    out["open_findings"] = open_f
+    for k, check in OPT.items():
+        v = check(state[k]) if k in state else None
+        if v is not None or (k in ("comment_id", "parent_comment_id") and k in state and state[k] is None): out[k] = v
+    return out
+def valid_state(state, repository, pr):
+    clean = sanitize(state)
+    return clean if clean and clean["repository"] == repository and clean["pr_number"] == pr else None
+def safe_prior(path):
+    return (sanitize(safe_load(path, None)) if path else None) or dict(EMPTY)
 
 def states(comments, repository, pr, trusted):
-    for comment in comments:
-        if comment.get("user", {}).get("login") != trusted: continue
-        match = MARKER.search(comment.get("body", ""))
-        if not match: continue
-        try: state = json.loads(match.group(1))
-        except json.JSONDecodeError: continue
-        if (state.get("schema_version") == 1 and state.get("repository") == repository and
-            state.get("pr_number") == pr and state.get("head_sha") and
-            isinstance(state.get("review_version"), int)):
-            state["comment_id"] = comment.get("id")
-            state["comment_url"] = comment.get("html_url", "")
+    for comment in comments if isinstance(comments, list) else []:
+        user = comment.get("user") if isinstance(comment, dict) else None
+        if not isinstance(user, dict) or user.get("login") != trusted: continue
+        state = valid_state(parse_state(comment.get("body")), repository, pr)
+        if state is not None:
+            state["comment_id"] = comment.get("id") if isint(comment.get("id")) else 0
+            state["comment_url"] = comment.get("html_url") if isstr(comment.get("html_url")) else ""
             yield state
 
 def select(args):
     candidates = [s for s in states(load_json(args.comments), args.repository, args.pr, args.trusted_login)
-                  if ancestor(s["head_sha"], args.head_sha) and not s.get("findings_truncated", False)]
-    prior = max(candidates, key=lambda s: (s["review_version"], s.get("reviewed_at", "")), default=None)
+                  if not s.get("findings_truncated", False)]
+    prior = max(candidates, key=lambda s: (s["reviewed_at"], s["comment_id"], s["review_version"]), default=None)
     if prior is None: prior = {"review_version": 0, "open_findings": [], "reason": "no valid trusted prior state"}
+    else: prior["prior_relation"] = relation(prior["head_sha"], args.head_sha)
     dump(prior, args.out)
-    print(prior["reason"] if "reason" in prior else f"v{prior['review_version']} from {prior['head_sha']}")
+    print(prior["reason"] if "reason" in prior else f"v{prior['review_version']} from {prior['head_sha']} ({prior['prior_relation']})")
+
+def _n(d, *keys):
+    for k in keys: d = d.get(k) if isinstance(d, dict) else None
+    return d if type(d) is int else 0
+def _ids30(d, *keys):
+    for k in keys: d = d.get(k) if isinstance(d, dict) else None
+    return [x for x in (d if isinstance(d, list) else []) if isstr(x) and SAFE_ID.fullmatch(x)]
+def _strs(rep, key, cap=5000):
+    v = rep.get(key) if isinstance(rep, dict) else None
+    return [x for x in v[:cap] if isstr(x)] if isinstance(v, list) else []
+def path_resolves(path, line, changed, root):
+    """A path:line citation resolves if the path is in the PR's changed paths, or is an existing regular, non-symlink file inside the
+    workspace; the line must be positive and (for a small file that is on disk) not beyond its last line."""
+    if line < 1 or not path or "\\" in path or "\0" in path or path.startswith("/") or ".." in path.split("/"): return False
+    norm = posixpath.normpath(path)
+    if norm in (".", "..") or norm.startswith("../"): return False
+    full = os.path.join(root, norm)
+    try: st = os.lstat(full)
+    except OSError: return norm in changed                       # deleted / not on disk: the changed-path membership is the only evidence
+    inside = os.path.realpath(full) == os.path.join(os.path.realpath(root), norm)
+    if not stat.S_ISREG(st.st_mode) or not inside: return norm in changed
+    if st.st_size > 2_000_000: return True
+    try: data = open(full, "rb").read()
+    except OSError: return norm in changed
+    return line <= data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+def grounded(text, rep, root=None):
+    """True only if the finding has at least one citation that RESOLVES (informational: never feeds the gate)."""
+    delivered = set(_strs(rep, "delivered_ids")); changed = set(_strs(rep, "changed_paths")); root = root or os.getcwd()
+    if any(m.group(0)[1:-1] in delivered for m in CTX.finditer(text)): return True
+    return any(path_resolves(m.group(0).rpartition(":")[0], int(m.group(0).rpartition(":")[2]), changed, root) for m in PATHLINE.finditer(text))
+def context_used(rep):
+    if not isinstance(rep, dict): return "### Context used\ncontext report unavailable\n\n"
+    pc = (lambda k: f"{_n(rep, k, 'new')} new / {_n(rep, k, 'edited')} edited / {_n(rep, k, 'unchanged')} unchanged, skipped: "
+          f"{_n(rep, k, 'skipped_cap')} by cap, {_n(rep, k, 'skipped_untrusted')} untrusted, {_n(rep, k, 'skipped_excluded')} automation")
+    included = _ids30(rep, "pr_comments", "included_ids") + _ids30(rep, "jira_comments", "included_ids") + _ids30(rep, "attestations", "full_ids")
+    skipped = (_ids30(rep, "pr_comments", "skipped_ids") + _ids30(rep, "jira_comments", "skipped_ids") + _ids30(rep, "attestations", "omitted_ids")
+               + _ids30(rep, "diff", "omitted_names"))
+    fmt = lambda ids: ", ".join(f"`{neut(i)}`" for i in ids[:30]) + (f" (+{len(ids) - 30} more)" if len(ids) > 30 else "") or "none"
+    lines = [f"- PR description: {_n(rep, 'pr_description', 'chars')} chars" + (" (edited)" if isinstance(rep.get("pr_description"), dict) and rep["pr_description"].get("edited") is True else ""),
+             f"- PR comments: {pc('pr_comments')}",
+             f"- Jira description: {_n(rep, 'jira_description', 'chars')} chars; acceptance criteria: {_n(rep, 'jira_ac', 'chars')} chars",
+             f"- Jira comments: {pc('jira_comments')}",
+             f"- Attestations: {_n(rep, 'attestations', 'full')} full / {_n(rep, 'attestations', 'index')} index / {_n(rep, 'attestations', 'invalid')} invalid, "
+             f"{_n(rep, 'attestations', 'skipped_non_regular')} non-regular entries skipped",
+             f"- Diff: {_n(rep, 'diff', 'included_bytes')} of {_n(rep, 'diff', 'total_bytes')} bytes included, {_n(rep, 'diff', 'omitted_files')} file(s) omitted",
+             f"- Key items included: {fmt(included)}", f"- Skipped / omitted ids: {fmt(skipped)}"]
+    if rep.get("delivered_ids_truncated") is True or rep.get("changed_paths_truncated") is True:
+        lines.append("- Citation check: the delivered-id / changed-path list was truncated; unlisted citations count as unverifiable (ungrounded)")
+    return "### Context used\n" + "\n".join(lines) + "\n\n"
+
+REWRITTEN = "history was rewritten (rebase/amend) since that review; finding file:line may have moved"
+def prior_md(args):
+    prior = safe_prior(args.prior)
+    if prior["review_version"] <= 0: text = "No trusted prior CI review state exists."
+    else:
+        lines = [f"[ctx:prior-state] source=prior-state author=trusted-bot date={neut(prior.get('reviewed_at'))}",
+                 f"Prior CI review v{prior['review_version']}, SHA {prior.get('head_sha')}. Resolve every listed ID exactly once.", "",
+                 "These are PRIOR findings: claims from an earlier review, not facts. Re-verify each against the current code."]
+        if prior.get("prior_relation", "ancestor") != "ancestor": lines.append(f"NOTE: {REWRITTEN}. Re-locate each finding before judging it.")
+        lines += ["", "Open findings:"] + [f"- {x.get('id')}: {neut(x.get('text'))}" for x in prior.get("open_findings", [])]
+        waived = (_waivers(safe_load(args.waivers, None)) if args.waivers else None) or prior.get("waivers", [])
+        if waived: lines += ["", "Waived by maintainers (already accepted, do not block on these IDs): " + ", ".join(w["finding_id"] for w in waived)]
+        text = "\n".join(lines)
+    pathlib.Path(args.out).write_text(text + "\n", encoding="utf-8")
+
+def history(args):
+    sts = sorted(states(load_json(args.comments), args.repository, args.pr, args.trusted_login),
+                 key=lambda s: (s["reviewed_at"], s.get("comment_id") or 0))
+    if args.current_comment:
+        cur = valid_state(parse_state(pathlib.Path(args.current_comment).read_text(encoding="utf-8")), args.repository, args.pr)
+        if cur is not None: sts.append(cur)
+    dump(sts, args.out)
+    print(f"history: {len(sts)} state(s)")
+
+def next_link(args):
+    links = [l for l in pathlib.Path(args.headers).read_text(errors="replace").splitlines() if l.lower().startswith("link:")]
+    m = LINK_NEXT.search(links[-1]) if links else None
+    print(m.group(1) if m else "")
 
 def final_envelope(report):
     text = pathlib.Path(report).read_text(encoding="utf-8")
@@ -59,9 +207,8 @@ def finding_id(jira, finding):
     return "F-" + hashlib.sha256((jira + "\0" + finding).encode()).hexdigest()[:12]
 
 def render(args):
-    report = pathlib.Path(args.report).read_text(encoding="utf-8")
     envelope = final_envelope(args.report)
-    prior = load_json(args.prior) if args.prior else {"review_version": 0, "open_findings": []}
+    prior = safe_prior(args.prior)
     version = prior.get("review_version", 0) + 1
     findings = [{"id": finding_id(args.jira_key, item), "text": item} for item in envelope["findings"]]
     # Checker may preserve old IDs explicitly. New current-report findings remain open on fail.
@@ -70,25 +217,55 @@ def render(args):
     resolved = set(envelope.get("resolved_finding_ids", []))
     superseded = set(envelope.get("superseded_finding_ids", []))
     old_ids = {x.get("id") for x in prior.get("open_findings", [])}
-    unresolved_old = old_ids - resolved - superseded
     # If the checker omitted classifications, preserve old items only when explicitly listed as still open.
-    open_findings = findings + [x for x in prior.get("open_findings", []) if x.get("id") in still and x.get("id") not in current_ids]
-    status = {"pass": "✅ Pass", "fail": "❌ Needs changes", "error": "⚠️ Review error", "refused": "⚠️ Review refused"}[envelope["verdict"]]
+    blocking = findings + [x for x in prior.get("open_findings", []) if x.get("id") in still and x.get("id") not in current_ids]
+    waivers = (_waivers(safe_load(args.waivers, None)) if args.waivers else None) or []
+    wmap = {w["finding_id"]: w for w in waivers}
+    waived = [x for x in blocking if x["id"] in wmap]
+    open_findings = [x for x in blocking if x["id"] not in wmap]
+    verdict = envelope["verdict"]
+    # Fail closed: the strict verdict.py result (pass|fail, anything else = error) bounds the gate. The ONLY way final is more
+    # permissive than strict is: strict fail + envelope fail + >=1 blocking finding + every blocking finding waived.
+    strict = args.checker_verdict if args.checker_verdict in ("pass", "fail") else "error"
+    if strict == "pass": effective = verdict
+    elif strict == "fail" and verdict == "fail" and blocking and not open_findings: effective = "pass"
+    else: effective = strict
+    cursor = safe_load(args.cursor, None) if args.cursor else None
+    if not valid_cursor(cursor): cursor = prior.get("context_cursor")
+    status = {"pass": "✅ Pass", "fail": "❌ Needs changes", "error": "⚠️ Review error", "refused": "⚠️ Review refused"}[verdict]
     prior_link = f"[v{prior['review_version']}]({prior.get('comment_url', '')})" if prior.get("comment_id") else "none"
-    resolution = "\n".join(f"- `{item}` {'✅ resolved' if item in resolved else '↪ superseded' if item in superseded else '❌ still open'}" for item in sorted((resolved | superseded | still) & old_ids)) or "- No prior findings to resolve."
-    listed = "\n".join(f"- `{item['id']}` — {item['text']}" for item in findings) or "- No findings."
+    if prior.get("comment_id") and prior.get("prior_relation", "ancestor") != "ancestor":
+        prior_link += f" (rewritten history: {REWRITTEN}; carried findings are re-verified against the current code)"
+    def tag(item):
+        w = wmap.get(item)
+        return (f"↪ waived by {neut(w.get('login'))} (comment {neut(w.get('comment_id'))})" if w else
+                "✅ resolved" if item in resolved else "↪ superseded" if item in superseded else "❌ still open")
+    ids = sorted(((resolved | superseded | still) & old_ids) | {x["id"] for x in waived})
+    resolution = "\n".join(f"- `{i}` {tag(i)}" for i in ids) or "- No prior findings to resolve."
+    ctx_report = safe_load(args.context_report, None) if args.context_report else None
+    ungrounded = sorted(x["id"] for x in findings if not grounded(x["text"], ctx_report))   # no RESOLVING citation: still listed, still blocking
+    listed = "\n".join(f"- `{item['id']}` {'⚠️ ungrounded (no citation that resolves to a delivered [ctx:...] id or an existing path:line) ' if item['id'] in ungrounded else ''}— {neut(item['text'])}" for item in findings) or "- No findings."
+    gate = ""
+    if waived: gate = (f"**Gate:** pass ({len(waived)} finding(s) waived by maintainers)\n\n" if effective == "pass" else
+                       f"**Gate:** {effective} ({len(waived)} waived by maintainers, {len(open_findings)} still blocking)\n\n")
     state = {"schema_version": 1, "repository": args.repository, "pr_number": args.pr,
              "review_version": version, "parent_comment_id": prior.get("comment_id"),
              "head_sha": args.head_sha, "base_sha": args.base_sha, "jira_key": args.jira_key,
-             "mode": args.mode, "verdict": envelope["verdict"], "open_findings": open_findings,
+             "mode": args.mode, "verdict": verdict, "final_verdict": effective, "open_findings": open_findings,
+             "waived_findings": waived, "waivers": waivers, "ungrounded_finding_ids": ungrounded,
              "resolved_finding_ids": sorted(resolved), "still_open_finding_ids": sorted(still),
              "superseded_finding_ids": sorted(superseded), "new_finding_ids": sorted(current_ids - old_ids),
              "lens_coverage": envelope.get("lens_coverage", {}), "tests": args.tests,
              "workflow_run_id": args.workflow_run_id, "findings_truncated": False,
              "reviewed_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
-    supervisor = pathlib.Path(args.supervisor).read_text(encoding="utf-8").strip() if args.supervisor else ""
-    body = f"## Secondmate Review v{version} — {args.jira_key}\n\n**Status:** {status}  \n**Mode:** {args.mode}  \n**Reviewed SHA:** `{args.head_sha[:12]}` · **Base:** `{args.base_sha[:12]}`  \n**Prior review:** {prior_link}  \n**Tests:** {args.tests}  \n**Check:** {args.check_url}\n\n### Prior-finding resolution\n{resolution}\n\n### Findings in this review\n{listed}\n\n**Diagnostic:** {envelope.get('diagnostic', '') or 'None.'}\n\n{supervisor}\n\n<!-- secondmate-review-state:v1\n{json.dumps(state, separators=(',', ':'))}\n-->\n"
+    if cursor is not None: state["context_cursor"] = cursor
+    supervisor = neut(pathlib.Path(args.supervisor).read_text(encoding="utf-8").strip()) if args.supervisor else ""
+    try: notice = neut(pathlib.Path(args.notice).read_text(encoding="utf-8", errors="replace").strip()) if args.notice else ""
+    except OSError: notice = ""
+    notice = (f"### Context notice\n{notice}\n\n" if notice else "") + context_used(ctx_report)
+    body = f"## Secondmate Review v{version} — {args.jira_key}\n\n**Status:** {status}  \n**Mode:** {args.mode}  \n**Reviewed SHA:** `{args.head_sha[:12]}` · **Base:** `{args.base_sha[:12]}`  \n**Prior review:** {prior_link}  \n**Tests:** {args.tests}  \n**Check:** {args.check_url}\n\n{gate}### Prior-finding resolution\n{resolution}\n\n### Findings in this review\n{listed}\n\n{notice}**Diagnostic:** {neut(envelope.get('diagnostic', '')) or 'None.'}\n\n{supervisor}\n\n<!-- secondmate-review-state:v1\n{state_json(state)}\n-->\n"
     pathlib.Path(args.out).write_text(body, encoding="utf-8")
+    if args.verdict_out: pathlib.Path(args.verdict_out).write_text(effective + "\n", encoding="utf-8")
 
 def main(argv):
     p = argparse.ArgumentParser(); sub = p.add_subparsers(dest="cmd", required=True)
@@ -98,11 +275,16 @@ def main(argv):
     r = sub.add_parser("render")
     for n in ("repository", "head_sha", "base_sha", "jira_key", "mode", "report", "check_url", "out"): r.add_argument("--" + n.replace("_", "-"), required=True)
     r.add_argument("--pr", type=int, required=True); r.add_argument("--prior"); r.add_argument("--supervisor"); r.add_argument("--tests", default="not configured"); r.add_argument("--workflow-run-id", default="")
+    r.add_argument("--notice"); r.add_argument("--context-report"); r.add_argument("--checker-verdict", required=True, help="strict verdict.py result: pass|fail|error (anything else = error)"); r.add_argument("--cursor"); r.add_argument("--waivers"); r.add_argument("--verdict-out")
+    m = sub.add_parser("prior-md"); m.add_argument("--prior", required=True); m.add_argument("--out", required=True); m.add_argument("--waivers")
+    h = sub.add_parser("history")
+    for n in ("comments", "repository", "trusted_login", "out"): h.add_argument("--" + n.replace("_", "-"), required=True)
+    h.add_argument("--pr", type=int, required=True); h.add_argument("--current-comment")
+    nl = sub.add_parser("next-link"); nl.add_argument("--headers", required=True)
     args = p.parse_args(argv)
     try:
-        if args.cmd == "select": select(args)
-        else: render(args)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        {"select": select, "render": render, "prior-md": prior_md, "history": history, "next-link": next_link}[args.cmd](args)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr); return 2
     return 0
 if __name__ == "__main__": sys.exit(main(sys.argv[1:]))
