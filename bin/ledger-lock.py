@@ -154,9 +154,10 @@ def classify(repo, excludes=()):
     prefix = git(repo, "rev-parse", "--show-prefix").stdout.decode().strip()
     if not top:
         return [], ["?? <not a git working tree>"]
-    ex = [e.strip("/") for e in excludes if e.strip("/") not in ("", ".")]
+    ex = [prefix + e.strip("/") for e in excludes if e.strip("/") not in ("", ".")]  # caller's R-relative -> toplevel-relative
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
-    st = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ".", env=env)
+    # REPOSITORY-WIDE (no pathspec): mixed dirt anywhere, inside or outside a subdirectory R, must refuse.
+    st = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", env=env)
     if st.returncode != 0:
         return [], ["?? <git status failed>"]
     toks = st.stdout.decode("utf-8", "surrogateescape").split("\0")
@@ -168,12 +169,12 @@ def classify(repo, excludes=()):
         xy, full = t[:2], t[3:]
         if "R" in xy or "C" in xy:
             i += 1  # skip the rename/copy source path
-        rel = full[len(prefix):] if full.startswith(prefix) else full
-        if any(rel == e or rel.startswith(e + "/") for e in ex):
+        if any(full == e or full.startswith(e + "/") for e in ex):
             continue
-        kind = _tolerated(rel) if xy in ALLOWED_XY else None
-        if kind and _entry_ok(repo, top, prefix, rel, xy, kind):
-            ledgers.append((rel, kind))
+        # only prefix+<tolerated path> can be a LEDGER; anything outside R is OTHER
+        kind = _tolerated(full[len(prefix):]) if xy in ALLOWED_XY and full.startswith(prefix) else None
+        if kind and _entry_ok(repo, top, prefix, full[len(prefix):], xy, kind):
+            ledgers.append((full[len(prefix):], kind))
         else:
             others.append(f"{xy} {full}")
     return ledgers, others
@@ -391,6 +392,28 @@ def selfcheck():
         sub = os.path.join(d, "proj"); os.makedirs(os.path.join(sub, "audit"))
         _w(sub, "audit/metrics.jsonl", '{"n":1}\n')
         assert _run("dirt", "--repo", sub).returncode == 0
+
+        # subdirectory --repo, repository-wide refusal: (a) ledger-only -> committed under proj/; (b) + unrelated ROOT
+        # change -> refuse, nothing committed/staged; (c) + unrelated change INSIDE the subdir -> refuse.
+        def subrepo(name, extra=None):
+            d = _repo(os.path.join(root, name)); s = os.path.join(d, "proj")
+            _w(s, "audit/metrics.jsonl", '{"n":1}\n')
+            if extra:
+                extra(d, s)
+            return d, s, git(d, "rev-parse", "HEAD").stdout, git(d, "diff", "--cached", "--name-only").stdout
+        d, s, _, _ = subrepo("sub-a")
+        r = _run("commit", "--repo", s, "--message", "audit: sub")
+        assert r.returncode == 0 and git(d, "show", "--name-only", "--format=", "HEAD").stdout.decode().split() == ["proj/audit/metrics.jsonl"], r
+        for name, extra in (("sub-b", lambda d, s: _w(d, "code.txt", "changed\n")), ("sub-c", lambda d, s: _w(s, "other.txt", "x"))):
+            d, s, head0, idx0 = subrepo(name, extra)
+            assert _run("dirt", "--repo", s).returncode == 1, name
+            r = _run("commit", "--repo", s, "--message", "audit: sub")
+            assert r.returncode == 1 and "OTHER" in r.stdout, (name, r)
+            assert git(d, "rev-parse", "HEAD").stdout == head0 and git(d, "diff", "--cached", "--name-only").stdout == idx0, name
+            assert open(os.path.join(s, "audit/metrics.jsonl")).read() == '{"n":1}\n', name
+        # --exclude is R-relative: excluding the subdir's own state dir works, a same-named ROOT path does not
+        d, s, _, _ = subrepo("sub-x", lambda d, s: (_w(s, "state/pid", "1"), _w(d, "state/pid", "1")))
+        assert _run("dirt", "--repo", s, "--exclude", "state").returncode == 1, "root-level state/ must still count as OTHER"
 
         # 4. commit: explicit paths only; mixed dirt refuses BEFORE touching anything
         d = _repo(os.path.join(root, "k1"))
