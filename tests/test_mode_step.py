@@ -21,9 +21,7 @@ def commit(d, path, content="x\n"):
 @pytest.fixture
 def repo(tmp_path):
     d = tmp_path.joinpath("w"); d.mkdir(); git(d, "init", "-q", "-b", "main")
-    tools = d.joinpath(".secondmate-tools", "bin"); tools.mkdir(parents=True)
-    tools.joinpath("review-attestation.py").symlink_to(ROOT.joinpath("bin", "review-attestation.py"))
-    d.joinpath(".gitignore").write_text(".secondmate-tools/\nout.txt\n"); git(d, "add", ".gitignore"); git(d, "commit", "-qm", "ignore")
+    d.joinpath(".gitignore").write_text("out.txt\n"); git(d, "add", ".gitignore"); git(d, "commit", "-qm", "ignore")
     return d
 
 
@@ -45,7 +43,7 @@ def mode(d, base, key=KEY, prior="0"):
               .replace("${{ steps.context.outputs.base_sha }}", base))
     assert "${{" not in script
     out = d.joinpath("out.txt"); out.write_text("")
-    r = subprocess.run(["bash", "-e", "-c", script], cwd=d, env={**os.environ, "GITHUB_OUTPUT": str(out)}, capture_output=True, text=True)
+    r = subprocess.run(["bash", "-e", "-c", script], cwd=d, env={**os.environ, "GITHUB_OUTPUT": str(out), "SM_TOOLS_DIR": str(ROOT)}, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     return dict(l.split("=", 1) for l in out.read_text().splitlines())
 
