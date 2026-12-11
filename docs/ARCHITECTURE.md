@@ -565,6 +565,50 @@ the top-level dispatcher a way to detect (never recover from) a sub-supervisor t
   TTL escalation for a `ready` task-id stuck waiting on a slower sibling — no second staleness mechanism
   was built for this.
 
+### Concurrent ledger writers and ledger-only dirt
+
+Several maker/checker supervisors run in parallel against ONE consumer-repo primary checkout, and the tool-owned
+ledger writers dirty it: `audit/metrics.jsonl` (`bin/log-round.sh`), `audit/merge-ledger.jsonl`
+(`bin/merge-sequencer.sh`), `audit/lens-coverage.jsonl` (`bin/verdict.py`), `decisions.jsonl` (`bin/hold.py`),
+`audit/INDEX.md` + `audit/flow/*.md` + `audit/decision/*.md` (`bin/audit-log.py`) and `audit/reviews/*.json`
+(`bin/review-attestation.py`). In a consumer repo these are TRACKED files committed on `main`, so
+`merge-sequencer.sh` used to refuse (exit 2, "not in a clean, mergeable state") — sometimes MID-RUN, because the
+dirty check runs after the long test gate, by which time another supervisor had logged a round — and agents
+hand-committed ledgers and retried. `bin/ledger-lock.py` is now the single place for both halves of the fix:
+
+- **Lock convention.** Every writer takes an exclusive `fcntl.flock` on `<ledger>.lock` (`audit/INDEX.md`,
+  `audit/flow|decision|reviews/*` share `audit/INDEX.md.lock`), polled with a bounded wait
+  (`SM_LEDGER_LOCK_TIMEOUT`, default 30 s, then a loud failure — never blocking forever) and appends the whole
+  line with ONE `os.write` on an `O_APPEND` fd (`ledger-lock.py append`, used by `log-round.sh` and
+  `merge-sequencer.sh`; `hold.py` and `verdict.py` already locked and now also emit one write). `audit-log.py` and
+  `review-attestation.py` write entries/`INDEX.md`/attestations atomically (same-directory temp + `os.replace`) under
+  `INDEX.md.lock`. Existing bytes are never rewritten, so a committer holding the same locks can never see or commit
+  a torn line.
+- **Tolerated ledger-only dirt.** `ledger-lock.py dirt|commit` tolerate only: the four `.jsonl` ledgers above
+  (modified tracked ones must be a PURE APPEND — HEAD's bytes an exact prefix, every new line complete valid JSON;
+  an edit, truncation or rewrite of history is refused, never committed), `audit/INDEX.md` (regenerated in place),
+  NEW `audit/flow/<name>.md`, `audit/decision/<name>.md`, `audit/reviews/<name>.json`, and `.lock` siblings
+  (tolerated, never committed). Anything else — a deleted, renamed, type-changed, symlinked (or symlinked-parent),
+  differently-cased, torn or unknown path — is refused.
+- **Before the gate.** Inside the merge lock and BEFORE `verify-gate.sh`, `merge-sequencer.sh` commits ledger-only
+  dirt itself, by explicit path under the writer locks, as one commit `audit: ledgers right before <task> merge`
+  (`(retry N)` for later invocations of the same task; `<task>` is `--branch` minus a leading `sm/`). Mixed dirt
+  commits nothing (a refusal never touches the repo/index) and the authoritative check below still refuses it.
+  A gate refusal after this commit still exits 1 and the audit commit stays (plain ledger history).
+- **During the gate.** The authoritative clean-state check keeps its position (after the gate and the `MERGE_HEAD`
+  check), message and exit 2, EXCEPT that ledger-only dirt which appeared during the gate is tolerated: a `NOTE`
+  names the paths and the merge proceeds WITHOUT committing/stashing/discarding them (they stay uncommitted, every
+  line intact, for the next merge or a hand commit). If the branch itself touches such a dirty file git refuses the
+  merge → the usual `MERGE_REJECTED` (exit 3, repo unchanged).
+- **After the push** nothing is committed (that would leave an unpushed local commit); the lines wait for the next
+  run. The merge's own SUCCESS record is appended as before. `--preflight-only` stays read-only.
+- **Strict mode.** `SM_STRICT_CLEAN=1` restores the old behaviour exactly (no early commit, no tolerance).
+- **Not covered.** `merge-sequencer.sh` is the ONLY tool that asserts a clean PRIMARY checkout
+  (`verify-gate.sh`/`close-out.sh` check the maker's worktree; `doctor.sh`/`verify-tools-integrity.sh` check plugin
+  trees — left alone; the merge-sequencer selfcheck pins this set). Unlocked writers outside this tool set (hand
+  edits, other scripts appending to these files) are not covered and, if they tear or rewrite a ledger, are refused
+  rather than committed. Consumer repos should gitignore `*.lock`.
+
 ### The third primitive: dispatch to fresh sub-agent-supervisors + `bin/dispatch-report.py`
 
 Documented in `skills/secondmate/SKILL.md`'s "Dispatch — the standard path once the trigger fires" and
@@ -664,6 +708,7 @@ dead, and it never auto-releases or auto-tears-down anything on its own.
 | `bin/checker-progress.py` | filter pi's --mode json output: progress to stderr, final text to stdout |
 | `bin/verdict.py` | deterministic pass/fail/error branching; with `--lenses` cross-checks lens coverage; enforces findings validation for `fail` verdicts (must have file:line or `[NOLOC]`); writes a `git-common-dir`-anchored `audit/lens-coverage.jsonl` ledger shared across every worktree of the repo (override via `SM_LENS_COVERAGE_LEDGER`) |
 | `bin/verify-gate.sh` | pre-integration ground-truth gate |
+| `bin/ledger-lock.py` | shared ledger writer lock + ledger-only-dirt helper: `append` (bounded `flock` on `<ledger>.lock`, one whole-line `O_APPEND` write), `dirt`/`commit` (tolerated-ledger classification; explicit-path audit commit under the writer locks), `retry-count`; used by `log-round.sh`, `merge-sequencer.sh`, `audit-log.py`, `review-attestation.py` — see "Concurrent ledger writers and ledger-only dirt" |
 | `bin/merge-sequencer.sh` | serializes concurrent merges to `main`; validates `--worktree` is an ACTUAL linked worktree of `--repo` (matching `git-common-dir`) before doing anything else, refusing an independent/stale clone; re-invokes `verify-gate.sh` fresh inside a singleton lock immediately before merging; confirms `--branch` itself resolves to exactly `--checked-sha` (`BRANCH_MISMATCH` otherwise); refuses before merging if `$repo` already has an unrelated in-progress merge/dirty state (excluding the EXACT paths of its own lock dir and ledger file, never a basename match, from that check); on its own merge attempt failing, distinguishes a real content conflict (`MERGE_CONFLICT`, `git ls-files -u` non-empty) from a policy-hook rejection with no actual conflict (`MERGE_REJECTED`), aborting cleanly either way; never rebases, never reverts a landed local merge on push failure; a genuine push race (origin advanced, or a concurrent server-side ref-transaction race — both distinguished from a real hook/protected-branch rejection by git's own client-generated framing, never by the hook's own message text) is recovered automatically, lock held throughout, bounded at 3 total push attempts (`PUSH_RACE_RECOVERED`/`PUSH_RACE_EXHAUSTED`); a LOCAL `pre-push` hook (no `remote: ` framing at all) disables this text-based race detection entirely for that repo, by design — checked before the first push and monotonically re-checked (never reset once true) before every retry, so a self-deleting hook or one installed mid-recovery can't evade it; `--preflight-only` checks for a conflict via `git merge-tree --write-tree` without ever acquiring the lock or touching `$repo`'s working tree/index/branch-refs/ledger; prints an advisory pre-merge version/docs-sync reminder right before every real merge (never on `--preflight-only`); append-only `audit/merge-ledger.jsonl` with a closed reason-code enum, and a ledger-write failure itself is a loud stderr `WARNING`, never a silent loss |
 | `bin/hold.py` | durable human-gate decisions; optional `--sha` binds a single-task hold/answer to an exact commit, `next` serializes one-at-a-time retrieval; `answer` prints an advisory genuine-human-decision reminder on success. Every `hold` also prints a provenance token (a deterministic hash of the hold record's own immutable fields, re-derivable from the persisted ledger record alone) that `open`/`next` likewise surface; `answer` REQUIRES a matching `--token` — a missing or wrong one is rejected with a distinct error that never echoes the expected value, so an answer can't be forged from a bare leaked/guessed id. `--entries-file` on `hold` opens a CONSOLIDATED BATCH hold instead (schema extension, not a replacement — the per-task `--sha` binding still exists per-entry, and the whole batch is capped at 10 entries, the same hard N=10 fan-out cap): a JSON list of `{task_id, checked_sha, checker_verdict_path}` — every entry's `checker_verdict_path` MUST resolve to a genuinely valid verdict envelope per `bin/verdict.py`'s own `read_verdict_with_envelope` — loaded and called directly (never a second, looser, parallel definition of "valid" that a bare `{"verdict": <any string>}` dict could slip through), so the closed verdict-word enum and the findings-shape/location validation for a "fail" verdict are the SAME rules verdict.py enforces everywhere else in this codebase — or the WHOLE `hold` call is rejected (nonzero exit, no ledger write), never a placeholder digest for a missing/unreadable/unparseable/bogus verdict artifact; each entry's digest is machine-derived from that real, already-validated envelope (`verdict`, findings count, the distinct set of files those findings flagged — a faithful blast-radius proxy, since the envelope has no explicit field for that — and `lens_coverage`'s own lens names, the closest thing the envelope has to a category/tag concept) — never typed fresh by whoever opens the hold. `answer <id> --token <tok> --approve "id,id" --reject "id,id"` closes a batch hold structurally (one token for the whole batch, bound to the hold id plus its entries; every entry's task-id classified exactly once — a duplicate within one list, or split across both, is rejected outright, never silently deduped via a set) instead of freeform prose, matching `dispatch-report.py`'s own anti-prose-parsing philosophy |
 | `bin/claim-ledger.py` | atomic task-id claims (`claim`/`release --token`/`steal --reason`/`status`) so parallel sub-agent-supervisors never work the same task-id; default ledger anchored to `git rev-parse --git-common-dir` so every worktree of a repo shares one ledger; `release` requires a real token, not just an `--owner` label; same `fcntl` ledger-lock idiom as `hold.py`; building block used by the fan-out pattern (SKILL.md). `claim`/`steal` optionally declare `--scope KIND:KEY=OPERATION` (closed additive `add/extend/modify` vs. destructive `replace/remove/rename/migrate` operation classes; exact string match, never fuzzy; never carried forward across a `steal`); read-only `conflicts --scope ...` (lock-free, like `status`) exits 1 and reports any open claim sharing that scope with an opposite-class operation, exits 0 otherwise — an optional dispatcher pre-launch check for a destructive-vs-additive semantic collision on the same scope, which the textual-only `merge-sequencer.sh` preflight has no way to see (wiring a dispatcher to call it is not yet done); read-only `token --task-id` prints the open claim's release token (same trust level as holding it — requires reading the repo-local ledger) so a supervisor or operator running `close-out.sh` can release what `spawn-sub-sup.sh` claimed; `token` enforces the same `--task-id` charset discipline as claim/release/steal and exits nonzero with a message when the task has no open claim |

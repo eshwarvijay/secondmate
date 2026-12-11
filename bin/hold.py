@@ -188,8 +188,14 @@ def _build_digest(task_id, envelope):
 
 
 def _append(rec):
-    with LEDGER.open("a") as f:
-        f.write(json.dumps(rec) + "\n")
+    # ONE os.write of the whole line on an O_APPEND fd (callers hold _ledger_lock for read-check-append)
+    data = (json.dumps(rec) + "\n").encode("utf-8")
+    fd = os.open(str(LEDGER), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        while data:
+            data = data[os.write(fd, data):]
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
@@ -570,6 +576,19 @@ def _selfcheck_live():
         code, out, _ = _run(["open"])
         assert "batch-lens" in out and "sha-lens" in out and "qa/coverage" in out, (
             "open must surface a batch hold's per-task-id entries, not just its top-level question")
+
+        # parallel writers: 8 real `hold` processes against one ledger -> every record present, whole, distinct id.
+        import subprocess
+        par = pathlib.Path(tmpdir) / "par.jsonl"
+        procs = [subprocess.Popen([sys.executable, os.path.abspath(__file__), "hold", "--task", f"par-{i}", "--q", f"q {i}"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                  env=dict(os.environ, SM_HOLD_LEDGER=str(par))) for i in range(8)]
+        for pr in procs:
+            _, err = pr.communicate()
+            assert pr.returncode == 0, err
+        par_recs = [json.loads(x) for x in par.read_text().split("\n")[:-1]]
+        assert sorted(r["task"] for r in par_recs) == sorted(f"par-{i}" for i in range(8)), par_recs
+        assert len({r["id"] for r in par_recs}) == 8, "hold ids must be distinct"
     finally:
         LEDGER = orig_ledger
         shutil.rmtree(tmpdir, ignore_errors=True)

@@ -167,15 +167,21 @@ def _record_lens_coverage(requested, covered, missing, verdict):
         with _ledger_lock():
             ledger_path = get_ledger_path()
             ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(ledger_path, "a") as f:
-                json.dump({
-                    "timestamp": time.time(),
-                    "requested": requested,
-                    "covered": covered,
-                    "missing": missing,
-                    "verdict": verdict
-                }, f)
-                f.write("\n")
+            line = json.dumps({
+                "timestamp": time.time(),
+                "requested": requested,
+                "covered": covered,
+                "missing": missing,
+                "verdict": verdict
+            }) + "\n"
+            # ONE os.write of the whole line on an O_APPEND fd (never two writes: json + newline)
+            fd = os.open(str(ledger_path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                data = line.encode("utf-8")
+                while data:
+                    data = data[os.write(fd, data):]
+            finally:
+                os.close(fd)
     except Exception as e:
         sys.stderr.write(f"warning: ledger write failed: {e}\n")
         # A ledger-write failure itself is a loud stderr WARNING, never a silent loss
@@ -491,6 +497,25 @@ def main(argv):
                 os_module.remove(lock_path)
         
         
+        # Parallel writers: 12 real processes calling the real _record_lens_coverage against one ledger -> every
+        # line present, whole, valid JSON, distinct (whole-line O_APPEND write under the ledger lock).
+        import subprocess as _sp, tempfile as _tf, shutil as _sh
+        par_dir = _tf.mkdtemp(prefix="verdict-par-")
+        par_ledger = os.path.join(par_dir, "par.jsonl")
+        par_code = ("import importlib.util, sys\n"
+                    "s = importlib.util.spec_from_file_location('v', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                    "m._record_lens_coverage(['lens-' + sys.argv[2]], [], ['lens-' + sys.argv[2]], 'pass')\n")
+        try:
+            par_procs = [_sp.Popen([sys.executable, "-c", par_code, __file__, str(i)], stderr=_sp.PIPE,
+                                   env={**os.environ, "SM_LENS_COVERAGE_LEDGER": par_ledger}) for i in range(12)]
+            for pr in par_procs:
+                assert pr.wait() == 0, pr.stderr.read()
+            par_lines = open(par_ledger).read().split("\n")
+            assert par_lines.pop() == "", "ledger must end with a newline"
+            assert sorted(json.loads(x)["requested"][0] for x in par_lines) == sorted(f"lens-{i}" for i in range(12)), par_lines
+        finally:
+            _sh.rmtree(par_dir, ignore_errors=True)
+
         # Test ledger-write failure path (warning but verdict unchanged)
         # Point to an unwritable parent directory
         import tempfile

@@ -506,7 +506,9 @@ unpolluted one). **Name the Agent-tool call `sm-<task-id>`** — never leave `na
    assume, never auto-answer, never defer that judgment call to the dispatcher.
 5. Only once answered, call `bin/merge-sequencer.sh` itself with its own claimed
    `--branch`/`--worktree`/`--checked-sha` (queueing behind a sibling's concurrent merge on the same
-   `--repo` is the singleton lock working as intended, not a bug).
+   `--repo` is the singleton lock working as intended, not a bug). `merge-sequencer.sh` commits ledger-only
+   dirt (metrics/decisions/lens-coverage/merge ledgers, audit entries) in `--repo` itself — agents must NOT
+   hand-commit ledgers or retry for that.
 6. Release its claim on every terminal path (`bin/claim-ledger.py release --task-id <task-id> --owner
    sm-<task-id> --token <token>`).
 7. Emit exactly one completion tag, on its own line, as its literal final output: `SM_DONE_MERGED:<sha>`,
@@ -666,7 +668,8 @@ i. **The dispatcher — never an individual sub-supervisor — sequences the act
    every APPROVED task-id, one at a time, using an argv array for any loop over them (never shell-string
    interpolation, matching claim-ledger.py's/merge-sequencer.sh's own hygiene):**
    1. `bin/merge-sequencer.sh --repo <repo> --worktree <worktree> --branch sm/<task-id> --base main
-      --checked-sha <that entry's checked_sha>`.
+      --checked-sha <that entry's checked_sha>`. It commits ledger-only dirt in `<repo>` itself (one
+      `audit: ledgers right before <task-id> merge` commit) — never hand-commit ledgers or retry for that.
    2. On success: `herdr worktree remove`, delete branch `sm/<task-id>`, `bin/claim-ledger.py release
       --task-id <task-id> --owner sm-<task-id> --token <token>` (the dispatcher needs the token the
       sub-supervisor's own `claim` call printed — carry it forward from step (a)'s launch, or have the
