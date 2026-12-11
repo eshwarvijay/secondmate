@@ -64,7 +64,7 @@
 # SECONDS (default 1800 / SM_PR_TIMEOUT), --audit-followup (or SM_MERGE_VIA_PR_AUDIT=1), env SM_PR_POLL_INTERVAL (20),
 # SM_PR_MERGE_METHOD (merge; squash|rebase break the exact-sha lineage). Combinable with SM_STRICT_CLEAN=1 (strict only
 # affects the clean check) and --preflight-only (stays read-only, no gh). Needs gh on PATH + authenticated and an origin on
-# github.com, else exit 2 before ANY side effect. The lock is held for the WHOLE PR lifecycle (serializes PR merges: two PRs
+# github.com (HOST must be exactly github.com in https/ssh/scp-like form; no bypass hook), else exit 2 before ANY side effect. The lock is held for the WHOLE PR lifecycle (serializes PR merges: two PRs
 # appending to the same append-only ledger jsonl would conflict textually) -- waiters should raise --wait-timeout.
 #   After the lock: bin/hold.py check-merge (answered hold bound to the exact --checked-sha, else HOLD_MISMATCH exit 1), the
 #   early audit commit, verify-gate, BRANCH_MISMATCH / MERGE_HEAD / dirty checks -- all as in direct mode. Then: only
@@ -367,6 +367,29 @@ _pr_cleanup() {
   [ -z "$PR_TMP" ] || { rm -rf "$PR_TMP" 2>/dev/null || true; PR_TMP=""; }
 }
 
+# True only if URL's HOST is exactly github.com (case-insensitive) in one of the three forms gh/git use:
+# https://[userinfo@]host[:port]/path, ssh://[user@]host[:port]/path, scp-like [user@]host:path. Anything else
+# (file paths, other hosts, hosts merely containing/ending in github.com, https://github.com@evil/x) is refused.
+_pr_origin_ok() {
+  local url="$1" auth hp host port path
+  case "$url" in ''|*[!A-Za-z0-9._~:/@%+-]*) return 1;; esac
+  case "$url" in
+    https://*|ssh://*)
+      auth="${url#*://}"; path="${auth#*/}"; auth="${auth%%/*}"
+      [ "$path" != "${url#*://}" ] && [ -n "$path" ] || return 1
+      hp="${auth##*@}"; host="${hp%%:*}"
+      if [ "$hp" != "$host" ]; then port="${hp#*:}"; case "$port" in ''|*[!0-9]*) return 1;; esac; fi;;
+    *://*|/*|.*) return 1;;
+    *:*)
+      auth="${url%%:*}"; path="${url#*:}"
+      case "$auth" in */*) return 1;; esac
+      [ -n "$path" ] || return 1
+      host="${auth##*@}";;
+    *) return 1;;
+  esac
+  [ "$(printf '%s' "$host" | tr 'A-Z' 'a-z')" = github.com ]
+}
+
 _pr_precheck() {   # before the lock / any side effect: exit 2 on anything unusable
   case "$hold_id" in
     '') echo "--via-pr needs --hold-id ID (the answered hold bound to --checked-sha)" >&2; exit 2;;
@@ -378,10 +401,8 @@ _pr_precheck() {   # before the lock / any side effect: exit 2 on anything unusa
   [ "${#pr_summary}" -le 500 ] || { echo "--summary is ${#pr_summary} chars (max 500)" >&2; exit 2; }
   command -v gh >/dev/null 2>&1 || { echo "ERROR: --via-pr needs the GitHub CLI 'gh' on PATH (not found) -- nothing was touched." >&2; exit 2; }
   _gh auth status >/dev/null 2>&1 || { echo "ERROR: 'gh auth status' failed -- gh is not authenticated (run 'gh auth login' yourself; this script never prompts) -- nothing was touched." >&2; exit 2; }
-  case "$(git -C "$repo" config --get remote.origin.url 2>/dev/null)" in
-    *github.com[:/]*) ;;
-    *) echo "ERROR: --via-pr needs an 'origin' remote on github.com -- nothing was touched." >&2; exit 2;;
-  esac
+  _pr_origin_ok "$(git -C "$repo" config --get remote.origin.url 2>/dev/null)" \
+    || { echo "ERROR: --via-pr needs an 'origin' remote on github.com (https://[user@]github.com[:port]/o/r, ssh://[user@]github.com[:port]/o/r or [user@]github.com:o/r) -- nothing was touched." >&2; exit 2; }
 }
 
 _pr_check_hold() {   # read-only: answered hold bound to the exact checked sha
@@ -2528,6 +2549,29 @@ PY64
   _ll_setup 65d sm/pr-plain
   out65d="$(PATH="$fakebin:$PATH" FAKE_GH_DIR="$t/fake-65d" FAKE_GH_ORIGIN="$t/origin-65d" bash "$MS" --repo "$ll_primary" --worktree "$ll_wt" --branch sm/pr-plain --base main --checked-sha "$ll_sha" --wait-timeout 5 --hold-id h1 --via-pr 2>&1)"; rc65d=$?
   [ "$rc65d" -eq 2 ] && echo "$out65d" | grep -q "origin' remote on github.com" || { echo "FAIL: (65) non-github origin expected rc=2, got $rc65d: $out65d"; fails=1; }
+
+  # ---- Test 65e: origin HOST must be exactly github.com (no hook, no bypass): refused forms -> rc 2 with NOTHING touched
+  # (dirty ledger stays uncommitted = no audit commit, no FETCH_HEAD = no fetch, no ledger line, no lock/temp); accepted forms pass the check ----
+  _pr_setup 65e sm/pr-host
+  echo '{"n":1}' >> "$pr_primary/audit/metrics.jsonl"
+  main65e="$(git -C "$pr_primary" rev-parse main)"; st65e="$(git -C "$pr_primary" status --porcelain | sort)"
+  ledger65e="$(grep -c . "$ledger_default" 2>/dev/null | head -n1)"
+  for u65 in https://evilgithub.com/o/r.git https://github.com.evil.example/o/r https://notgithub.com/o/r notgithub.com:o/r git@notgithub.com:o/r.git \
+             github.com.evil.example:o/r https://github.com@evil.example/x https://evil.example/github.com/x https://github.com:evil/o/r \
+             https://github.com/ ssh://git@evilgithub.com/o/r.git ssh://github.com.evil.example/o/r http://github.com/o/r git://github.com/o/r.git \
+             "file://$t/github.com/o/r" "$t/github.com/o/r.git" ./github.com:o/r /github.com:o/r "x/github.com:o/r" github.com: github.com ""; do
+    git -C "$pr_primary" config remote.origin.url "$u65"
+    out65e="$(_pr_run --via-pr 2>&1)"; rc65e=$?
+    [ "$rc65e" -eq 2 ] && echo "$out65e" | grep -q "origin' remote on github.com" || { echo "FAIL: (65e) origin '$u65' expected rc=2 + host message, got $rc65e: $out65e"; fails=1; }
+    [ "$(git -C "$pr_primary" rev-parse main)" = "$main65e" ] && [ "$(git -C "$pr_primary" status --porcelain | sort)" = "$st65e" ] || { echo "FAIL: (65e) origin '$u65': an audit commit/dirt change happened"; fails=1; }
+    [ ! -e "$(git -C "$pr_primary" rev-parse --git-dir)/FETCH_HEAD" ] || { echo "FAIL: (65e) origin '$u65': a fetch happened"; fails=1; }
+    [ "$(grep -c . "$ledger_default" 2>/dev/null | head -n1)" = "$ledger65e" ] || { echo "FAIL: (65e) origin '$u65': a ledger line was written"; fails=1; }
+    [ ! -d "$lock_default/merge-sequencer.lock" ] && [ -z "$(ls -A "$t/tmp")" ] || { echo "FAIL: (65e) origin '$u65': lock/temp left behind"; fails=1; }
+  done
+  for u65 in https://github.com/o/r.git https://GitHub.com/o/r https://user:tok@github.com/o/r.git https://github.com:443/o/r ssh://git@github.com/o/r.git \
+             ssh://git@github.com:22/o/r ssh://github.com/o/r git@github.com:o/r.git github.com:o/r GITHUB.COM:o/r; do
+    _pr_origin_ok "$u65" || { echo "FAIL: (65e) origin '$u65' must be accepted"; fails=1; }
+  done
 
   # ---- Test 66 (8): BEHIND / not protected / protection present / required review outstanding -> exit 12, NO merge ----
   for v in behind-unprotected behind-protected blocked refused moved; do

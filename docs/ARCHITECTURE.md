@@ -625,7 +625,7 @@ the repo hit merge conflicts from constant direct pushes. PR mode sends the SAME
 instead. It is opt-in per call (`--via-pr`), per environment (`SM_MERGE_VIA_PR=1`) or per repo (`git config --bool
 secondmate.mergeViaPr true`); `--direct`/`SM_MERGE_VIA_PR=0` force the legacy push, and with nothing set the
 legacy path runs byte-for-byte unchanged (and never calls `gh`). It needs `gh` on PATH and authenticated, an
-`origin` on github.com and `--hold-id ID`; anything missing is exit 2 before any side effect.
+`origin` whose HOST is exactly github.com (`https://[user@]github.com[:port]/o/r`, `ssh://[user@]github.com[:port]/o/r` or `[user@]github.com:o/r`; lookalike hosts, `github.com@evil` userinfo tricks and file paths are refused, there is no bypass) and `--hold-id ID`; anything missing is exit 2 before any side effect.
 
 Flow (everything up to step 4 is identical to the direct path; steps 5–11 replace `git merge` + `git push`):
 
