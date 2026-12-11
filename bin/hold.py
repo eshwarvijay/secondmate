@@ -25,6 +25,13 @@
                                                                         regex out of a decision string)
   hold.py open                                                      -> lists unanswered (RUN AT SUPERVISOR START)
   hold.py next                                                      -> prints only the single oldest open decision
+  hold.py check-merge --id ID --sha SHA --task T                    -> READ-ONLY merge authorization (used by
+                                                                        merge-sequencer.sh --via-pr): exit 0 only
+                                                                        if hold ID exists, is ANSWERED, and is bound
+                                                                        to exactly SHA (single hold: its --sha ==
+                                                                        SHA; batch hold: T's entry has checked_sha
+                                                                        == SHA AND T is in the answer's approved
+                                                                        list). Otherwise exit 1, reason on stderr.
   hold.py selfcheck                                                 -> asserts the open-fold, SHA-binding, and
                                                                         provenance-token are correct
 
@@ -272,6 +279,28 @@ def _oldest_open(recs=None):
     if not rows:
         return None
     return min(enumerate(rows), key=lambda ir: (ir[1].get("ts", ""), ir[0]))[1]
+
+
+def _merge_refusal(recs, hid, sha, task):
+    """None if hold `hid` authorizes merging `sha` for `task`, else the reason (never writes anything)."""
+    hold = next((r for r in recs if r["ev"] == "hold" and r["id"] == hid), None)
+    if hold is None:
+        return f"no hold with id {hid}"
+    ans = next((r for r in recs if r["ev"] == "answer" and r["id"] == hid), None)
+    if ans is None:
+        return f"hold {hid} is not answered yet"
+    if hold.get("batch") is not None:
+        entry = next((e for e in hold["batch"] if e.get("task_id") == task), None)
+        if entry is None:
+            return f"task {task} is not part of batch hold {hid}"
+        if entry.get("checked_sha") != sha:
+            return f"batch hold {hid} is bound to a different sha for task {task}"
+        if task not in (ans.get("approved") or []):
+            return f"task {task} was not approved in batch hold {hid}"
+        return None
+    if not sha or hold.get("sha") != sha:
+        return f"hold {hid} is not bound to sha {sha}"
+    return None
 
 
 def _run(argv):
@@ -565,6 +594,33 @@ def _selfcheck_live():
             "batch answer must record structured approved/rejected lists, not freeform prose")
         assert bdid not in {r["id"] for r in open_decisions()}, "an answered batch hold must no longer be open"
 
+        # ---- check-merge: read-only merge authorization (answered AND bound to the exact sha) ----
+        code, did, tok, _ = mk(["hold", "--task", "t", "--q", "merge?", "--sha", "deadbeef"])
+        assert code == 0 and _run(["answer", did, "--token", tok, "--a", "yes", "--sha", "deadbeef"])[0] == 0
+        code, did2, _tok, _ = mk(["hold", "--task", "t", "--q", "still open?", "--sha", "aaaa111"])
+        code, did3, tok3, _ = mk(["hold", "--task", "t", "--q", "no sha"])
+        assert code == 0 and _run(["answer", did3, "--token", tok3, "--a", "ok"])[0] == 0
+        pre_len = len(_recs())
+        code, _, _ = _run(["check-merge", "--id", did, "--sha", "deadbeef", "--task", "t"])
+        assert code == 0, "answered single hold bound to exactly this sha must authorize"
+        code, _, exc = _run(["check-merge", "--id", did, "--sha", "deadbee0", "--task", "t"])
+        assert code != 0 and "not bound" in str(exc), "a different sha must be refused"
+        code, _, exc = _run(["check-merge", "--id", did2, "--sha", "aaaa111", "--task", "t"])
+        assert code != 0 and "not answered" in str(exc), "an UNANSWERED hold must be refused"
+        code, _, exc = _run(["check-merge", "--id", did3, "--sha", "deadbeef", "--task", "t"])
+        assert code != 0, "a hold with no bound sha must be refused"
+        code, _, exc = _run(["check-merge", "--id", "nope0000", "--sha", "deadbeef", "--task", "t"])
+        assert code != 0 and "no hold" in str(exc), "an unknown hold id must be refused"
+        code, _, _ = _run(["check-merge", "--id", bdid, "--sha", "sha-a", "--task", "batch-a"])
+        assert code == 0, "batch: approved task with its own checked_sha must authorize"
+        code, _, exc = _run(["check-merge", "--id", bdid, "--sha", "sha-b", "--task", "batch-b"])
+        assert code != 0 and "not approved" in str(exc), "batch: a REJECTED task must be refused even with the right sha"
+        code, _, exc = _run(["check-merge", "--id", bdid, "--sha", "sha-b", "--task", "batch-a"])
+        assert code != 0 and "different sha" in str(exc), "batch: another entry's sha must be refused"
+        code, _, exc = _run(["check-merge", "--id", bdid, "--sha", "sha-a", "--task", "ghost"])
+        assert code != 0 and "not part of" in str(exc), "batch: a task outside the batch must be refused"
+        assert len(_recs()) == pre_len, "check-merge must never write to the ledger"
+
         # a SINGLE-task hold must reject --approve/--reject.
         code, did4, did4_tok, _ = mk(["hold", "--task", "t", "--q", "single again"])
         assert code == 0
@@ -599,6 +655,7 @@ def main(argv):
     sub = p.add_subparsers(dest="cmd", required=True)
     h = sub.add_parser("hold"); h.add_argument("--task", required=True); h.add_argument("--q", required=True); h.add_argument("--opts", default=""); h.add_argument("--sha", default=""); h.add_argument("--entries-file", default="")
     a = sub.add_parser("answer"); a.add_argument("id"); a.add_argument("--token", default=None); a.add_argument("--a", default=None); a.add_argument("--sha", default=""); a.add_argument("--approve", default=None); a.add_argument("--reject", default=None)
+    c = sub.add_parser("check-merge"); c.add_argument("--id", required=True); c.add_argument("--sha", required=True); c.add_argument("--task", required=True)
     sub.add_parser("open"); sub.add_parser("next"); sub.add_parser("selfcheck")
     args = p.parse_args(argv)
 
@@ -758,6 +815,10 @@ def main(argv):
             print(f"REMINDER: decision {args.id} is now answered -- this should represent a genuine human "
                   f"decision, not a self-answered hold (see audit/decision/ via bin/audit-log.py search "
                   f"for past incidents of that).")
+    elif args.cmd == "check-merge":
+        why = _merge_refusal(_recs(), args.id, args.sha, args.task)
+        if why:
+            sys.exit(f"check-merge refused: {why}")
     elif args.cmd == "open":
         rows = open_decisions()
         if not rows and _BAD == 0:

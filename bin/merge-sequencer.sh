@@ -11,6 +11,7 @@
 #
 #   merge-sequencer.sh --repo PATH --worktree PATH --branch NAME --base main --checked-sha SHA \
 #     [--test CMD] [--message MSG] [--wait-timeout SECONDS]
+#     [--via-pr --hold-id ID [--summary TEXT] [--pr-timeout SECONDS] [--audit-followup]] [--direct]
 #   merge-sequencer.sh --selfcheck
 #
 # Lock:   ${SM_LOOP_STATE:-<repo>/.secondmate}/merge-sequencer.lock (mkdir-based singleton; anchored to
@@ -48,6 +49,36 @@
 #             doing this check via git's own supported mechanisms, not a growing exceptions list.
 #             Note: exit codes 6-8 are ONLY for --preflight-only and never occur in normal merge+push flow.
 #             Existing exit codes (0-5) are unchanged and have identical semantics to today.
+#             PR mode (--via-pr, below) adds 9-12 and reuses 1/2/3/5: 9 push / PR-create / gh failure (network, auth,
+#             no remote) | 10 a required check failed (nothing merged) | 11 checks still pending at --pr-timeout (no
+#             merge, PR left open, the next run adopts it) | 12 GitHub refused or the PR cannot be safely merged or
+#             adopted (branch protection / required review, BEHIND/DIRTY/BLOCKED, merge commits disallowed, head
+#             moved, stale remote branch). 1 also covers HOLD_MISMATCH; 2 also covers missing/unusable gh, missing
+#             --hold-id and foreign unpushed commits on the base (never logged); 3 is MERGE_CONFLICT/MERGE_REJECTED
+#             from the throwaway-worktree merge.
+#
+# PR mode: --via-pr (or SM_MERGE_VIA_PR=1, or `git config --bool secondmate.mergeViaPr true` in --repo) merges THROUGH A
+# GITHUB PULL REQUEST instead of `git push origin <base>`; --direct (or SM_MERGE_VIA_PR=0) forces the legacy push, and with
+# none of them set everything is the legacy path byte-for-byte (no gh call at all). Extra options: --hold-id ID (REQUIRED,
+# [a-zA-Z0-9_-]{1,64}), --summary TEXT (<=500 chars, control chars stripped, goes only into the PR body file), --pr-timeout
+# SECONDS (default 1800 / SM_PR_TIMEOUT), --audit-followup (or SM_MERGE_VIA_PR_AUDIT=1), env SM_PR_POLL_INTERVAL (20),
+# SM_PR_MERGE_METHOD (merge; squash|rebase break the exact-sha lineage). Combinable with SM_STRICT_CLEAN=1 (strict only
+# affects the clean check) and --preflight-only (stays read-only, no gh). Needs gh on PATH + authenticated and an origin on
+# github.com, else exit 2 before ANY side effect. The lock is held for the WHOLE PR lifecycle (serializes PR merges: two PRs
+# appending to the same append-only ledger jsonl would conflict textually) -- waiters should raise --wait-timeout.
+#   After the lock: bin/hold.py check-merge (answered hold bound to the exact --checked-sha, else HOLD_MISMATCH exit 1), the
+#   early audit commit, verify-gate, BRANCH_MISMATCH / MERGE_HEAD / dirty checks -- all as in direct mode. Then: only
+#   ledger-only audit commits may be local-only on the base (else exit 2) -> adopt/refuse an existing sm-pr/<task> PR ->
+#   build P = local base + `git merge --no-ff <checked-sha>` in a THROWAWAY detached worktree (removed on every exit path;
+#   the primary checkout and its dirty ledgers are never touched, and after GitHub merges P with a merge commit the primary
+#   fast-forwards to it) -> plain push of P to NEW branch sm-pr/<task> -> gh pr create (argv + --body-file only) -> read-only
+#   protection / merge-method check -> bounded wait for REQUIRED checks -> `gh pr merge N --merge --match-head-commit P`
+#   (never --admin/--auto/--delete-branch; reviews and protection are never bypassed) -> delete the remote branch, fetch,
+#   `merge --ff-only origin/<base>` (a refusal only prints a NOTE with the manual command; nothing is reset/stashed) ->
+#   SUCCESS record with extra fields via=pr, pr=N. Entries written to the ledgers BEFORE the call ride this task's PR (the
+#   early audit commit); the SUCCESS line (and later lines) stay dirt for the next PR unless --audit-followup opens ONE
+#   extra audit-only PR (sm-pr/audit-<task>) through the same cycle function. In every PR-mode failure the base has not
+#   advanced beyond the early audit commit, nothing was pushed to <base>, and the worktree/temp files are removed.
 #
 # Ledger-only dirt (default; SM_STRICT_CLEAN=1 restores the OLD strict behavior EXACTLY -- no early commit,
 # no tolerance, same message and exit 2): parallel supervisors' tool-owned ledger writers dirty the primary
@@ -80,7 +111,9 @@
 # worktree; doctor.sh/verify-tools-integrity.sh check plugin trees).
 #
 # Ledger reason_code is a CLOSED enum: SUCCESS | GATE_REFUSE | BRANCH_MISMATCH | MERGE_CONFLICT |
-#             MERGE_REJECTED | PUSH_FAILED | PUSH_RACE_RECOVERED | PUSH_RACE_EXHAUSTED | LOCK_TIMEOUT -- never freeform.
+#             MERGE_REJECTED | PUSH_FAILED | PUSH_RACE_RECOVERED | PUSH_RACE_EXHAUSTED | LOCK_TIMEOUT, and in PR mode
+#             HOLD_MISMATCH | PR_PUSH_FAILED | PR_CHECKS_FAILED | PR_TIMEOUT | PR_MERGE_REFUSED -- never freeform.
+#             SUCCESS keeps its name; a PR-mode SUCCESS record also carries via="pr" and pr=<number>.
 #
 # Settled scope (do not re-litigate): no retry of anything OTHER than a confirmed push race (see
 # P1 above -- bounded at 3 total attempts, never on a hook/protected-branch rejection), no
@@ -139,8 +172,10 @@ LEDGER_LOCK="$SCRIPT_DIR/ledger-lock.py"
 # each invoked from within their OWN worktree but targeting the SAME --repo, silently resolve to two
 # different locks and never actually serialize against each other at all.
 LOCK_HELD=0
+PR_TMP="" PR_WT="" PR_REASON="" PR_NUM="" PR_MERGED_SHA=""   # PR mode state (see _pr_cycle)
 
 _release_lock() {
+  _pr_cleanup   # PR mode: throwaway worktree + temp dir, on EVERY exit path (no-op in direct mode)
   if [ "$LOCK_HELD" = 1 ]; then
     rm -rf "$LOCK_DIR" 2>/dev/null || true
     LOCK_HELD=0
@@ -232,11 +267,11 @@ _merge_ledger_exclusion() {
 # (e.g. mkdir -p / the append redirect hit a non-directory in the way) -- callers must check this and
 # warn loudly rather than silently reporting overall success with a missing audit record.
 _append_ledger() {
-  local reason_code="$1" merged_sha="${2:-}"
+  local reason_code="$1" merged_sha="${2:-}" pr_num="${3:-}"
   mkdir -p "$(dirname "$LEDGER")" 2>/dev/null || true
-  python3 - "$branch" "$checked_sha" "${pre_merge_base_sha:-}" "$reason_code" "$merged_sha" <<'EOF' | "$LEDGER_LOCK" append --path "$LEDGER"
+  python3 - "$branch" "$checked_sha" "${pre_merge_base_sha:-}" "$reason_code" "$merged_sha" "$pr_num" <<'EOF' | "$LEDGER_LOCK" append --path "$LEDGER"
 import json, sys, time
-branch, checked_sha, pre_merge_base_sha, reason_code, merged_sha = sys.argv[1:6]
+branch, checked_sha, pre_merge_base_sha, reason_code, merged_sha, pr_num = sys.argv[1:7]
 rec = {
     "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     "branch": branch,
@@ -246,6 +281,9 @@ rec = {
 }
 if merged_sha:
     rec["merged_sha"] = merged_sha
+if pr_num:
+    rec["via"] = "pr"
+    rec["pr"] = int(pr_num)
 print(json.dumps(rec))
 EOF
 }
@@ -255,16 +293,392 @@ EOF
 # this never changes the caller's own exit code, it only makes a lost audit record LOUD instead of
 # invisible.
 _append_ledger_or_warn() {
-  local reason_code="$1" merged_sha="${2:-}"
-  if ! _append_ledger "$reason_code" "$merged_sha"; then
+  local reason_code="$1" merged_sha="${2:-}" pr_num="${3:-}"
+  if ! _append_ledger "$reason_code" "$merged_sha" "$pr_num"; then
     echo "WARNING: failed to append the '$reason_code' record to the merge ledger ($LEDGER) -- the durable audit-trail record was NOT written for this attempt. This does not affect the actual git/merge/push outcome reported above/below, but the ledger is now missing an entry for it." >&2
   fi
+}
+
+# ============================== PR mode (--via-pr) ==============================
+# Only reachable when via_pr=1 (see the header's "PR mode" section). Every gh call goes through _gh
+# (argv only, no prompts, stdin closed, run from $repo); gh's JSON is classified by _pyj, never by eval.
+_gh() { ( cd "$repo" && GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 GH_PAGER=cat gh "$@" </dev/null ); }
+
+IFS= read -r -d '' PR_PY <<'PYEOF' || true
+import json, re, sys
+mode = sys.argv[1]
+SHA = re.compile(r"[0-9a-f]{40}")
+def clean(x):
+    return re.sub(r"[^\x20-\x7e]", "?", str(x))[:100]
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    print("ERR"); sys.exit(0)
+try:
+    if mode == "open":
+        assert isinstance(d, list)
+        if not d:
+            print("NONE")
+        elif len(d) > 1:
+            print("MULTI")
+        else:
+            n, o = d[0]["number"], d[0]["headRefOid"]
+            assert isinstance(n, int) and SHA.fullmatch(o)
+            print("ONE", n, o)
+    elif mode == "merged":
+        assert isinstance(d, list)
+        for e in d:
+            n, m = e["number"], (e.get("mergeCommit") or {}).get("oid", "")
+            if isinstance(n, int) and SHA.fullmatch(m or ""):
+                print(n, m)
+    elif mode == "checks":
+        assert isinstance(d, list)
+        if not d:
+            print("EMPTY")
+        else:
+            bad = [clean(c.get("name", "?")) for c in d if c.get("bucket") in ("fail", "cancel")]
+            if bad:
+                print("FAIL " + ",".join(bad))
+            elif all(c.get("bucket") in ("pass", "skipping") for c in d):
+                print("PASS")
+            else:
+                print("PENDING")
+    elif mode == "view":
+        assert isinstance(d, dict)
+        print(clean(d["state"]), clean(d["mergeStateStatus"]), clean(d["headRefOid"]))
+    elif mode == "repo":
+        print({True: "true", False: "false"}.get(d.get(sys.argv[2]), "unknown"))
+except (AssertionError, KeyError, TypeError, AttributeError):
+    print("ERR")
+PYEOF
+_pyj() { python3 -c "$PR_PY" "$@"; }
+
+_pr_err_line() { sed -n '1,3p' "$PR_TMP/err" 2>/dev/null | cut -c1-300 | tr -c '[:print:]\n' '?'; }
+
+_pr_drop_wt() {
+  [ -n "$PR_WT" ] || return 0
+  git -C "$repo" worktree remove --force "$PR_WT" >/dev/null 2>&1 || true
+  rm -rf "$PR_WT" 2>/dev/null || true
+  git -C "$repo" worktree prune >/dev/null 2>&1 || true
+  PR_WT=""
+}
+_pr_cleanup() {
+  _pr_drop_wt
+  [ -z "$PR_TMP" ] || { rm -rf "$PR_TMP" 2>/dev/null || true; PR_TMP=""; }
+}
+
+_pr_precheck() {   # before the lock / any side effect: exit 2 on anything unusable
+  case "$hold_id" in
+    '') echo "--via-pr needs --hold-id ID (the answered hold bound to --checked-sha)" >&2; exit 2;;
+    *[!a-zA-Z0-9_-]*) echo "invalid --hold-id (allowed charset: [a-zA-Z0-9_-])" >&2; exit 2;;
+  esac
+  [ "${#hold_id}" -le 64 ] || { echo "invalid --hold-id (max 64 chars)" >&2; exit 2; }
+  case "$pr_timeout$pr_poll" in ''|*[!0-9]*) echo "invalid --pr-timeout / SM_PR_POLL_INTERVAL (want non-negative integers)" >&2; exit 2;; esac
+  case "$pr_method" in merge|squash|rebase) ;; *) echo "invalid SM_PR_MERGE_METHOD: $pr_method (merge|squash|rebase)" >&2; exit 2;; esac
+  [ "${#pr_summary}" -le 500 ] || { echo "--summary is ${#pr_summary} chars (max 500)" >&2; exit 2; }
+  command -v gh >/dev/null 2>&1 || { echo "ERROR: --via-pr needs the GitHub CLI 'gh' on PATH (not found) -- nothing was touched." >&2; exit 2; }
+  _gh auth status >/dev/null 2>&1 || { echo "ERROR: 'gh auth status' failed -- gh is not authenticated (run 'gh auth login' yourself; this script never prompts) -- nothing was touched." >&2; exit 2; }
+  case "$(git -C "$repo" config --get remote.origin.url 2>/dev/null)" in
+    *github.com[:/]*) ;;
+    *) echo "ERROR: --via-pr needs an 'origin' remote on github.com -- nothing was touched." >&2; exit 2;;
+  esac
+}
+
+_pr_check_hold() {   # read-only: answered hold bound to the exact checked sha
+  if [ -n "${SM_HOLD_LEDGER:-}" ]; then
+    python3 "$SCRIPT_DIR/hold.py" check-merge --id "$hold_id" --sha "$checked_sha" --task "${branch#sm/}" 2>"$PR_TMP/err" >/dev/null
+  else
+    ( cd "$repo" && python3 "$SCRIPT_DIR/hold.py" check-merge --id "$hold_id" --sha "$checked_sha" --task "${branch#sm/}" ) 2>"$PR_TMP/err" >/dev/null
+  fi
+}
+
+# After GitHub merged: sync the primary WITHOUT touching its dirty ledger files (never reset/checkout/stash).
+_pr_finish() {   # _pr_finish REMOTE_BRANCH
+  local rb="$1" ff_out
+  git -C "$repo" fetch origin "+refs/heads/$base:refs/remotes/origin/$base" >/dev/null 2>&1 || echo "WARNING: git fetch origin $base failed after the merge -- local '$base' was not synced." >&2
+  PR_MERGED_SHA="$(git -C "$repo" rev-parse --verify "refs/remotes/origin/$base^{commit}" 2>/dev/null || echo "")"
+  if [ -n "$(git -C "$repo" ls-remote --heads origin "refs/heads/$rb" 2>/dev/null)" ]; then
+    git -C "$repo" push origin --delete "$rb" >/dev/null 2>&1 || echo "WARNING: could not delete remote branch $rb (delete it by hand: git push origin --delete $rb)." >&2
+  fi
+  if ! ff_out="$(git -C "$repo" merge --ff-only "refs/remotes/origin/$base" 2>&1)"; then
+    echo "NOTE: the PR merged on GitHub, but local '$base' in $repo could not be fast-forwarded (a dirty ledger file the merge touches, or local '$base' diverged). Nothing was discarded. When ready: git -C $repo merge --ff-only origin/$base" >&2
+    printf '%s\n' "$ff_out" | sed -n '1,3p' | cut -c1-300 >&2
+  fi
+}
+
+# ONE cycle, used for the task PR and (optionally) the audit-only PR:
+#   _pr_cycle NAME TITLE MERGE_SHA   (MERGE_SHA empty = audit-only: head is local base itself)
+# returns 0 merged (PR_NUM, PR_MERGED_SHA set) | 2 foreign local commits | 3 merge conflict/rejected | 9 gh/push |
+# 10 check failed | 11 timeout | 12 refused; PR_REASON = ledger reason_code to log ("" = unlogged precondition).
+_pr_cycle() {
+  local name="$1" title="$2" msha="$3" rb="sm-pr/$1" kind=task
+  local c subj bad="" bad_n=0 audit_n=0 res head="" P="" n oid tree lsout url merged_n=""
+  local merge_output merge_rc unmerged mflag mkey allowed start errs=0 empties=0 views=0 req=1 out state mss vhead
+  [ -n "$msha" ] || kind=audit
+  PR_REASON="" PR_NUM=""
+
+  # 1. only ledger-only audit commits may be local-only on base (anything else would ride into the PR unreviewed)
+  if ! git -C "$repo" fetch origin "+refs/heads/$base:refs/remotes/origin/$base" >/dev/null 2>"$PR_TMP/err"; then
+    echo "ERROR: could not fetch origin/$base (network/remote?):" >&2; _pr_err_line >&2
+    PR_REASON=PR_PUSH_FAILED; return 9
+  fi
+  for c in $(git -C "$repo" rev-list "refs/remotes/origin/$base..refs/heads/$base"); do
+    subj="$(git -C "$repo" log -1 --format=%s "$c")"
+    case "$subj" in
+      "audit: ledgers right before "*|"audit: ledgers after "*) ;;
+      *) bad="$bad ${c:0:12}"; bad_n=$((bad_n+1)); continue;;
+    esac
+    if [ "$(git -C "$repo" rev-list --parents -n1 "$c" | wc -w | tr -d ' ')" != 2 ] \
+       || ! git -C "$repo" diff-tree --no-commit-id --name-only -r "$c" | "$LEDGER_LOCK" tolerated; then
+      bad="$bad ${c:0:12}"; bad_n=$((bad_n+1)); continue
+    fi
+    audit_n=$((audit_n+1))
+  done
+  if [ "$bad_n" -gt 0 ]; then
+    echo "ERROR: local '$base' in $repo has $bad_n unpushed commit(s) that are not ledger-only audit commits (${bad# }) -- in PR mode they would ride into the PR unreviewed. Push them, or move them to a task branch, first. Nothing was pushed or opened." >&2
+    return 2
+  fi
+
+  # 2. idempotency: adopt an existing open PR (only if it is exactly this task's work), or refuse
+  res="$(_gh pr list --head "$rb" --state open --json number,headRefOid 2>"$PR_TMP/err" | _pyj open)"
+  case "$res" in
+    NONE) ;;
+    "ONE "*)
+      read -r _ PR_NUM head <<<"$res"
+      if [ "$kind" = audit ]; then
+        echo "REFUSE: an open PR (#$PR_NUM) already exists for $rb -- close or merge it, then re-run." >&2; PR_REASON=PR_MERGE_REFUSED; return 12
+      fi
+      if ! git -C "$repo" fetch origin "refs/heads/$rb" >/dev/null 2>"$PR_TMP/err"; then
+        echo "ERROR: could not fetch $rb from origin:" >&2; _pr_err_line >&2; PR_REASON=PR_PUSH_FAILED; return 9
+      fi
+      tree="$(git -C "$repo" merge-tree --write-tree "refs/remotes/origin/$base" "$msha" 2>/dev/null)" || tree=""
+      tree="${tree%%$'\n'*}"
+      if [ "$(git -C "$repo" rev-parse FETCH_HEAD 2>/dev/null)" != "$head" ] \
+         || ! git -C "$repo" merge-base --is-ancestor "$msha" "$head" 2>/dev/null \
+         || [ -z "$tree" ] \
+         || ! git -C "$repo" diff --name-only "$tree" "$(git -C "$repo" rev-parse "$head^{tree}")" | "$LEDGER_LOCK" tolerated; then
+        echo "REFUSE: open PR #$PR_NUM (head ${head:0:12}) for $rb is not exactly this task's reviewed work (checked sha not an ancestor, or it differs from origin/$base + the checked sha in non-ledger files). Close the stale PR and re-run." >&2
+        PR_REASON=PR_MERGE_REFUSED; return 12
+      fi
+      P="$head"; echo "NOTE: adopting the open PR #$PR_NUM for $rb (head ${P:0:12}); not pushing or creating anything." >&2;;
+    MULTI) echo "REFUSE: several open PRs for head $rb -- close the stale ones and re-run." >&2; PR_REASON=PR_MERGE_REFUSED; return 12;;
+    *) echo "ERROR: 'gh pr list' failed or returned unusable output:" >&2; _pr_err_line >&2; PR_REASON=PR_PUSH_FAILED; return 9;;
+  esac
+
+  if [ -z "$P" ]; then
+    # 2b. already merged earlier (crash after the merge)? treat as success
+    if [ "$kind" = task ]; then
+      while read -r n oid; do
+        [ -n "$oid" ] || continue
+        if git -C "$repo" merge-base --is-ancestor "$msha" "$oid" 2>/dev/null; then merged_n="$n"; break; fi
+      done < <(_gh pr list --head "$rb" --state merged --json number,headRefOid,mergeCommit 2>/dev/null | _pyj merged)
+      if [ -n "$merged_n" ]; then
+        PR_NUM="$merged_n"; echo "NOTE: PR #$PR_NUM for $rb is already MERGED and contains the checked sha -- not merging again." >&2
+        _pr_finish "$rb"; return 0
+      fi
+    fi
+    # 2c. a remote branch without an open PR is never overwritten
+    if ! lsout="$(git -C "$repo" ls-remote --heads origin "refs/heads/$rb" 2>"$PR_TMP/err")"; then
+      echo "ERROR: could not query origin:" >&2; _pr_err_line >&2; PR_REASON=PR_PUSH_FAILED; return 9
+    fi
+    if [ -n "$lsout" ]; then
+      echo "REFUSE: remote branch $rb already exists on origin without an open PR -- never overwritten. Inspect it, then delete it (git push origin --delete $rb) and re-run." >&2
+      PR_REASON=PR_MERGE_REFUSED; return 12
+    fi
+
+    # 3. build P in a THROWAWAY detached worktree: the primary checkout (and its dirty ledgers) is never touched
+    if [ "$kind" = task ]; then
+      PR_WT="$PR_TMP/wt"
+      if ! git -C "$repo" worktree add -q --detach "$PR_WT" "refs/heads/$base" >/dev/null 2>"$PR_TMP/err"; then
+        PR_WT=""; echo "ERROR: could not create the throwaway worktree:" >&2; _pr_err_line >&2; return 2
+      fi
+      merge_output="$(git -C "$PR_WT" merge --no-ff "$msha" -m "$message" 2>&1)"; merge_rc=$?
+      if [ "$merge_rc" -ne 0 ]; then
+        unmerged="$(git -C "$PR_WT" ls-files -u 2>/dev/null)"
+        git -C "$PR_WT" merge --abort >/dev/null 2>&1 || true
+        _pr_drop_wt
+        if [ -n "$unmerged" ]; then
+          echo "MERGE CONFLICT merging '$branch' into '$base' (aborted in the throwaway worktree, $repo left unchanged):" >&2; PR_REASON=MERGE_CONFLICT
+        else
+          echo "MERGE REJECTED merging '$branch' into '$base' -- git refused before any real content conflict occurred (likely a pre-merge-commit hook). Aborted, $repo left unchanged. git's own output:" >&2; PR_REASON=MERGE_REJECTED
+        fi
+        printf '%s\n' "$merge_output" >&2
+        return 3
+      fi
+      P="$(git -C "$PR_WT" rev-parse HEAD)"
+      _pr_drop_wt
+    else
+      P="$(git -C "$repo" rev-parse "refs/heads/$base")"
+    fi
+
+    # 4. plain (never force) push of P to a NEW branch, then open the PR
+    if ! LC_ALL=C git -C "$repo" push origin "$P:refs/heads/$rb" >"$PR_TMP/out" 2>&1; then
+      echo "PUSH FAILED pushing $rb to origin (nothing was pushed to '$base'):" >&2; sed -n '1,8p' "$PR_TMP/out" | cut -c1-300 >&2
+      PR_REASON=PR_PUSH_FAILED; return 9
+    fi
+    if ! python3 - "$PR_TMP/body.md" "$kind" "$name" "$hold_id" "$checked_sha" "$branch" "$audit_n" "$pr_summary" <<'PYEOF'
+import re, sys
+out, kind, task, hold, sha, branch, audit_n, summary = sys.argv[1:9]
+summary = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", summary)[:500]
+if kind == "audit":
+    lines = [f"Audit-only PR: ledger commits after the merge of `{task[len('audit-'):]}`; no code change.", "",
+             f"- Hold id: {hold}", f"- Audit commits: {audit_n}"]
+else:
+    lines = [f"- Task: {task}", f"- Hold id: {hold}", f"- Checked sha: {sha}", f"- Branch: {branch}",
+             f"- Audit commits included: {audit_n}"]
+    if summary.strip():
+        lines += ["", "Summary:", summary]
+lines += ["", "---", "Opened by bin/merge-sequencer.sh (PR mode). The merge is a merge commit pinned to the exact head sha above."]
+open(out, "w").write("\n".join(lines) + "\n")
+PYEOF
+    then
+      git -C "$repo" push origin --delete "$rb" >/dev/null 2>&1 || true
+      echo "ERROR: could not write the PR body file." >&2; PR_REASON=PR_PUSH_FAILED; return 9
+    fi
+    if ! url="$(_gh pr create --base "$base" --head "$rb" --title "$title" --body-file "$PR_TMP/body.md" 2>"$PR_TMP/err")"; then
+      git -C "$repo" push origin --delete "$rb" >/dev/null 2>&1 || true   # we just created it: leave no stale branch
+      echo "ERROR: 'gh pr create' failed:" >&2; _pr_err_line >&2; PR_REASON=PR_PUSH_FAILED; return 9
+    fi
+    url="$(printf '%s\n' "$url" | tail -n 1)"; PR_NUM="${url##*/}"
+    case "$PR_NUM" in
+      ''|*[!0-9]*) echo "ERROR: could not read the PR number from gh's output; remote branch $rb was left in place." >&2; PR_REASON=PR_PUSH_FAILED; return 9;;
+    esac
+    echo "NOTE: opened PR #$PR_NUM ($rb -> $base), ${P:0:12}" >&2
+  fi
+
+  # 5. read-only notes: branch protection, allowed merge methods (never changes any GitHub setting)
+  if _gh api "repos/{owner}/{repo}/branches/$base/protection" >/dev/null 2>"$PR_TMP/err"; then
+    echo "NOTE: $base is branch-protected on GitHub; required reviews/checks are NOT bypassed." >&2
+  elif grep -q '404\|Not Found' "$PR_TMP/err"; then
+    echo "NOTE: $base is not branch-protected on GitHub." >&2
+  else
+    echo "NOTE: could not read $base's branch protection (continuing; GitHub enforces it at merge time): $(_pr_err_line | sed -n 1p)" >&2
+  fi
+  case "$pr_method" in
+    squash) mflag=--squash; mkey=allow_squash_merge; echo "WARNING: SM_PR_MERGE_METHOD=squash breaks the exact-SHA lineage (the branch tip will not be an ancestor of '$base')." >&2;;
+    rebase) mflag=--rebase; mkey=allow_rebase_merge; echo "WARNING: SM_PR_MERGE_METHOD=rebase breaks the exact-SHA lineage (the branch tip will not be an ancestor of '$base')." >&2;;
+    *) mflag=--merge; mkey=allow_merge_commit;;
+  esac
+  allowed="$(_gh api "repos/{owner}/{repo}" 2>/dev/null | _pyj repo "$mkey")"
+  if [ "$allowed" = false ]; then
+    echo "REFUSE: this GitHub repo does not allow the '$pr_method' merge method ($mkey=false); PR #$PR_NUM was left open. Allow merge commits in the repo settings (only a merge commit keeps the reviewed sha an ancestor of '$base')." >&2
+    PR_REASON=PR_MERGE_REFUSED; return 12
+  fi
+
+  # 6. bounded wait for checks (names only in logs)
+  start=$SECONDS
+  while :; do
+    if [ "$req" = 1 ]; then
+      out="$(_gh pr checks "$PR_NUM" --required --json name,state,bucket 2>"$PR_TMP/err")"
+    else
+      out="$(_gh pr checks "$PR_NUM" --json name,state,bucket 2>"$PR_TMP/err")"
+    fi
+    res="$(printf '%s' "$out" | _pyj checks)"
+    if [ "$res" = ERR ]; then
+      if [ "$req" = 1 ] && grep -qi 'unknown flag' "$PR_TMP/err"; then req=0; continue; fi
+      if grep -qi 'no checks reported\|no required checks' "$PR_TMP/err"; then
+        res=EMPTY
+      else
+        errs=$((errs+1))
+        if [ "$errs" -ge 3 ]; then
+          echo "ERROR: 'gh pr checks' failed $errs times in a row (PR #$PR_NUM left open):" >&2; _pr_err_line >&2
+          PR_REASON=PR_PUSH_FAILED; return 9
+        fi
+      fi
+    else
+      errs=0
+    fi
+    [ "$res" = EMPTY ] || empties=0
+    case "$res" in
+      PASS) break;;
+      EMPTY)
+        empties=$((empties+1))
+        # ponytail: 3 consecutive empty polls = "no CI configured" (GitHub can register checks a moment after PR creation)
+        if [ "$empties" -ge 3 ]; then echo "NOTE: PR #$PR_NUM has no (required) checks configured -- proceeding." >&2; break; fi;;
+      FAIL*)
+        echo "REFUSE: required check(s) failed on PR #$PR_NUM -- merging NOTHING: ${res#FAIL }" >&2
+        PR_REASON=PR_CHECKS_FAILED; return 10;;
+    esac
+    if [ $((SECONDS - start)) -ge "$pr_timeout" ]; then
+      echo "TIMEOUT: PR #$PR_NUM checks still pending after ${pr_timeout}s -- not merged. The PR stays open; the next run adopts it." >&2
+      PR_REASON=PR_TIMEOUT; return 11
+    fi
+    sleep "$pr_poll"
+  done
+
+  # 7. merge exactly P as a merge commit (TOCTOU: --match-head-commit); reviews/protection are never bypassed
+  while :; do
+    res="$(_gh pr view "$PR_NUM" --json state,mergeStateStatus,headRefOid,mergeCommit 2>"$PR_TMP/err" | _pyj view)"
+    read -r state mss vhead <<<"$res"
+    case "$state" in
+      OPEN) ;;
+      MERGED) echo "NOTE: PR #$PR_NUM was already merged out of band." >&2; _pr_finish "$rb"; return 0;;
+      ERR) views=$((views+1))
+           if [ "$views" -lt 3 ]; then sleep "$pr_poll"; continue; fi
+           echo "ERROR: 'gh pr view' failed repeatedly (PR #$PR_NUM left open):" >&2; _pr_err_line >&2; PR_REASON=PR_PUSH_FAILED; return 9;;
+      *) echo "REFUSE: PR #$PR_NUM is $state, not OPEN." >&2; PR_REASON=PR_MERGE_REFUSED; return 12;;
+    esac
+    if [ "$vhead" != "$P" ]; then
+      echo "REFUSE: PR #$PR_NUM head moved (now ${vhead:0:12}, expected ${P:0:12}) -- not merging." >&2; PR_REASON=PR_MERGE_REFUSED; return 12
+    fi
+    case "$mss" in
+      CLEAN|HAS_HOOKS|UNSTABLE) break;;
+      BEHIND|DIRTY) echo "REFUSE: PR #$PR_NUM cannot be merged (mergeStateStatus=$mss: out of date or conflicting with '$base'). No auto-update, no override; PR left open." >&2
+                    PR_REASON=PR_MERGE_REFUSED; return 12;;
+      *) views=$((views+1))
+         if [ "$views" -ge 3 ]; then
+           echo "REFUSE: PR #$PR_NUM is not mergeable (mergeStateStatus=$mss: a required review or other protection is outstanding). Not bypassed; PR left open." >&2
+           PR_REASON=PR_MERGE_REFUSED; return 12
+         fi
+         sleep "$pr_poll";;
+    esac
+  done
+  if ! merge_output="$(_gh pr merge "$PR_NUM" "$mflag" --match-head-commit "$P" 2>&1)"; then
+    echo "PR MERGE REFUSED by GitHub for PR #$PR_NUM (no override: no --admin, no --auto, no branch update); PR left open. gh says:" >&2
+    printf '%s\n' "$merge_output" | sed -n '1,8p' | cut -c1-500 | tr -c '[:print:]\n' '?' >&2
+    PR_REASON=PR_MERGE_REFUSED; return 12
+  fi
+  _pr_finish "$rb"
+  return 0
+}
+
+# Optional second PR: ledger-only dirt left after the task merge (incl. its SUCCESS line) as ONE audit-only PR.
+_pr_followup() {   # _pr_followup TASK -- never changes the (already successful) exit status
+  local task="$1" msg sha rc=0
+  msg="audit: ledgers after $task merge"
+  sha="$("$LEDGER_LOCK" commit --repo "$repo" --message "$msg" "${ledger_ex[@]+"${ledger_ex[@]}"}")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "WARNING: --audit-followup: could not commit the ledger-only dirt (bin/ledger-lock.py commit exit $rc); no audit PR." >&2; return 0
+  fi
+  if [ -z "$sha" ]; then echo "NOTE: --audit-followup: no ledger-only dirt after the merge; no audit PR." >&2; return 0; fi
+  _pr_cycle "audit-$task" "$msg" ""
+  rc=$?
+  [ "$rc" -eq 0 ] || echo "WARNING: --audit-followup PR failed (exit $rc); the audit commit stays on local '$base' and rides the next PR." >&2
+  return 0
+}
+
+_pr_main() {   # lock held; gate, BRANCH_MISMATCH, MERGE_HEAD and dirty checks already passed. Never returns.
+  local task="${branch#sm/}" rc final_sha final_pr
+  _pr_cycle "$task" "Merge $task (${checked_sha:0:12})" "$checked_sha"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    [ -z "$PR_REASON" ] || _append_ledger_or_warn "$PR_REASON" ""
+    _release_lock
+    exit "$rc"
+  fi
+  final_sha="$PR_MERGED_SHA"; final_pr="$PR_NUM"
+  _append_ledger_or_warn SUCCESS "$final_sha" "$final_pr"
+  [ "$audit_followup" != 1 ] || _pr_followup "$task"
+  _release_lock
+  echo "merged $branch -> $base via PR #$final_pr as $final_sha (origin/$base)"
+  exit 0
 }
 
 _usage() {
   cat >&2 <<'EOF'
 usage: merge-sequencer.sh --repo PATH --worktree PATH --branch NAME --base REF --checked-sha SHA
                            [--test CMD] [--message MSG] [--wait-timeout SECONDS]
+                           [--via-pr --hold-id ID [--summary TEXT] [--pr-timeout SECONDS] [--audit-followup]] [--direct]
        merge-sequencer.sh --selfcheck
        merge-sequencer.sh --repo PATH --worktree PATH --branch NAME --base REF --checked-sha SHA
                            --preflight-only
@@ -1877,6 +2291,437 @@ PYEOF52
   [ "$rc59a" -eq 0 ] && [ "$rc59b" -eq 0 ] || { echo "FAIL: (e) strict default layout expected rc=0/0, got $rc59a/$rc59b: $out59a $out59b"; fails=1; }
   [ "$(_ll_audit_commits "$p59")" = "0" ] && [ -z "$(git -C "$p59" ls-files audit/merge-ledger.jsonl)" ] || { echo "FAIL: (e) strict mode must not commit the merge ledger"; fails=1; }
 
+
+  # ======================= PR mode (--via-pr) -- Tests 60+ =======================
+  # NO network, NO real GitHub: a fake `gh` on PATH records its argv (calls/N, NUL-separated; calls.log, one line
+  # per call), serves canned JSON from fixture files, and its "pr merge" performs the REAL merge inside the local
+  # bare origin (so fast-forward is asserted for real). The origin's pre-receive hook REJECTS any push to
+  # refs/heads/main: in PR mode refs/heads/main may only move through the fake "pr merge".
+  fakebin="$t/fakebin"; mkdir -p "$fakebin" "$t/tmp"
+  cat > "$fakebin/gh" <<'FAKEGH_EOF'
+#!/usr/bin/env bash
+F="${FAKE_GH_DIR:?}"; O="${FAKE_GH_ORIGIN:?}"
+mkdir -p "$F/calls"
+n=$(( $(cat "$F/n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$F/n"
+printf '%s\0' "$@" > "$F/calls/$n"
+a="$*"; printf '%s\n' "${a//$'\n'/ }" >> "$F/calls.log"
+case "$1 ${2:-}" in
+  "auth status") [ -e "$F/noauth" ] && { echo "You are not logged into any GitHub hosts" >&2; exit 1; }; exit 0;;
+  "pr list")
+    st=""; while [ $# -gt 0 ]; do [ "$1" = --state ] && st="$2"; shift; done
+    if [ -f "$F/list.$st.json" ]; then cat "$F/list.$st.json"; else echo '[]'; fi; exit 0;;
+  "pr create")
+    hd=""; while [ $# -gt 0 ]; do [ "$1" = --head ] && hd="$2"; [ "$1" = --body-file ] && cp "$2" "$F/body.$n"; shift; done
+    [ -e "$F/create_fail" ] && { echo "HTTP 422: create failed" >&2; exit 1; }
+    git --git-dir="$O" rev-parse "refs/heads/$hd" > "$F/head" || exit 1
+    echo OPEN > "$F/state"
+    echo "https://github.com/test/repo/pull/42"; exit 0;;
+  "pr checks")
+    k=$(( $(cat "$F/checks.n" 2>/dev/null || echo 0) + 1 )); echo "$k" > "$F/checks.n"
+    for x in "$@"; do [ "$x" = --required ] && [ -e "$F/required_unsupported" ] && { echo "unknown flag: --required" >&2; exit 1; }; done
+    if [ -f "$F/checks.$k.json" ]; then cat "$F/checks.$k.json"; elif [ -f "$F/checks.last.json" ]; then cat "$F/checks.last.json"; else echo '[]'; fi; exit 0;;
+  "pr view")
+    printf '{"state":"%s","mergeStateStatus":"%s","headRefOid":"%s","mergeCommit":null}\n' "$(cat "$F/state" 2>/dev/null || echo OPEN)" "$(cat "$F/mss" 2>/dev/null || echo CLEAN)" "$(cat "$F/view_head" 2>/dev/null || cat "$F/head")"; exit 0;;
+  "pr merge")
+    sha=""; while [ $# -gt 0 ]; do [ "$1" = --match-head-commit ] && sha="$2"; shift; done
+    [ -e "$F/merge_refuse" ] && { cat "$F/merge_refuse" >&2; exit 1; }
+    [ "$sha" = "$(cat "$F/head")" ] || { echo "Head branch was modified. Review and try the merge again." >&2; exit 1; }
+    b="$(git --git-dir="$O" rev-parse refs/heads/main)"
+    tree="$(git --git-dir="$O" merge-tree --write-tree "$b" "$sha" | sed -n 1p)" || exit 1
+    new="$(GIT_AUTHOR_NAME=gh GIT_AUTHOR_EMAIL=gh@x GIT_COMMITTER_NAME=gh GIT_COMMITTER_EMAIL=gh@x git --git-dir="$O" commit-tree "$tree" -p "$b" -p "$sha" -m "Merge pull request #42")" || exit 1
+    git --git-dir="$O" update-ref refs/heads/main "$new" "$b" && echo MERGED > "$F/state"; exit 0;;
+  "api repos/{owner}/{repo}/branches/main/protection")
+    if [ -f "$F/protection.json" ]; then cat "$F/protection.json"; exit 0; fi
+    echo "gh: Not Found (HTTP 404)" >&2; exit 1;;
+  "api repos/{owner}/{repo}")
+    if [ -f "$F/repo.json" ]; then cat "$F/repo.json"; else echo '{"allow_merge_commit":true,"allow_squash_merge":true,"allow_rebase_merge":true}'; fi; exit 0;;
+esac
+echo "fake gh: unexpected call: $*" >&2; exit 1
+FAKEGH_EOF
+  chmod +x "$fakebin/gh"
+  cat > "$t/fcalls.py" <<'FCALLS_EOF'
+import glob, json, os
+def calls(d):
+    fs = sorted(glob.glob(d + "/calls/*"), key=lambda p: int(os.path.basename(p)))
+    return [[a.decode() for a in open(f, "rb").read().split(b"\0")[:-1]] for f in fs]
+def records(path, branch):
+    return [r for r in (json.loads(x) for x in open(path) if x.strip()) if r.get("branch") == branch]
+FCALLS_EOF
+  # PATH holding only what the script needs, deliberately WITHOUT gh (the real gh may be installed on this machine)
+  mkdir -p "$t/nogh"
+  for _x in git python3 bash env sed cut tr wc sort mktemp cat grep head tail sleep dirname basename rm mkdir ls date uname expr; do
+    _p="$(command -v "$_x" 2>/dev/null)" && ln -sf "$_p" "$t/nogh/$_x"
+  done
+
+  _fcount() { [ -f "$pr_fake/calls.log" ] && { grep -c "^$1" "$pr_fake/calls.log" || true; } || echo 0; }
+  _origin_main() { git --git-dir="$pr_origin" rev-parse main; }
+  _msp() {   # PR-mode run: fake gh on PATH, sandboxed TMPDIR, no polling delay, a canary env var that must never leak
+    env $pr_unset PATH="$fakebin:$PATH" FAKE_GH_DIR="$pr_fake" FAKE_GH_ORIGIN="$pr_origin" SM_HOLD_LEDGER="$pr_hold" \
+      SM_PR_POLL_INTERVAL=0 TMPDIR="$t/tmp" SM_SELFCHECK_SECRET=s3cr3t-canary-value bash "$MS" "$@"
+  }
+  _pr_run() { _msp --repo "$pr_primary" --worktree "$ll_wt" --branch "$pr_br" --base main --checked-sha "$ll_sha" --wait-timeout 5 --hold-id "$pr_holdid" "$@"; }
+  _pr_hold() {   # _pr_hold <sha> <answer|open> -> sets pr_holdid (fresh hold ledger)
+    local o tok
+    pr_hold="$t/holds-$pr_n.jsonl"; : > "$pr_hold"
+    o="$(SM_HOLD_LEDGER="$pr_hold" python3 "$SCRIPT_DIR/hold.py" hold --task "$pr_br" --q "merge?" --sha "$1")"
+    pr_holdid="$(printf '%s\n' "$o" | sed -n 1p)"; tok="$(printf '%s\n' "$o" | sed -n 's/^token: //p')"
+    [ "$2" != answer ] || SM_HOLD_LEDGER="$pr_hold" python3 "$SCRIPT_DIR/hold.py" answer "$pr_holdid" --token "$tok" --a yes --sha "$1" >/dev/null
+  }
+  _pr_setup() {   # _pr_setup <n> <branch> [mledger]
+    pr_n="$1"; pr_br="$2"; pr_unset=""
+    _ll_setup "$1" "$2" "${3:-}"
+    pr_primary="$ll_primary"; pr_origin="$t/origin-$1"; pr_fake="$t/fake-$1"
+    git -C "$pr_primary" config "url.$pr_origin.insteadOf" "https://github.com/test/repo-$1.git"
+    git -C "$pr_primary" remote set-url origin "https://github.com/test/repo-$1.git"
+    printf '#!/bin/sh\nwhile read old new ref; do [ "$ref" = refs/heads/main ] && { echo "direct push to main is forbidden in PR mode" >&2; exit 1; }; done\nexit 0\n' > "$pr_origin/hooks/pre-receive"
+    chmod +x "$pr_origin/hooks/pre-receive"
+    mkdir -p "$pr_fake"; echo '[{"name":"ci","state":"SUCCESS","bucket":"pass"}]' > "$pr_fake/checks.last.json"
+    _pr_hold "$ll_sha" answer
+    pr_wtn="$(git -C "$pr_primary" worktree list | wc -l | tr -d ' ')"
+  }
+  # shared "nothing happened" assertions: base not advanced beyond <expected main>, origin main unchanged, no leftovers
+  _pr_nothing() {   # _pr_nothing <label> <expected-local-main> <expected-origin-main>
+    [ "$(git -C "$pr_primary" rev-parse main)" = "$2" ] || { echo "FAIL: ($1) local base advanced unexpectedly"; fails=1; }
+    [ "$(_origin_main)" = "$3" ] || { echo "FAIL: ($1) origin main moved"; fails=1; }
+    [ -z "$(ls -A "$t/tmp")" ] || { echo "FAIL: ($1) temp dir not cleaned: $(ls "$t/tmp")"; fails=1; }
+    [ "$(git -C "$pr_primary" worktree list | wc -l | tr -d ' ')" = "$pr_wtn" ] || { echo "FAIL: ($1) throwaway worktree left behind"; fails=1; }
+    [ ! -d "$lock_default/merge-sequencer.lock" ] || { echo "FAIL: ($1) lock left behind"; fails=1; }
+  }
+
+  # ---- Test 60 (1)+(2): PR created with the exact argv; pending, pending, green -> merge commit pinned to the head sha,
+  # remote branch deleted, local base fast-forwarded, ledger dirt preserved, SUCCESS has via/pr ----
+  _pr_setup 60 sm/pr-happy
+  echo '{"n":1}' >> "$pr_primary/audit/metrics.jsonl"     # dirt BEFORE the run -> early audit commit rides the PR
+  echo '[{"name":"ci","state":"PENDING","bucket":"pending"}]' > "$pr_fake/checks.1.json"; cp "$pr_fake/checks.1.json" "$pr_fake/checks.2.json"
+  out60="$(_pr_run --via-pr --summary "Adds feature 60." --test "echo '{\"n\":9}' >> '$pr_primary/audit/metrics.jsonl'" 2>&1)"; rc60=$?
+  [ "$rc60" -eq 0 ] || { echo "FAIL: (60) PR-mode happy path expected rc=0, got $rc60: $out60"; fails=1; }
+  echo "$out60" | grep -q "via PR #42" || { echo "FAIL: (60) expected the 'via PR #42' report: $out60"; fails=1; }
+  echo "$out60$(cat "$pr_fake/calls.log")" | grep -q 's3cr3t-canary-value' && { echo "FAIL: (60) an env secret leaked into the output/gh argv"; fails=1; }
+  python3 - "$t" "$pr_fake" "$ll_sha" "$pr_holdid" "$pr_origin" <<'PY60' || { echo "FAIL: (60) gh argv / PR body / merge call"; fails=1; }
+import glob, os, subprocess, sys
+t, fake, sha, hold, origin = sys.argv[1:6]
+sys.path.insert(0, t)
+from fcalls import calls
+cs = calls(fake)
+cr = [c for c in cs if c[:2] == ["pr", "create"]]
+assert len(cr) == 1, cs
+o = dict(zip(cr[0][2::2], cr[0][3::2]))
+assert set(o) == {"--base", "--head", "--title", "--body-file"} and len(cr[0]) == 10, cr[0]
+assert o["--base"] == "main" and o["--head"] == "sm-pr/pr-happy" and o["--title"] == "Merge pr-happy (%s)" % sha[:12], o
+body = open(glob.glob(fake + "/body.*")[0]).read()
+for want in ("pr-happy", hold, sha, "Adds feature 60.", "merge-sequencer"):
+    assert want in body, (want, body)
+assert "s3cr3t" not in body
+head = open(fake + "/head").read().strip()
+mg = [c for c in cs if c[:2] == ["pr", "merge"]]
+assert mg == [["pr", "merge", "42", "--merge", "--match-head-commit", head]], mg
+assert sum(c[:2] == ["pr", "checks"] for c in cs) == 3, "pending, pending, green = exactly 3 polls"
+flat = " ".join(" ".join(c) for c in cs)
+assert "--admin" not in flat and "--auto" not in flat and "--delete-branch" not in flat and "--force" not in flat
+# the merged tree: P is an ancestor of origin main, merge commit kept the reviewed sha in its lineage
+for anc in (head, sha):
+    assert subprocess.run(["git", "--git-dir", origin, "merge-base", "--is-ancestor", anc, "main"]).returncode == 0
+PY60
+  git --git-dir="$pr_origin" rev-parse --verify -q refs/heads/sm-pr/pr-happy >/dev/null && { echo "FAIL: (60) remote branch sm-pr/pr-happy not deleted"; fails=1; }
+  [ "$(git -C "$pr_primary" rev-parse main)" = "$(_origin_main)" ] || { echo "FAIL: (60) local base must be fast-forwarded to origin main"; fails=1; }
+  [ "$(git -C "$pr_primary" log --format=%s main | grep -c '^audit: ledgers right before pr-happy merge')" = "1" ] || { echo "FAIL: (60) the early audit commit must ride the PR"; fails=1; }
+  git --git-dir="$pr_origin" show main:audit/metrics.jsonl | grep -q '"n":1' || { echo "FAIL: (60) committed ledger line missing on origin"; fails=1; }
+  git --git-dir="$pr_origin" show main:audit/metrics.jsonl | grep -q '"n":9' && { echo "FAIL: (60) during-gate dirt must not be in the PR"; fails=1; }
+  [ "$(tail -n 1 "$pr_primary/audit/metrics.jsonl")" = '{"n":9}' ] && [ "$(_ll_nonlock_status "$pr_primary")" = " M audit/metrics.jsonl" ] || { echo "FAIL: (60) dirty ledger must survive the fast-forward byte-for-byte: $(_ll_nonlock_status "$pr_primary")"; fails=1; }
+  python3 - "$t" "$ledger_default" <<'PY60B' || { echo "FAIL: (60) SUCCESS record must carry via/pr/merged_sha"; fails=1; }
+import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from fcalls import records
+r = [x for x in records(sys.argv[2], "sm/pr-happy") if x["reason_code"] == "SUCCESS"]
+assert len(r) == 1 and r[0]["via"] == "pr" and r[0]["pr"] == 42 and len(r[0]["merged_sha"]) == 40, r
+PY60B
+  [ "$(_fcount 'pr create')" = "1" ] && [ "$(_fcount 'pr merge')" = "1" ] || { echo "FAIL: (60) without --audit-followup exactly one PR"; fails=1; }
+  echo "$out60" | grep -q "not branch-protected" || { echo "FAIL: (60) protection 404 should be a NOTE"; fails=1; }
+  [ -z "$(ls -A "$t/tmp")" ] && [ "$(git -C "$pr_primary" worktree list | wc -l | tr -d ' ')" = "$pr_wtn" ] || { echo "FAIL: (60) leftovers"; fails=1; }
+
+  # ---- Test 61 (3): a required check is red -> exit 10, NO merge call, base untouched, PR_CHECKS_FAILED ----
+  _pr_setup 61 sm/pr-red
+  echo '{"n":1}' >> "$pr_primary/audit/metrics.jsonl"
+  main61="$(git -C "$pr_primary" rev-parse main)"; origin61="$(_origin_main)"
+  echo '[{"name":"unit-tests","state":"FAILURE","bucket":"fail"},{"name":"lint","state":"SUCCESS","bucket":"pass"}]' > "$pr_fake/checks.last.json"
+  out61="$(_pr_run --via-pr 2>&1)"; rc61=$?
+  [ "$rc61" -eq 10 ] || { echo "FAIL: (61) red check expected rc=10, got $rc61: $out61"; fails=1; }
+  echo "$out61" | grep -q "unit-tests" && ! echo "$out61" | grep -q "lint" || { echo "FAIL: (61) failing check NAMES (only the failing ones) must be reported: $out61"; fails=1; }
+  [ "$(_fcount 'pr merge')" = "0" ] || { echo "FAIL: (61) merge must never be called"; fails=1; }
+  [ "$(_ledger_count sm/pr-red PR_CHECKS_FAILED)" = "1" ] || { echo "FAIL: (61) expected one PR_CHECKS_FAILED record"; fails=1; }
+  [ "$(git -C "$pr_primary" rev-list --count "$main61..main")" = "1" ] && [ "$(git -C "$pr_primary" log -1 --format=%s main)" = "audit: ledgers right before pr-red merge" ] || { echo "FAIL: (61) base may only gain the increment-1 audit commit"; fails=1; }
+  _pr_nothing 61 "$(git -C "$pr_primary" rev-parse main)" "$origin61"
+
+  # ---- Test 62 (4): checks pending past --pr-timeout -> exit 11, PR left open, nothing merged ----
+  _pr_setup 62 sm/pr-slow
+  main62="$(git -C "$pr_primary" rev-parse main)"; origin62="$(_origin_main)"
+  echo '[{"name":"ci","state":"PENDING","bucket":"pending"}]' > "$pr_fake/checks.last.json"
+  out62="$(_pr_run --via-pr --pr-timeout 1 2>&1)"; rc62=$?
+  [ "$rc62" -eq 11 ] || { echo "FAIL: (62) timeout expected rc=11, got $rc62: $out62"; fails=1; }
+  [ "$(_fcount 'pr merge')" = "0" ] && [ "$(_fcount 'pr create')" = "1" ] || { echo "FAIL: (62) PR created, never merged"; fails=1; }
+  [ "$(_ledger_count sm/pr-slow PR_TIMEOUT)" = "1" ] || { echo "FAIL: (62) expected PR_TIMEOUT record"; fails=1; }
+  git --git-dir="$pr_origin" rev-parse --verify -q refs/heads/sm-pr/pr-slow >/dev/null || { echo "FAIL: (62) the open PR's branch must stay"; fails=1; }
+  _pr_nothing 62 "$main62" "$origin62"
+
+  # ---- Test 63 (5): hold mismatch / unanswered / unknown -> exit 1 HOLD_MISMATCH before ANY mutation; BRANCH_MISMATCH still works ----
+  _pr_setup 63 sm/pr-hold
+  echo '{"n":1}' >> "$pr_primary/audit/metrics.jsonl"
+  main63="$(git -C "$pr_primary" rev-parse main)"; origin63="$(_origin_main)"
+  for hv in wrongsha unanswered unknown; do
+    case "$hv" in
+      wrongsha) _pr_hold "0000000000000000000000000000000000000001" answer ;;
+      unanswered) _pr_hold "$ll_sha" open ;;
+      unknown) : > "$pr_hold" ;;
+    esac
+    out63="$(_pr_run --via-pr 2>&1)"; rc63=$?
+    [ "$rc63" -eq 1 ] || { echo "FAIL: (63/$hv) expected rc=1, got $rc63: $out63"; fails=1; }
+    echo "$out63" | grep -q "REFUSE: hold" || { echo "FAIL: (63/$hv) expected the hold refusal: $out63"; fails=1; }
+    [ "$(grep -vc '^auth status' "$pr_fake/calls.log" || true)" = "0" ] || { echo "FAIL: (63/$hv) no PR/gh activity allowed: $(cat "$pr_fake/calls.log")"; fails=1; }
+    [ "$(git --git-dir="$pr_origin" for-each-ref refs/heads | wc -l | tr -d ' ')" = "1" ] || { echo "FAIL: (63/$hv) nothing may be pushed"; fails=1; }
+    _pr_nothing "63/$hv" "$main63" "$origin63"
+  done
+  [ "$(_ledger_count sm/pr-hold HOLD_MISMATCH)" = "3" ] || { echo "FAIL: (63) expected 3 HOLD_MISMATCH records"; fails=1; }
+  _pr_hold "$ll_sha" answer
+  git -C "$pr_primary" branch sm/pr-other main
+  out63b="$(_msp --repo "$pr_primary" --worktree "$ll_wt" --branch sm/pr-other --base main --checked-sha "$ll_sha" --wait-timeout 5 --hold-id "$pr_holdid" --via-pr 2>&1)"; rc63b=$?
+  [ "$rc63b" -eq 1 ] && [ "$(_ledger_count sm/pr-other BRANCH_MISMATCH)" = "1" ] || { echo "FAIL: (63) --branch not at the checked sha must still give BRANCH_MISMATCH rc=1, got $rc63b: $out63b"; fails=1; }
+  [ "$(grep -vc '^auth status' "$pr_fake/calls.log" || true)" = "0" ] || { echo "FAIL: (63) BRANCH_MISMATCH must not reach gh"; fails=1; }
+
+  # ---- Test 64 (6): legacy mode makes NO gh call at all (fake gh on PATH, hold flags ignored), pushes directly ----
+  _ll_setup 64 sm/pr-legacy
+  pr_fake="$t/fake-64"; mkdir -p "$pr_fake"
+  out64="$(env -u SM_MERGE_VIA_PR PATH="$fakebin:$PATH" FAKE_GH_DIR="$pr_fake" FAKE_GH_ORIGIN="$t/origin-64" bash "$MS" --repo "$ll_primary" --worktree "$ll_wt" --branch sm/pr-legacy --base main --checked-sha "$ll_sha" --wait-timeout 5 --hold-id ignored --summary ignored 2>&1)"; rc64=$?
+  [ "$rc64" -eq 0 ] || { echo "FAIL: (64) legacy expected rc=0, got $rc64: $out64"; fails=1; }
+  [ ! -e "$pr_fake/n" ] || { echo "FAIL: (64) legacy mode must never call gh: $(cat "$pr_fake/calls.log")"; fails=1; }
+  [ "$(git -C "$ll_primary" rev-parse main)" = "$(git --git-dir="$t/origin-64" rev-parse main)" ] && echo "$out64" | grep -q "(pushed to origin)" || { echo "FAIL: (64) legacy must push main directly"; fails=1; }
+  python3 - "$t" "$ledger_default" <<'PY64' || { echo "FAIL: (64) legacy SUCCESS record must not carry via/pr"; fails=1; }
+import sys
+sys.path.insert(0, sys.argv[1])
+from fcalls import records
+r = records(sys.argv[2], "sm/pr-legacy")
+assert len(r) == 1 and "via" not in r[0] and "pr" not in r[0], r
+PY64
+
+  # ---- Test 65 (7): gh missing / unauthenticated / no --hold-id / non-github origin -> exit 2 BEFORE any side effect ----
+  _pr_setup 65 sm/pr-nogh
+  echo '{"n":1}' >> "$pr_primary/audit/metrics.jsonl"
+  main65="$(git -C "$pr_primary" rev-parse main)"; origin65="$(_origin_main)"; st65="$(git -C "$pr_primary" status --porcelain | sort)"
+  _p65_untouched() {
+    [ "$(git -C "$pr_primary" status --porcelain | sort)" = "$st65" ] || { echo "FAIL: (65/$1) repo must be untouched"; fails=1; }
+    [ -z "$(git --git-dir="$pr_origin" for-each-ref refs/heads | grep -v 'refs/heads/main$')" ] || { echo "FAIL: (65/$1) nothing may be pushed"; fails=1; }
+    [ "$(grep -c . "$ledger_default" 2>/dev/null | head -n1)" = "$p65_ledger" ] || { echo "FAIL: (65/$1) no ledger record for a precondition failure"; fails=1; }
+    _pr_nothing "65/$1" "$main65" "$origin65"
+  }
+  p65_ledger="$(grep -c . "$ledger_default" 2>/dev/null | head -n1)"
+  PATH="$t/nogh" command -v gh >/dev/null 2>&1 && { echo "FAIL: (65) test setup: gh still resolvable on the stripped PATH"; fails=1; }
+  out65a="$(env PATH="$t/nogh" SM_HOLD_LEDGER="$pr_hold" TMPDIR="$t/tmp" "$(command -v bash)" "$MS" --repo "$pr_primary" --worktree "$ll_wt" --branch "$pr_br" --base main --checked-sha "$ll_sha" --wait-timeout 5 --hold-id "$pr_holdid" --via-pr 2>&1)"; rc65a=$?
+  [ "$rc65a" -eq 2 ] && echo "$out65a" | grep -q "needs the GitHub CLI 'gh'" || { echo "FAIL: (65) gh missing expected rc=2 + message, got $rc65a: $out65a"; fails=1; }
+  _p65_untouched nogh
+  touch "$pr_fake/noauth"
+  out65b="$(_pr_run --via-pr 2>&1)"; rc65b=$?
+  [ "$rc65b" -eq 2 ] && echo "$out65b" | grep -q "not authenticated" && [ "$(grep -vc '^auth status' "$pr_fake/calls.log" || true)" = "0" ] || { echo "FAIL: (65) unauthenticated expected rc=2 and only 'auth status', got $rc65b: $out65b"; fails=1; }
+  _p65_untouched noauth
+  rm -f "$pr_fake/noauth"
+  out65c="$(_msp --repo "$pr_primary" --worktree "$ll_wt" --branch "$pr_br" --base main --checked-sha "$ll_sha" --wait-timeout 5 --via-pr 2>&1)"; rc65c=$?
+  [ "$rc65c" -eq 2 ] && echo "$out65c" | grep -q "needs --hold-id" || { echo "FAIL: (65) missing --hold-id expected rc=2, got $rc65c: $out65c"; fails=1; }
+  _p65_untouched nohold
+  _ll_setup 65d sm/pr-plain
+  out65d="$(PATH="$fakebin:$PATH" FAKE_GH_DIR="$t/fake-65d" FAKE_GH_ORIGIN="$t/origin-65d" bash "$MS" --repo "$ll_primary" --worktree "$ll_wt" --branch sm/pr-plain --base main --checked-sha "$ll_sha" --wait-timeout 5 --hold-id h1 --via-pr 2>&1)"; rc65d=$?
+  [ "$rc65d" -eq 2 ] && echo "$out65d" | grep -q "origin' remote on github.com" || { echo "FAIL: (65) non-github origin expected rc=2, got $rc65d: $out65d"; fails=1; }
+
+  # ---- Test 66 (8): BEHIND / not protected / protection present / required review outstanding -> exit 12, NO merge ----
+  for v in behind-unprotected behind-protected blocked refused moved; do
+    _pr_setup "66$v" "sm/pr-m-$v"
+    main66="$(git -C "$pr_primary" rev-parse main)"; origin66="$(_origin_main)"
+    case "$v" in
+      behind-unprotected) echo BEHIND > "$pr_fake/mss" ;;
+      behind-protected) echo BEHIND > "$pr_fake/mss"; echo '{"required_status_checks":{"strict":true}}' > "$pr_fake/protection.json" ;;
+      blocked) echo BLOCKED > "$pr_fake/mss" ;;
+      refused) echo "GraphQL: At least 1 approving review is required by reviewers with write access. (mergePullRequest)" > "$pr_fake/merge_refuse" ;;
+      moved) echo 1111111111111111111111111111111111111111 > "$pr_fake/view_head" ;;
+    esac
+    out66="$(_pr_run --via-pr 2>&1)"; rc66=$?
+    [ "$rc66" -eq 12 ] || { echo "FAIL: (66/$v) expected rc=12, got $rc66: $out66"; fails=1; }
+    [ "$(_ledger_count "sm/pr-m-$v" PR_MERGE_REFUSED)" = "1" ] || { echo "FAIL: (66/$v) expected PR_MERGE_REFUSED"; fails=1; }
+    case "$v" in
+      behind-unprotected) echo "$out66" | grep -q "not branch-protected" && echo "$out66" | grep -q "mergeStateStatus=BEHIND" || { echo "FAIL: (66/$v) message: $out66"; fails=1; } ;;
+      behind-protected) echo "$out66" | grep -q "is branch-protected" || { echo "FAIL: (66/$v) protection NOTE missing: $out66"; fails=1; } ;;
+      blocked) echo "$out66" | grep -q "not mergeable" || { echo "FAIL: (66/$v) message: $out66"; fails=1; } ;;
+      moved) echo "$out66" | grep -q "head moved" || { echo "FAIL: (66/$v) message: $out66"; fails=1; } ;;
+      refused) echo "$out66" | grep -q "At least 1 approving review is required" || { echo "FAIL: (66/$v) gh's reason text must be shown: $out66"; fails=1; }
+               [ "$(_fcount 'pr merge')" = "1" ] || { echo "FAIL: (66/$v) exactly one (refused) merge attempt, no retry/override"; fails=1; } ;;
+    esac
+    [ "$v" = refused ] || [ "$(_fcount 'pr merge')" = "0" ] || { echo "FAIL: (66/$v) merge must not be attempted"; fails=1; }
+    grep -q -- '--admin\|--auto' "$pr_fake/calls.log" && { echo "FAIL: (66/$v) never --admin/--auto"; fails=1; }
+    _pr_nothing "66/$v" "$main66" "$origin66"
+  done
+
+  # ---- Test 67 (9): adoption / idempotency / crash recovery ----
+  _pr_setup 67 sm/pr-adopt
+  echo '[{"name":"ci","state":"PENDING","bucket":"pending"}]' > "$pr_fake/checks.last.json"
+  out67a="$(_pr_run --via-pr --pr-timeout 0 2>&1)"; rc67a=$?
+  [ "$rc67a" -eq 11 ] || { echo "FAIL: (67) first run expected rc=11, got $rc67a: $out67a"; fails=1; }
+  head67="$(cat "$pr_fake/head")"
+  echo "[{\"number\":42,\"headRefOid\":\"$head67\"}]" > "$pr_fake/list.open.json"
+  echo '[{"name":"ci","state":"SUCCESS","bucket":"pass"}]' > "$pr_fake/checks.last.json"
+  out67b="$(_pr_run --via-pr 2>&1)"; rc67b=$?
+  [ "$rc67b" -eq 0 ] || { echo "FAIL: (67) adoption expected rc=0, got $rc67b: $out67b"; fails=1; }
+  [ "$(_fcount 'pr create')" = "1" ] || { echo "FAIL: (67) adopted PR must not be created a second time"; fails=1; }
+  grep -q "^pr merge 42 --merge --match-head-commit $head67\$" "$pr_fake/calls.log" || { echo "FAIL: (67) adopted PR must be merged at its exact head"; fails=1; }
+  echo "$out67b" | grep -q "adopting the open PR #42" || { echo "FAIL: (67) adoption NOTE missing: $out67b"; fails=1; }
+  [ "$(git -C "$pr_primary" rev-parse main)" = "$(_origin_main)" ] || { echo "FAIL: (67) base not fast-forwarded after adoption"; fails=1; }
+  # invalid open PR head (extra NON-ledger file) -> refused, nothing created/merged
+  _pr_setup 67b sm/pr-bad
+  echo '[{"name":"ci","state":"PENDING","bucket":"pending"}]' > "$pr_fake/checks.last.json"
+  _pr_run --via-pr --pr-timeout 0 >/dev/null 2>&1
+  evil_tree="$(GIT_INDEX_FILE="$t/idx67" git --git-dir="$pr_origin" read-tree sm-pr/pr-bad && blob="$(echo evil | git --git-dir="$pr_origin" hash-object -w --stdin)" && GIT_INDEX_FILE="$t/idx67" git --git-dir="$pr_origin" update-index --add --cacheinfo "100644,$blob,evil.txt" && GIT_INDEX_FILE="$t/idx67" git --git-dir="$pr_origin" write-tree)"
+  evil="$(GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x@x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x@x git --git-dir="$pr_origin" commit-tree "$evil_tree" -p "$(cat "$pr_fake/head")" -m "sneaky")"
+  git --git-dir="$pr_origin" update-ref refs/heads/sm-pr/pr-bad "$evil"; echo "$evil" > "$pr_fake/head"
+  echo "[{\"number\":42,\"headRefOid\":\"$evil\"}]" > "$pr_fake/list.open.json"
+  origin67="$(_origin_main)"; main67="$(git -C "$pr_primary" rev-parse main)"
+  out67c="$(_pr_run --via-pr --pr-timeout 2 2>&1)"; rc67c=$?
+  [ "$rc67c" -eq 12 ] || { echo "FAIL: (67) PR head with a foreign file expected rc=12, got $rc67c: $out67c"; fails=1; }
+  [ "$(_fcount 'pr create')" = "1" ] && [ "$(_fcount 'pr merge')" = "0" ] || { echo "FAIL: (67) invalid adoption: no second create, no merge"; fails=1; }
+  _pr_nothing "67/bad" "$main67" "$origin67"
+  # remote branch exists without an open PR -> refused, never overwritten
+  _pr_setup 67c sm/pr-stale
+  git --git-dir="$pr_origin" update-ref refs/heads/sm-pr/pr-stale "$(_origin_main)"
+  out67d="$(_pr_run --via-pr 2>&1)"; rc67d=$?
+  [ "$rc67d" -eq 12 ] && echo "$out67d" | grep -q "already exists on origin without an open PR" || { echo "FAIL: (67) stale remote branch expected rc=12, got $rc67d: $out67d"; fails=1; }
+  [ "$(_fcount 'pr create')" = "0" ] || { echo "FAIL: (67) stale branch: no PR may be created"; fails=1; }
+  # already MERGED PR (crash after the merge): success without re-merging, base synced, SUCCESS logged with that PR number
+  _pr_setup 67d sm/pr-done
+  git -C "$pr_primary" push -q origin "$ll_sha:refs/heads/sm/pr-done"
+  mt67="$(git --git-dir="$pr_origin" merge-tree --write-tree main "$ll_sha" | sed -n 1p)"
+  m67="$(GIT_AUTHOR_NAME=gh GIT_AUTHOR_EMAIL=gh@x GIT_COMMITTER_NAME=gh GIT_COMMITTER_EMAIL=gh@x git --git-dir="$pr_origin" commit-tree "$mt67" -p "$(_origin_main)" -p "$ll_sha" -m "Merge pull request #7")"
+  git --git-dir="$pr_origin" update-ref refs/heads/main "$m67"
+  echo "[{\"number\":7,\"headRefOid\":\"$ll_sha\",\"mergeCommit\":{\"oid\":\"$m67\"}}]" > "$pr_fake/list.merged.json"
+  out67e="$(_pr_run --via-pr 2>&1)"; rc67e=$?
+  [ "$rc67e" -eq 0 ] && [ "$(_fcount 'pr create')" = "0" ] && [ "$(_fcount 'pr merge')" = "0" ] || { echo "FAIL: (67) already-merged PR expected rc=0 and no create/merge, got $rc67e: $out67e"; fails=1; }
+  [ "$(git -C "$pr_primary" rev-parse main)" = "$m67" ] || { echo "FAIL: (67) local base must be synced to the merged PR"; fails=1; }
+  python3 - "$t" "$ledger_default" <<'PY67' || { echo "FAIL: (67) SUCCESS must reference PR #7"; fails=1; }
+import sys
+sys.path.insert(0, sys.argv[1])
+from fcalls import records
+r = [x for x in records(sys.argv[2], "sm/pr-done") if x["reason_code"] == "SUCCESS"]
+assert len(r) == 1 and r[0]["pr"] == 7 and r[0]["via"] == "pr", r
+PY67
+
+  # ---- Test 68 (10): a foreign unpushed commit on local base -> exit 2, nothing pushed/opened ----
+  _pr_setup 68 sm/pr-foreign
+  echo foreign > "$pr_primary/foreign.txt"; git -C "$pr_primary" add foreign.txt; git -C "$pr_primary" commit -q -m "local only work"
+  foreign68="$(git -C "$pr_primary" rev-parse HEAD)"; origin68="$(_origin_main)"
+  out68="$(_pr_run --via-pr 2>&1)"; rc68=$?
+  [ "$rc68" -eq 2 ] && echo "$out68" | grep -q "1 unpushed commit(s)" && echo "$out68" | grep -q "${foreign68:0:12}" || { echo "FAIL: (68) foreign commit expected rc=2 naming count+sha, got $rc68: $out68"; fails=1; }
+  [ "$(_fcount 'pr create')" = "0" ] && [ -z "$(git --git-dir="$pr_origin" for-each-ref refs/heads | grep -v 'refs/heads/main$')" ] || { echo "FAIL: (68) nothing may be pushed/opened"; fails=1; }
+  [ "$(_ledger_count sm/pr-foreign PR_PUSH_FAILED)" = "0" ] || { echo "FAIL: (68) precondition failures are never logged"; fails=1; }
+  _pr_nothing 68 "$foreign68" "$origin68"
+
+  # ---- Test 69 (11): --audit-followup opens exactly ONE extra audit-only PR carrying the SUCCESS line ----
+  _pr_setup 69 sm/pr-audit mledger
+  pr_unset="-u SM_LOOP_STATE -u SM_MERGE_LEDGER"
+  out69="$(_pr_run --via-pr --audit-followup 2>&1)"; rc69=$?
+  [ "$rc69" -eq 0 ] || { echo "FAIL: (69) --audit-followup expected rc=0, got $rc69: $out69"; fails=1; }
+  [ "$(_fcount 'pr create')" = "2" ] && [ "$(_fcount 'pr merge')" = "2" ] || { echo "FAIL: (69) exactly 2 PRs expected: $(cat "$pr_fake/calls.log")"; fails=1; }
+  python3 - "$t" "$pr_fake" <<'PY69' || { echo "FAIL: (69) second PR must be the audit-only PR"; fails=1; }
+import sys
+sys.path.insert(0, sys.argv[1])
+from fcalls import calls
+cr = [c for c in calls(sys.argv[2]) if c[:2] == ["pr", "create"]]
+o = dict(zip(cr[1][2::2], cr[1][3::2]))
+assert o["--head"] == "sm-pr/audit-pr-audit" and o["--title"] == "audit: ledgers after pr-audit merge" and o["--base"] == "main", o
+PY69
+  grep -q "Audit-only" "$pr_fake"/body.* || { echo "FAIL: (69) audit PR body missing"; fails=1; }
+  git --git-dir="$pr_origin" show main:audit/merge-ledger.jsonl | grep -q '"branch": "sm/pr-audit".*"reason_code": "SUCCESS"' || { echo "FAIL: (69) the task's SUCCESS line must land on origin via the audit PR"; fails=1; }
+  [ "$(git -C "$pr_primary" rev-parse main)" = "$(_origin_main)" ] || { echo "FAIL: (69) base must end fast-forwarded"; fails=1; }
+  [ -z "$(git --git-dir="$pr_origin" for-each-ref refs/heads | grep -v 'refs/heads/main$')" ] || { echo "FAIL: (69) both remote branches must be deleted"; fails=1; }
+  pr_unset=""
+
+  # ---- Test 70 (12): merge commits disallowed -> exit 12 (no merge); explicit SM_PR_MERGE_METHOD=squash override uses --squash ----
+  _pr_setup 70 sm/pr-nomc
+  echo '{"allow_merge_commit":false,"allow_squash_merge":true,"allow_rebase_merge":true}' > "$pr_fake/repo.json"
+  main70="$(git -C "$pr_primary" rev-parse main)"; origin70="$(_origin_main)"
+  out70="$(_pr_run --via-pr 2>&1)"; rc70=$?
+  [ "$rc70" -eq 12 ] && echo "$out70" | grep -q "does not allow the 'merge' merge method" && [ "$(_fcount 'pr merge')" = "0" ] || { echo "FAIL: (70) merge commits disallowed expected rc=12 / no merge, got $rc70: $out70"; fails=1; }
+  _pr_nothing 70 "$main70" "$origin70"
+  _pr_setup 70b sm/pr-squash
+  out70b="$(SM_PR_MERGE_METHOD=squash _pr_run --via-pr 2>&1)"; rc70b=$?
+  [ "$rc70b" -eq 0 ] && grep -q "^pr merge 42 --squash --match-head-commit" "$pr_fake/calls.log" && echo "$out70b" | grep -q "breaks the exact-SHA lineage" || { echo "FAIL: (70) explicit squash override expected rc=0 + --squash + warning, got $rc70b: $out70b"; fails=1; }
+  [ "$(SM_PR_MERGE_METHOD=bogus _pr_run --via-pr >/dev/null 2>&1; echo $?)" = "2" ] || { echo "FAIL: (70) bogus SM_PR_MERGE_METHOD must be rejected rc=2"; fails=1; }
+
+  # ---- Test 71 (13): quotes / $(...) / backticks / newlines / control chars in --summary and --message arrive as data; nothing executes ----
+  _pr_setup 71 sm/pr-inj
+  canary71="$t/canary-71"
+  inj71="$(printf 'q'"'"'uote "dq" $(touch %s) `touch %s` ; touch %s\nline2 $HOME \\n end\001\033[31mZ' "$canary71" "$canary71" "$canary71")"
+  msg71='msg $(touch '"$canary71"') `touch '"$canary71"'`'
+  out71="$(_pr_run --via-pr --summary "$inj71" --message "$msg71" 2>&1)"; rc71=$?
+  [ "$rc71" -eq 0 ] || { echo "FAIL: (71) injection run expected rc=0, got $rc71: $out71"; fails=1; }
+  [ ! -e "$canary71" ] || { echo "FAIL: (71) INJECTION: the canary file exists -- something executed"; fails=1; }
+  python3 - "$t" "$pr_fake" "$canary71" <<'PY71' || { echo "FAIL: (71) summary must arrive as data in the body file (control chars stripped, newlines kept)"; fails=1; }
+import glob, sys
+sys.path.insert(0, sys.argv[1])
+from fcalls import calls
+body = open(glob.glob(sys.argv[2] + "/body.*")[0]).read()
+c = sys.argv[3]
+assert "q'uote \"dq\" $(touch %s) `touch %s` ; touch %s\nline2 $HOME \\n end[31mZ" % (c, c, c) in body, body
+assert "\x01" not in body and "\x1b" not in body
+cr = [x for x in calls(sys.argv[2]) if x[:2] == ["pr", "create"]][0]
+assert "$(" not in " ".join(cr) and "`" not in " ".join(cr), cr
+PY71
+  [ -n "$(git --git-dir="$pr_origin" log --format=%s main | grep -F "$msg71")" ] || { echo "FAIL: (71) --message must reach the merge commit literally: $(git --git-dir="$pr_origin" log --format=%s main | head -5 | tr '\n' '|')"; fails=1; }
+  for bad in 'x;touch '"$canary71" 'a b' '$(id)'; do
+    [ "$(_pr_run --via-pr --hold-id "$bad" >/dev/null 2>&1; echo $?)" = "2" ] || { echo "FAIL: (71) hold id '$bad' must be rejected rc=2"; fails=1; }
+  done
+  long71="$(python3 -c 'print("x"*501)')"
+  [ "$(_pr_run --via-pr --summary "$long71" >/dev/null 2>&1; echo $?)" = "2" ] || { echo "FAIL: (71) --summary over 500 chars must be rejected rc=2"; fails=1; }
+  [ ! -e "$canary71" ] || { echo "FAIL: (71) INJECTION via hold id"; fails=1; }
+
+  # ---- Test 72 (14): per-repo git config default, --direct / SM_MERGE_VIA_PR overrides, flag conflict, strict + preflight combos ----
+  _pr_setup 72 sm/pr-cfg
+  git -C "$pr_primary" config --bool secondmate.mergeViaPr true
+  echo '[{"name":"ci","state":"SUCCESS","bucket":"pass"}]' > "$pr_fake/checks.last.json"; touch "$pr_fake/required_unsupported"
+  out72="$(env -u SM_MERGE_VIA_PR PATH="$fakebin:$PATH" FAKE_GH_DIR="$pr_fake" FAKE_GH_ORIGIN="$pr_origin" SM_HOLD_LEDGER="$pr_hold" SM_PR_POLL_INTERVAL=0 TMPDIR="$t/tmp" bash "$MS" --repo "$pr_primary" --worktree "$ll_wt" --branch "$pr_br" --base main --checked-sha "$ll_sha" --wait-timeout 5 --hold-id "$pr_holdid" 2>&1)"; rc72=$?
+  [ "$rc72" -eq 0 ] && [ "$(_fcount 'pr create')" = "1" ] && echo "$out72" | grep -q "via PR" || { echo "FAIL: (72) git-config default must select PR mode, got $rc72: $out72"; fails=1; }
+  grep -q '^pr checks 42 --required' "$pr_fake/calls.log" && grep -q '^pr checks 42 --json' "$pr_fake/calls.log" || { echo "FAIL: (72) --required unsupported must fall back to plain checks"; fails=1; }
+  for how in direct env0 both; do
+    _pr_setup "72$how" "sm/pr-cfg-$how"
+    git -C "$pr_primary" config --bool secondmate.mergeViaPr true
+    rm -f "$pr_origin/hooks/pre-receive"
+    case "$how" in
+      direct) out72b="$(_pr_run --direct 2>&1)"; rc72b=$? ;;
+      env0) out72b="$(SM_MERGE_VIA_PR=0 _pr_run 2>&1)"; rc72b=$? ;;
+      both) out72b="$(_pr_run --direct --via-pr 2>&1)"; rc72b=$? ;;
+    esac
+    if [ "$how" = both ]; then
+      [ "$rc72b" -eq 2 ] && [ ! -e "$pr_fake/n" ] || { echo "FAIL: (72/$how) --direct with --via-pr expected rc=2, got $rc72b: $out72b"; fails=1; }
+    else
+      [ "$rc72b" -eq 0 ] && [ ! -e "$pr_fake/n" ] && [ "$(git -C "$pr_primary" rev-parse main)" = "$(_origin_main)" ] && echo "$out72b" | grep -q "(pushed to origin)" || { echo "FAIL: (72/$how) must be the direct push with no gh call, got $rc72b: $out72b"; fails=1; }
+    fi
+  done
+  _pr_setup 72env sm/pr-cfg-env
+  out72c="$(SM_MERGE_VIA_PR=1 _pr_run 2>&1)"; rc72c=$?
+  [ "$rc72c" -eq 0 ] && [ "$(_fcount 'pr create')" = "1" ] || { echo "FAIL: (72) SM_MERGE_VIA_PR=1 must select PR mode, got $rc72c: $out72c"; fails=1; }
+  _pr_setup 72strict sm/pr-cfg-strict
+  out72d="$(_pr_run --via-pr --preflight-only 2>&1)"; rc72d=$?
+  [ "$rc72d" -eq 8 ] && [ ! -e "$pr_fake/n" ] || { echo "FAIL: (72) --preflight-only with --via-pr must stay read-only (rc 8, no gh), got $rc72d: $out72d"; fails=1; }
+  out72e="$(SM_STRICT_CLEAN=1 _pr_run --via-pr 2>&1)"; rc72e=$?
+  [ "$rc72e" -eq 0 ] && [ "$(_fcount 'pr merge')" = "1" ] || { echo "FAIL: (72) SM_STRICT_CLEAN=1 + --via-pr must work on a clean repo, got $rc72e: $out72e"; fails=1; }
+  # global: no gh call in any scenario ever used a privileged / destructive flag
+  cat "$t"/fake-*/calls.log 2>/dev/null | grep -q -- '--admin\|--auto\|--force\|--delete-branch' && { echo "FAIL: (72) a gh call used a forbidden flag"; fails=1; }
+
+  # ---- Test 73: SIGTERM while waiting for checks -> lock released, temp dir removed, killed-by-signal status (143), base untouched ----
+  _pr_setup 73 sm/pr-sig
+  echo '[{"name":"ci","state":"PENDING","bucket":"pending"}]' > "$pr_fake/checks.last.json"
+  main73="$(git -C "$pr_primary" rev-parse main)"; origin73="$(_origin_main)"
+  env PATH="$fakebin:$PATH" FAKE_GH_DIR="$pr_fake" FAKE_GH_ORIGIN="$pr_origin" SM_HOLD_LEDGER="$pr_hold" SM_PR_POLL_INTERVAL=1 TMPDIR="$t/tmp" \
+    bash "$MS" --repo "$pr_primary" --worktree "$ll_wt" --branch "$pr_br" --base main --checked-sha "$ll_sha" --wait-timeout 5 --hold-id "$pr_holdid" --via-pr --pr-timeout 600 >/dev/null 2>&1 &
+  sig73=$!
+  i73=0; while [ ! -f "$pr_fake/checks.n" ] && [ "$i73" -lt 150 ]; do sleep 0.2; i73=$((i73+1)); done
+  kill -TERM "$sig73" 2>/dev/null; wait "$sig73" 2>/dev/null; rc73=$?
+  [ "$rc73" -eq 143 ] || { echo "FAIL: (73) SIGTERM expected status 143, got $rc73"; fails=1; }
+  [ -f "$pr_fake/checks.n" ] || { echo "FAIL: (73) the run never reached the checks wait"; fails=1; }
+  _pr_nothing 73 "$main73" "$origin73"
+
   rm -rf "$t"
   trap - EXIT
   [ "$fails" = 0 ] && echo ok
@@ -1885,6 +2730,7 @@ fi
 
 # ============================== argument parsing ==============================
 repo="" worktree="" branch="" base="main" checked_sha="" test_cmd="" message="" wait_timeout=300 preflight_only="" test_cmd_given="" message_given=""
+via_flag="" hold_id="" pr_summary="" pr_timeout="${SM_PR_TIMEOUT:-1800}" pr_poll="${SM_PR_POLL_INTERVAL:-20}" pr_method="${SM_PR_MERGE_METHOD:-merge}" audit_followup="${SM_MERGE_VIA_PR_AUDIT:-0}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; repo="$2"; shift 2;;
@@ -1896,6 +2742,12 @@ while [ $# -gt 0 ]; do
     --message) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; message="$2"; message_given=1; shift 2;;
     --wait-timeout) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; wait_timeout="$2"; shift 2;;
     --preflight-only) preflight_only=1; shift;;
+    --via-pr) [ "$via_flag" != 0 ] || { echo "--via-pr and --direct are mutually exclusive" >&2; exit 2; }; via_flag=1; shift;;
+    --direct) [ "$via_flag" != 1 ] || { echo "--via-pr and --direct are mutually exclusive" >&2; exit 2; }; via_flag=0; shift;;
+    --hold-id) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; hold_id="$2"; shift 2;;
+    --summary) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; pr_summary="$2"; shift 2;;
+    --pr-timeout) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; pr_timeout="$2"; shift 2;;
+    --audit-followup) audit_followup=1; shift;;
     --selfcheck) shift;; # already handled above when it's $1; keep parser tolerant if it appears later
     -h|--help) _usage; exit 2;;
     *) echo "unknown arg: $1" >&2; _usage; exit 2;;
@@ -1958,6 +2810,20 @@ fi
 
 [ -n "$message" ] || message="Merge $branch"
 
+# PR mode switch: --direct > --via-pr > SM_MERGE_VIA_PR (1|0) > per-repo `git config --bool secondmate.mergeViaPr`.
+# With none of them set, via_pr stays 0 and everything below is the legacy direct push, unchanged.
+via_pr=0
+if [ -n "$via_flag" ]; then
+  via_pr="$via_flag"
+elif [ -n "${SM_MERGE_VIA_PR:-}" ]; then
+  case "$SM_MERGE_VIA_PR" in 1) via_pr=1;; 0) via_pr=0;; *) echo "invalid SM_MERGE_VIA_PR: $SM_MERGE_VIA_PR (want 1 or 0)" >&2; exit 2;; esac
+else
+  via_cfg="$(git -C "$repo" config --bool --get secondmate.mergeViaPr 2>/dev/null)"; via_rc=$?
+  if [ "$via_rc" -ge 2 ]; then echo "invalid git config secondmate.mergeViaPr (want true/false)" >&2; exit 2; fi
+  [ "$via_cfg" != true ] || via_pr=1
+fi
+case "$audit_followup" in 1|0) ;; *) echo "invalid SM_MERGE_VIA_PR_AUDIT: $audit_followup (want 1 or 0)" >&2; exit 2;; esac
+
 # ============================== preflight-only path (no working-tree/branch-ref/lock/ledger side effects -- fetch/merge-tree's own ordinary git-internal footprint is out of scope of that guarantee, see header comment above) ==============================
 if [ "$preflight_only" = "1" ]; then
   # Same invariant the normal merge path enforces (see the identical check later in this file,
@@ -2014,6 +2880,8 @@ if [ "$preflight_only" = "1" ]; then
   exit 8
 fi
 
+[ "$via_pr" != 1 ] || _pr_precheck   # exit 2 before ANY side effect (no lock, no ledger line)
+
 # Anchored to $repo by default -- see header comment. Two callers pointing at the SAME --repo (however
 # each one spells that path, and regardless of each one's own ambient CWD) resolve to the SAME lock and
 # ledger, because mkdir/open operate on the OS-resolved location, not the literal string.
@@ -2030,6 +2898,20 @@ if ! _acquire_lock "$wait_timeout"; then
 fi
 
 # ============================== inside the lock: fresh gate, then merge, then push ==============================
+if [ "$via_pr" = 1 ]; then
+  # PR mode: temp dir for the throwaway worktree/body file (removed by _release_lock on every exit path), then the
+  # owner requirement "merge needs an answered hold bound to the exact checked sha" -- before ANY mutation.
+  if ! PR_TMP="$(mktemp -d "${TMPDIR:-/tmp}/sm-pr.XXXXXX")"; then
+    PR_TMP=""; _release_lock; echo "ERROR: could not create a temp dir for PR mode" >&2; exit 2
+  fi
+  if ! _pr_check_hold; then
+    hold_why="$(sed -n 1p "$PR_TMP/err" 2>/dev/null | cut -c1-200)"
+    _release_lock
+    echo "REFUSE: hold '$hold_id' does not authorize merging $checked_sha ($hold_why) -- an ANSWERED hold bound to this exact sha is required in PR mode." >&2
+    _append_ledger_or_warn HOLD_MISMATCH ""
+    exit 1
+  fi
+fi
 # Freshly resolved right now, inside the lock, immediately before gating -- this (plus verify-gate.sh's
 # own fresh rev-parse of $base) is the entire "re-verify right before merging" guarantee.
 pre_merge_base_sha="$(git -C "$worktree" rev-parse --verify "${base}^{commit}" 2>/dev/null || echo "")"
@@ -2120,6 +3002,8 @@ fi
 # own standing pre-push requirement (a real, recurring miss logged more than once, searchable via
 # `bin/audit-log.py search` over audit/decision/).
 echo "REMINDER: before this merge lands, confirm .claude-plugin/plugin.json's version was bumped and README.md/docs/ARCHITECTURE.md are synced with this change (CLAUDE.md's pre-push requirement)." >&2
+
+[ "$via_pr" != 1 ] || _pr_main   # never returns
 
 merge_output="$(git -C "$repo" merge --no-ff "$branch" -m "$message" 2>&1)"
 merge_rc=$?
