@@ -11,12 +11,19 @@
 The attestation deliberately stores checker conclusions, not raw model transcripts.  It is small
 and safe to commit at audit/reviews/<jira-key>--<task>.json; raw outputs stay local or as CI artifacts.
 """
-import argparse, datetime as dt, json, pathlib, re, sys, tempfile
+import argparse, datetime as dt, importlib.util, json, pathlib, re, sys, tempfile
 
 SHA = re.compile(r"^[0-9a-f]{7,64}$")
 KEY = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
 VALID = {"pass", "fail", "error", "refused"}
 FENCED = re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
+
+
+def _ledger_lock():
+    spec = importlib.util.spec_from_file_location("ledger_lock", pathlib.Path(__file__).resolve().with_name("ledger-lock.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def envelope(path):
@@ -84,9 +91,15 @@ def create(args):
     errors = validate(attestation)
     if errors: raise ValueError("; ".join(errors))
     out = pathlib.Path(args.out or f"audit/reviews/{args.jira_key.lower()}--{args.task}.json")
-    if out.exists() and not args.force: raise ValueError(f"{out} exists (use --force to replace)")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(attestation, indent=2) + "\n", encoding="utf-8")
+    # Same writer lock as audit-log.py (<audit dir>/INDEX.md.lock, bounded wait) + atomic temp/os.replace write.
+    ll = _ledger_lock()
+    out_dir = out.resolve().parent
+    fd = ll.acquire(str((out_dir.parent if out_dir.name == "reviews" else out_dir) / "INDEX.md.lock"))
+    try:
+        if out.exists() and not args.force: raise ValueError(f"{out} exists (use --force to replace)")
+        ll.atomic_write(str(out), json.dumps(attestation, indent=2) + "\n")
+    finally:
+        ll.release(fd)
     print(out)
 
 
@@ -116,6 +129,16 @@ def main(argv):
                 create(argparse.Namespace(task="demo", jira_key="EAD-1", base_sha="a" * 40, checked_sha="b" * 40, checker_harness="pi", checker_provider="amazon-bedrock", checker_model="model", round_output=["1:" + str(report)], test=["pytest -q"], flow=None, decision=None, out=str(out), force=False))
                 errors = validate(json.loads(out.read_text()))
                 if errors: raise ValueError("; ".join(errors))
+                # written atomically under audit/INDEX.md.lock: no temp leftovers; a held lock blocks (bounded) and writes nothing
+                assert (d / "audit/INDEX.md.lock").exists() and not list(out.parent.glob(".tmp-*")), "lock/temp state wrong"
+                import os
+                ll = _ledger_lock(); held = ll.acquire(str(d / "audit/INDEX.md.lock")); os.environ["SM_LEDGER_LOCK_TIMEOUT"] = "0.3"
+                try:
+                    try: create(argparse.Namespace(task="demo2", jira_key="EAD-2", base_sha="a" * 40, checked_sha="b" * 40, checker_harness="pi", checker_provider="p", checker_model="m", round_output=["1:" + str(report)], test=[], flow=None, decision=None, out=str(d / "audit/reviews/EAD-2--demo2.json"), force=False)); raise AssertionError("held lock did not block create")
+                    except TimeoutError: pass
+                finally:
+                    ll.release(held); os.environ.pop("SM_LEDGER_LOCK_TIMEOUT")
+                assert not (d / "audit/reviews/EAD-2--demo2.json").exists()
             print("ok")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr); return 2

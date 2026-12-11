@@ -38,9 +38,31 @@ This is a GENERIC mechanism shipped with the plugin (skills/secondmate/SKILL.md 
 one-off fix for this repo's own two files -- it must work correctly starting from a completely fresh repo
 with zero prior audit history (both directories and INDEX.md are created on first `add`/`reindex`).
 """
-import sys, os, re, argparse, pathlib, io, contextlib, tempfile, shutil
+import sys, os, re, argparse, pathlib, io, contextlib, tempfile, shutil, importlib.util
 
 _SCRIPT_PATH = os.path.abspath(__file__)
+
+
+def _ledger_lock_mod():
+    """The shared locking helper (bin/ledger-lock.py) -- the one place the bounded flock idiom lives."""
+    spec = importlib.util.spec_from_file_location("ledger_lock", os.path.join(os.path.dirname(_SCRIPT_PATH), "ledger-lock.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@contextlib.contextmanager
+def _audit_lock():
+    """Exclusive writer lock <audit dir>/INDEX.md.lock around add/reindex/migrate (bounded wait, SM_LEDGER_LOCK_TIMEOUT)."""
+    ll = _ledger_lock_mod()
+    try:
+        fd = ll.acquire(str(_audit_dir() / "INDEX.md.lock"))
+    except (TimeoutError, OSError) as e:
+        sys.exit(f"audit-log: {e}")
+    try:
+        yield ll
+    finally:
+        ll.release(fd)
 
 # Same defensive posture as claim-ledger.py's _TASK_ID_RE: a task-id is a safe bare identifier, no path
 # separators, no null bytes, no empty string, bounded length. Lowercase-only (unlike claim-ledger.py's
@@ -160,14 +182,14 @@ def cmd_add(args):
 
     slug = _task_component(args.task)
     path = _entry_path(args.type, args.date, slug)
-    if path.exists() and not args.force:
-        sys.exit(f"{path} already exists -- refusing to overwrite (pass --force to update it)")
-
     header = f"## {args.date} — {args.title.strip()}"
     content = header + "\n\n" + body.strip() + "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content)
-    reindex()
+    with _audit_lock() as ll:  # body is read BEFORE locking: a slow stdin producer must never hold the lock
+        if path.exists() and not args.force:
+            sys.exit(f"{path} already exists -- refusing to overwrite (pass --force to update it)")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ll.atomic_write(str(path), content)
+        reindex()
     print(f"wrote {path}")
 
 
@@ -250,11 +272,12 @@ def reindex():
             lines.append(f"- {date} — {_truncate(header_text)} (`{path}`)")
         lines.append("")
     _audit_dir().mkdir(parents=True, exist_ok=True)
-    (_audit_dir() / "INDEX.md").write_text("\n".join(lines).rstrip() + "\n")
+    _ledger_lock_mod().atomic_write(str(_audit_dir() / "INDEX.md"), "\n".join(lines).rstrip() + "\n")
 
 
 def cmd_reindex(_args):
-    reindex()
+    with _audit_lock():
+        reindex()
     print(f"wrote {_audit_dir() / 'INDEX.md'}")
 
 
@@ -295,6 +318,11 @@ def _split_monolith_entries(text):
 
 
 def cmd_migrate(args):
+    with _audit_lock() as ll:
+        _migrate(args, ll)
+
+
+def _migrate(args, ll):
     if args.type not in ("flow", "decision"):
         sys.exit(f"invalid --type {args.type!r}: must be flow or decision")
     src = pathlib.Path(args.file)
@@ -332,8 +360,7 @@ def cmd_migrate(args):
             path = _entry_path(args.type, date, slug)
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "w", newline="") as wf:
-                wf.write(chunk_text)
+            ll.atomic_write(str(path), chunk_text)
             written += 1
     reindex()
     print(f"migrated {written} entries, skipped {skipped} already-present, {unparsed} unparsed")
@@ -676,6 +703,40 @@ def selfcheck():
             assert len(t) <= n, f"_truncate(max_len={n}) must return at most {n} chars, got {len(t)}: {t!r}"
         assert len(_truncate("x" * 121, max_len=120)) <= 120, (
             "_truncate(max_len=120) must never return more than 120 characters")
+
+        # Concurrency: parallel `add` of distinct tasks (real CLI processes) -> every entry file intact and the
+        # regenerated INDEX.md lists all of them (the INDEX.md.lock + atomic temp/os.replace writes).
+        import subprocess
+        par_env = dict(os.environ, SM_AUDIT_DIR=os.path.join(tmpdir, "audit-par"))
+        procs = [subprocess.Popen([sys.executable, _SCRIPT_PATH, "add", "--type", "flow", "--task", f"par-task-{i}",
+                                   "--date", "2026-02-01", "--title", f"par-task-{i}: parallel entry"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=par_env, text=True)
+                 for i in range(8)]
+        for i, pr in enumerate(procs):
+            _, err = pr.communicate(f"body of entry {i}\n")
+            assert pr.returncode == 0, err
+        par_dir = pathlib.Path(par_env["SM_AUDIT_DIR"])
+        for i in range(8):
+            f = par_dir / "flow" / f"2026-02-01--par-task-{i}.md"
+            assert f.read_text() == f"## 2026-02-01 — par-task-{i}: parallel entry\n\nbody of entry {i}\n", f"entry {i} damaged"
+        par_index = (par_dir / "INDEX.md").read_text()
+        assert "(8 of 8 total)" in par_index and all(f"par-task-{i}: parallel entry" in par_index for i in range(8)), par_index
+        assert not [p for p in (par_dir / "flow").iterdir() if p.name.startswith(".tmp-")], "temp file left behind"
+
+        # Deterministic lock check: while another process holds INDEX.md.lock, add/reindex/migrate must wait and then
+        # fail loudly (bounded by SM_LEDGER_LOCK_TIMEOUT), writing nothing.
+        ll = _ledger_lock_mod()
+        held = ll.acquire(str(par_dir / "INDEX.md.lock"))
+        try:
+            short = dict(par_env, SM_LEDGER_LOCK_TIMEOUT="0.3")
+            idx_before = (par_dir / "INDEX.md").read_text()
+            for argv in (["add", "--type", "flow", "--task", "blocked", "--date", "2026-02-02", "--title", "blocked"],
+                         ["reindex"], ["migrate", "--type", "flow", "--file", mono8]):
+                r = subprocess.run([sys.executable, _SCRIPT_PATH, *argv], input="b\n", capture_output=True, text=True, env=short)
+                assert r.returncode != 0 and "SM_LEDGER_LOCK_TIMEOUT" in r.stderr, (argv, r.returncode, r.stderr)
+            assert (par_dir / "INDEX.md").read_text() == idx_before and not (par_dir / "flow" / "2026-02-02--blocked.md").exists()
+        finally:
+            ll.release(held)
 
         print("ok")
     finally:

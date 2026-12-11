@@ -18,8 +18,11 @@
 # looks them up or validates them itself.
 # --cost/--duration are optional freeform numbers the caller already has (e.g. from a herdr pane's own
 # cost/elapsed display) -- this script never scrapes or parses herdr output itself.
+# The record is appended via bin/ledger-lock.py (exclusive flock on "$LEDGER.lock", one whole-line
+# O_APPEND write) so parallel supervisors can never interleave or tear a line.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LEDGER="${SM_METRICS_LEDGER:-audit/metrics.jsonl}"
 
 # Validates --cost/--duration without ever interpolating the caller-supplied string into executed Python
@@ -134,6 +137,20 @@ assert rec["tags"] == [expected], f"weird tag mangled: {rec['tags']!r} != {[expe
 EOF
   [ "$fails" = 0 ] || echo "FAIL: weird-tag content not preserved exactly"
 
+  # concurrency: 12 parallel invocations -> 12 valid, distinct lines (locked whole-line appends).
+  LC="$t/concurrent.jsonl"
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    SM_METRICS_LEDGER="$LC" "$0" --task "par-$i" --round "$i" --maker pi --verdict pass --tag "t$i" >/dev/null &
+  done
+  wait
+  python3 - "$LC" <<'EOF' || { echo "FAIL: concurrent log-round.sh appends lost/torn lines"; fails=1; }
+import json, sys
+lines = open(sys.argv[1]).read().split("\n")
+assert lines.pop() == "", "ledger must end with a newline"
+recs = [json.loads(x) for x in lines]
+assert sorted(r["task"] for r in recs) == sorted(f"par-{i}" for i in range(1, 13)), [r["task"] for r in recs]
+EOF
+
   rm -rf "$t"; [ "$fails" = 0 ] && echo ok; exit "$fails"
 fi
 
@@ -167,7 +184,7 @@ mkdir -p "$(dirname "$LEDGER")"
 # prefix ("${#tags[@]}") so the Python side can split the one flat trailing argv list back into two
 # lists without an ambiguous delimiter -- simpler and safer than a sentinel string, which could
 # collide with a real tag/lesson-id value.
-python3 - "$task" "$round" "$maker" "$verdict" "$cost" "$duration" "${#tags[@]}" "${tags[@]:-}" "${lesson_ids[@]:-}" <<'EOF' >> "$LEDGER"
+python3 - "$task" "$round" "$maker" "$verdict" "$cost" "$duration" "${#tags[@]}" "${tags[@]:-}" "${lesson_ids[@]:-}" <<'EOF' | "$SCRIPT_DIR/ledger-lock.py" append --path "$LEDGER"
 import json, sys, time
 task, round_, maker, verdict, cost, duration, n_tags, *rest = sys.argv[1:]
 n_tags = int(n_tags)

@@ -7,3 +7,6 @@ audit/lens-coverage.jsonl
 audit/lens-coverage.jsonl.lock
 bin/lessons/**/*.lock
 todo.md
+audit/metrics.jsonl.lock
+audit/merge-ledger.jsonl.lock
+audit/INDEX.md.lock
