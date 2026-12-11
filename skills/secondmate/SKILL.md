@@ -509,6 +509,13 @@ unpolluted one). **Name the Agent-tool call `sm-<task-id>`** — never leave `na
    `--repo` is the singleton lock working as intended, not a bug). `merge-sequencer.sh` commits ledger-only
    dirt (metrics/decisions/lens-coverage/merge ledgers, audit entries) in `--repo` itself — agents must NOT
    hand-commit ledgers or retry for that.
+   **PR mode** (when the repo merges through GitHub: `--via-pr`, `SM_MERGE_VIA_PR=1`, or `git config --bool
+   secondmate.mergeViaPr true`): call `bin/merge-sequencer.sh ... --via-pr --hold-id <hold-id> [--summary "2-3
+   plain lines"] [--wait-timeout <big>]` with the id of the answered hold above. Write your flow/decision/attestation
+   audit entries BEFORE calling it, so they ride this task's own PR (the early audit commit picks them up);
+   only the merge-ledger SUCCESS line is written afterwards (it rides the next PR, or `--audit-followup`). Exit
+   `10`/`11`/`12` (check failed / still pending / GitHub refused) and `9` are NOT retried blindly: report them
+   to the dispatcher/human; `11` leaves the PR open and a re-run adopts it.
 6. Release its claim on every terminal path (`bin/claim-ledger.py release --task-id <task-id> --owner
    sm-<task-id> --token <token>`).
 7. Emit exactly one completion tag, on its own line, as its literal final output: `SM_DONE_MERGED:<sha>`,
@@ -670,6 +677,10 @@ i. **The dispatcher — never an individual sub-supervisor — sequences the act
    1. `bin/merge-sequencer.sh --repo <repo> --worktree <worktree> --branch sm/<task-id> --base main
       --checked-sha <that entry's checked_sha>`. It commits ledger-only dirt in `<repo>` itself (one
       `audit: ledgers right before <task-id> merge` commit) — never hand-commit ledgers or retry for that.
+      In PR mode add `--via-pr --hold-id <the batch hold's id>` (the hold must be answered with this task-id
+      approved and bound to that entry's `checked_sha`; `hold.py check-merge` enforces it), keep each task's own
+      audit entries written BEFORE this call, and raise `--wait-timeout` (the lock is held across the PR's CI,
+      default `--pr-timeout` 1800 s). Exit `9`–`12` are reported, not retried.
    2. On success: `herdr worktree remove`, delete branch `sm/<task-id>`, `bin/claim-ledger.py release
       --task-id <task-id> --owner sm-<task-id> --token <token>` (the dispatcher needs the token the
       sub-supervisor's own `claim` call printed — carry it forward from step (a)'s launch, or have the

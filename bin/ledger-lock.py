@@ -6,6 +6,8 @@
   ledger-lock.py commit --repo R --message M [--exclude REL]...
                                                  commit ONLY verified ledger-only dirt, by explicit path
   ledger-lock.py retry-count --repo R --task T   prior "audit: ledgers right before T merge" commits (last 500)
+  ledger-lock.py tolerated                       paths on stdin (one per line): exit 0 iff EVERY one is a committable
+                                                 tolerated ledger path (empty input = 0); used by merge-sequencer --via-pr
   ledger-lock.py selfcheck                       (also --selfcheck)
 
 Lock convention: writers take an exclusive flock on "<ledger>.lock" (audit/INDEX.md, audit/flow|decision|
@@ -268,6 +270,11 @@ def cmd_retry_count(a):
     return 0
 
 
+def cmd_tolerated(a):
+    paths = [ln for ln in sys.stdin.read().split("\n") if ln]
+    return 0 if all(_tolerated(p) in ("jsonl", "index", "new") for p in paths) else 1
+
+
 def cmd_append(a):
     line = sys.stdin.buffer.read().decode("utf-8")
     if line.endswith("\n"):
@@ -328,6 +335,11 @@ def selfcheck():
         got = sorted((json.loads(x)["w"], json.loads(x)["i"]) for x in lines)
         assert got == [(w, i) for w in range(12) for i in range(25)], "lost/duplicated/torn append"
         assert _run("append", "--path", L, input="a\nb").returncode == 1, "embedded newline must be rejected"
+
+        # 1b. tolerated: committable ledger paths only (locks, foreign files, mixed lists refuse)
+        ok = lambda txt: _run("tolerated", input=txt).returncode
+        assert ok("audit/metrics.jsonl\naudit/flow/x.md\naudit/INDEX.md\n") == 0 and ok("") == 0
+        assert ok("audit/metrics.jsonl\nbin/x.sh\n") == 1 and ok("audit/metrics.jsonl.lock\n") == 1 and ok("audit/flow/../x.md\n") == 1
 
         # 2. lock timeout: loud, bounded, nonzero, nothing written
         T = os.path.join(root, "t.jsonl")
@@ -485,8 +497,9 @@ def main(argv):
         if name == "commit":
             s.add_argument("--message", required=True)
     s = sub.add_parser("retry-count"); s.add_argument("--repo", required=True); s.add_argument("--task", required=True)
+    sub.add_parser("tolerated")
     a = p.parse_args(argv)
-    return {"append": cmd_append, "dirt": cmd_dirt, "commit": cmd_commit, "retry-count": cmd_retry_count}[a.cmd](a)
+    return {"append": cmd_append, "dirt": cmd_dirt, "commit": cmd_commit, "retry-count": cmd_retry_count, "tolerated": cmd_tolerated}[a.cmd](a)
 
 
 if __name__ == "__main__":
