@@ -69,7 +69,13 @@
 # (pure appends only -- HEAD's bytes must be an exact prefix, every new line valid JSON), audit/INDEX.md,
 # NEW audit/flow/*.md, audit/decision/*.md, audit/reviews/*.json, and "<those>.lock" siblings (never
 # committed). Deleted/renamed/rewritten/truncated/symlinked/torn ledgers are refused as before. The exact
-# paths of this script's own lock dir and merge ledger stay excluded from all of this (as before).
+# path of this script's own lock dir stays excluded (as before). The MERGE LEDGER is classified like the other
+# tolerated ledgers (so the default audit/merge-ledger.jsonl is committed by the early audit commit -- its
+# records from a previous run -- and a tampered one is refused with exit 2); only an SM_MERGE_LEDGER override
+# pointing at a DIFFERENT, non-tolerated path inside the repo keeps the old exact-path exclusion (an override
+# outside the repo needs none), and SM_STRICT_CLEAN=1 keeps the exclusion for any path.
+# This script's own attempt records are appended after the merge as before and stay uncommitted dirt for
+# the next run (nothing is committed after the push).
 # This is the ONLY tool that asserts a clean PRIMARY checkout (verify-gate.sh/close-out.sh check the maker's
 # worktree; doctor.sh/verify-tools-integrity.sh check plugin trees).
 #
@@ -202,6 +208,23 @@ _repo_relative_path() {
     "$repo_abs") echo "." ;;
     *) return ;;
   esac
+}
+
+# Prints the repo-relative path of the merge ledger to EXCLUDE from the clean-state check / audit commit, or
+# nothing. Strict mode (SM_STRICT_CLEAN=1) and an in-repo override pointing at a NON-tolerated path keep the old
+# exact-path exclusion; an out-of-repo override needs none; the default audit/merge-ledger.jsonl (or any override
+# resolving to another tolerated ledger path) is NOT excluded, so bin/ledger-lock.py classifies it (pure-append,
+# valid JSON, regular file) and the early audit commit carries it like the other tolerated ledgers.
+_merge_ledger_exclusion() {
+  local rel
+  rel="$(_repo_relative_path "$repo" "$LEDGER")"
+  [ -n "$rel" ] || return 0
+  if [ "${SM_STRICT_CLEAN:-}" != "1" ]; then
+    case "$rel" in
+      audit/lens-coverage.jsonl|audit/merge-ledger.jsonl|audit/metrics.jsonl|decisions.jsonl|audit/INDEX.md) return 0;;
+    esac
+  fi
+  echo "$rel"
 }
 
 # Append one JSONL record for this attempt. reason_code is a CLOSED enum -- never freeform --
@@ -1642,6 +1665,10 @@ GITSHIM
     mkdir -p "$ll_primary/audit"
     echo '{"n":0}' > "$ll_primary/audit/metrics.jsonl"; echo '{"d":0}' > "$ll_primary/decisions.jsonl"
     git -C "$ll_primary" add audit/metrics.jsonl decisions.jsonl
+    if [ "${3:-}" = "mledger" ]; then   # also TRACK a one-line merge ledger (default layout path)
+      echo '{"branch":"sm/earlier","reason_code":"SUCCESS"}' > "$ll_primary/audit/merge-ledger.jsonl"
+      git -C "$ll_primary" add audit/merge-ledger.jsonl
+    fi
     git -C "$ll_primary" commit -q -m ledgers
     git -C "$ll_primary" push -q origin main
     ll_wt="$t/wt$n"
@@ -1786,6 +1813,69 @@ PYEOF52
   # worktree, or plugin trees). A NEW script showing up here must be reviewed against the ledger-only-dirt policy.
   status_scripts55="$(cd "$SCRIPT_DIR" && grep -l 'status --porcelain' ./*.sh ./*.py 2>/dev/null | sed 's#^\./##' | sort | tr '\n' ' ')"
   [ "$status_scripts55" = "close-out.sh doctor.sh merge-sequencer.sh verify-gate.sh verify-tools-integrity.sh " ] || { echo "FAIL: set of bin/ scripts that inspect 'git status --porcelain' changed: $status_scripts55 (review each against the primary-checkout ledger-dirt policy, then update this pin)"; fails=1; }
+
+  # ======================= merge-ledger classification (fix round 1) -- Tests 56+ =======================
+  # DEFAULT layout (SM_LOOP_STATE/SM_MERGE_LEDGER unset): the merge ledger is <repo>/audit/merge-ledger.jsonl.
+  _ms_default() { ( unset SM_LOOP_STATE SM_MERGE_LEDGER; bash "$MS" "$@" ); }
+  # _ll_next_task <primary> <n> <branch> -> a further worktree+feature commit on <branch> (sets ll_wt/ll_sha)
+  _ll_next_task() {
+    ll_wt="$t/wt$2"
+    git -C "$1" worktree add -q "$ll_wt" -b "$3" main
+    echo "feature-$2" >> "$ll_wt/file.txt"; git -C "$ll_wt" commit -qam "feature $2"
+    ll_sha="$(git -C "$ll_wt" rev-parse HEAD)"
+  }
+
+  # ---- Test 56 (a): after one merge the default merge ledger is dirty; a SECOND merge commits it (exactly that
+  # path, carrying the first merge's SUCCESS line) and succeeds ----
+  _ll_setup 56 sm/mled-1
+  p56="$ll_primary"
+  out56a="$(_ms_default --repo "$p56" --worktree "$ll_wt" --branch sm/mled-1 --base main --checked-sha "$ll_sha" --wait-timeout 5 2>&1)"; rc56a=$?
+  [ "$rc56a" -eq 0 ] || { echo "FAIL: (a) first merge expected rc=0, got $rc56a: $out56a"; fails=1; }
+  [ -f "$p56/audit/merge-ledger.jsonl" ] && [ -z "$(git -C "$p56" ls-files audit/merge-ledger.jsonl)" ] || { echo "FAIL: (a) expected an untracked merge ledger after the first merge"; fails=1; }
+  _ll_next_task "$p56" 56b sm/mled-2
+  out56b="$(_ms_default --repo "$p56" --worktree "$ll_wt" --branch sm/mled-2 --base main --checked-sha "$ll_sha" --wait-timeout 5 2>&1)"; rc56b=$?
+  [ "$rc56b" -eq 0 ] || { echo "FAIL: (a) second merge expected rc=0, got $rc56b: $out56b"; fails=1; }
+  [ "$(git -C "$p56" show --name-only --format= HEAD^)" = "audit/merge-ledger.jsonl" ] || { echo "FAIL: (a) audit commit must contain exactly audit/merge-ledger.jsonl: $(git -C "$p56" show --name-only --format= HEAD^ | tr '\n' ' ')"; fails=1; }
+  [ "$(git -C "$p56" log -1 --format=%s HEAD^)" = "audit: ledgers right before mled-2 merge" ] || { echo "FAIL: (a) wrong audit commit subject"; fails=1; }
+  [ "$(git -C "$p56" show HEAD^:audit/merge-ledger.jsonl | grep -c '"branch": "sm/mled-1".*"reason_code": "SUCCESS"')" = "1" ] || { echo "FAIL: (a) the committed ledger must carry the first merge's SUCCESS line"; fails=1; }
+  [ "$(_ll_lines "$p56/audit/merge-ledger.jsonl")" = "2" ] || { echo "FAIL: (a) second merge's own SUCCESS record must be appended (2 lines total)"; fails=1; }
+  [ "$(git -C "$p56" rev-parse main)" = "$(git --git-dir="$t/origin-56" rev-parse main)" ] || { echo "FAIL: (a) second merge did not push"; fails=1; }
+
+  # ---- Test 57 (b)/(c): a TRACKED merge ledger that was rewritten / deleted -> rc 2, nothing merged or pushed ----
+  for tamper in rewrite delete; do
+    _ll_setup "57$tamper" "sm/mled-t-$tamper" mledger
+    pt="$ll_primary"
+    case "$tamper" in
+      rewrite) echo TAMPERED > "$pt/audit/merge-ledger.jsonl" ;;
+      delete) rm "$pt/audit/merge-ledger.jsonl" ;;
+    esac
+    headt="$(git -C "$pt" rev-parse HEAD)"; origint="$(git --git-dir="$t/origin-57$tamper" rev-parse main)"; stt="$(git -C "$pt" status --porcelain)"
+    outt="$(_ms_default --repo "$pt" --worktree "$ll_wt" --branch "sm/mled-t-$tamper" --base main --checked-sha "$ll_sha" --wait-timeout 5 2>&1)"; rct=$?
+    [ "$rct" -eq 2 ] || { echo "FAIL: (b/c $tamper) tampered merge ledger expected rc=2, got $rct: $outt"; fails=1; }
+    [ "$(git -C "$pt" rev-parse HEAD)" = "$headt" ] && [ "$(git --git-dir="$t/origin-57$tamper" rev-parse main)" = "$origint" ] || { echo "FAIL: (b/c $tamper) nothing may be merged or pushed"; fails=1; }
+    [ "$(git -C "$pt" status --porcelain | grep -v '\.secondmate\|\.lock$')" = "$(printf '%s\n' "$stt" | grep -v '\.secondmate\|\.lock$')" ] || { echo "FAIL: (b/c $tamper) repo must be untouched"; fails=1; }
+    [ "$(_ll_audit_commits "$pt")" = "0" ] || { echo "FAIL: (b/c $tamper) must not commit a tampered ledger"; fails=1; }
+  done
+
+  # ---- Test 58 (d): SM_MERGE_LEDGER override at a DIFFERENT in-repo path keeps the old exclusion: never committed, never refused ----
+  _ll_setup 58 sm/mled-o1
+  p58="$ll_primary"; o58="$p58/custom/mledger.jsonl"
+  out58a="$(SM_MERGE_LEDGER="$o58" _ms --repo "$p58" --worktree "$ll_wt" --branch sm/mled-o1 --base main --checked-sha "$ll_sha" --wait-timeout 5 2>&1)"; rc58a=$?
+  [ "$rc58a" -eq 0 ] || { echo "FAIL: (d) first merge expected rc=0, got $rc58a: $out58a"; fails=1; }
+  _ll_next_task "$p58" 58b sm/mled-o2
+  out58b="$(SM_MERGE_LEDGER="$o58" _ms --repo "$p58" --worktree "$ll_wt" --branch sm/mled-o2 --base main --checked-sha "$ll_sha" --wait-timeout 5 2>&1)"; rc58b=$?
+  [ "$rc58b" -eq 0 ] || { echo "FAIL: (d) override ledger must not make the second merge refuse, got $rc58b: $out58b"; fails=1; }
+  [ "$(_ll_audit_commits "$p58")" = "0" ] && [ -z "$(git -C "$p58" ls-files custom)" ] || { echo "FAIL: (d) the excluded override ledger must never be committed"; fails=1; }
+  [ "$(_ll_lines "$o58")" = "2" ] || { echo "FAIL: (d) override ledger should hold both SUCCESS records"; fails=1; }
+
+  # ---- Test 59 (e): SM_STRICT_CLEAN=1, default layout: the ledger stays excluded exactly as before ----
+  _ll_setup 59 sm/mled-s1
+  p59="$ll_primary"
+  out59a="$(SM_STRICT_CLEAN=1 _ms_default --repo "$p59" --worktree "$ll_wt" --branch sm/mled-s1 --base main --checked-sha "$ll_sha" --wait-timeout 5 2>&1)"; rc59a=$?
+  _ll_next_task "$p59" 59b sm/mled-s2
+  out59b="$(SM_STRICT_CLEAN=1 _ms_default --repo "$p59" --worktree "$ll_wt" --branch sm/mled-s2 --base main --checked-sha "$ll_sha" --wait-timeout 5 2>&1)"; rc59b=$?
+  [ "$rc59a" -eq 0 ] && [ "$rc59b" -eq 0 ] || { echo "FAIL: (e) strict default layout expected rc=0/0, got $rc59a/$rc59b: $out59a $out59b"; fails=1; }
+  [ "$(_ll_audit_commits "$p59")" = "0" ] && [ -z "$(git -C "$p59" ls-files audit/merge-ledger.jsonl)" ] || { echo "FAIL: (e) strict mode must not commit the merge ledger"; fails=1; }
 
   rm -rf "$t"
   trap - EXIT
@@ -1949,7 +2039,8 @@ pre_merge_base_sha="$(git -C "$worktree" rev-parse --verify "${base}^{commit}" 2
 # (the check below reports it); any other failure only warns, the check below still decides.
 ledger_ex=()
 _x="$(_repo_relative_path "$repo" "$LOCK_DIR")"; [ -n "$_x" ] && ledger_ex+=(--exclude "$_x")
-_x="$(_repo_relative_path "$repo" "$LEDGER")"; [ -n "$_x" ] && ledger_ex+=(--exclude "$_x" --exclude "$_x.lock")
+ledger_excl="$(_merge_ledger_exclusion)"   # shared with the authoritative check below so the two cannot diverge
+[ -n "$ledger_excl" ] && ledger_ex+=(--exclude "$ledger_excl" --exclude "$ledger_excl.lock")
 if [ "${SM_STRICT_CLEAN:-}" != "1" ]; then
   ledger_task="${branch#sm/}"
   ledger_n="$("$LEDGER_LOCK" retry-count --repo "$repo" --task "$ledger_task" 2>/dev/null)" || ledger_n=0
@@ -2001,7 +2092,6 @@ if git -C "$repo" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
 fi
 repo_dirty="$(
   lock_excl="$(_repo_relative_path "$repo" "$LOCK_DIR")"
-  ledger_excl="$(_repo_relative_path "$repo" "$LEDGER")"
   excl_args=()
   [ -n "$lock_excl" ] && excl_args+=(":(exclude,literal)$lock_excl")
   [ -n "$ledger_excl" ] && excl_args+=(":(exclude,literal)$ledger_excl")
