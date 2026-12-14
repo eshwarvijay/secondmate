@@ -182,7 +182,7 @@ the MODEL tier — different from the triage "rigor tier" (`full`/`fast`) and in
 
 | tier | maker | checker |
 |------|-------|---------|
-| critical (access control, customer data or export, injection, privacy, infra or prod deploys) | frontier GPT profile (gpt-6.1-sol) | frontier Sonnet 5.5 profile |
+| critical (access control, customer data or export, injection, privacy, infra or prod deploys) | open GLM 5.3 (zai) via pi, in small rounds: at most 3 files per round, scope the injected context to the files the round needs, kill and split a round that has no commit after about 15 minutes | frontier Sonnet 5.5 (anthropic), fail only on CONFIRMED defects with a concrete failing input; notes otherwise; at most 2 fix rounds |
 | normal (ordinary code) | open-weight GLM 5.3 profile | open-weight model of a DIFFERENT family (Qwen3 Coder Next) |
 | light (docs, copy, small plumbing) | GLM 5.3 (or Ergo for small tasks) | Ergo or Haiku 5.5 |
 
@@ -569,6 +569,14 @@ unpolluted one). **Name the Agent-tool call `sm-<task-id>`** — never leave `na
    only the merge-ledger SUCCESS line is written afterwards (it rides the next PR, or `--audit-followup`). Exit
    `10`/`11`/`12` (check failed / still pending / GitHub refused) and `9` are NOT retried blindly: report them
    to the dispatcher/human; `11` leaves the PR open and a re-run adopts it.
+   **Hold delta-equivalence** (opt-in, default OFF; set `SM_HOLD_DELTA_EQUIVALENCE=1` only for the owner's
+   own run). When to use it: ONLY when the owner has approved this task's own diff under hold H and the base
+   branch moved; the maker merges the base into the task branch and re-running the checker is NOT needed for
+   the merge commits, but the task's own files must be byte-identical to what the owner approved. `check-merge`
+   then accepts the new tip, writes one `hold_reused` line, and prints the held sha and the absorbed base
+   commits. Any rebase, force-push, conflict resolved by hand, edit to the task's own files, or shallow clone
+   refuses and a NEW hold is required. The checker may still run on the new tip — this rule never skips it; it
+   only lets the owner's earlier approval of the task's own diff stand.
 6. Release its claim on every terminal path (`bin/claim-ledger.py release --task-id <task-id> --owner
    sm-<task-id> --token <token>`).
 7. Emit exactly one completion tag, on its own line, as its literal final output: `SM_DONE_MERGED:<sha>`,

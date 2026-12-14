@@ -9,7 +9,7 @@
     "ergo":            {"profile": "arn:aws:bedrock:REGION:ACCOUNT_ID:application-inference-profile/REPLACE-ergo", "family": "ergo", "class": "light"}
   },
   "tiers": {
-    "critical": {"maker": "gpt-6.1-sol", "checker": "sonnet-5.5"},
+    "critical": {"maker": "glm-5.3", "checker": "sonnet-5.5"},
     "normal":   {"maker": "glm-5.3", "checker": "qwen3-coder-next"},
     "light":    {"maker": "glm-5.3", "checker": "haiku-5.5"}
   }
