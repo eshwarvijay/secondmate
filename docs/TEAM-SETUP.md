@@ -11,7 +11,7 @@ claude plugin marketplace add eshwarvijay/secondmate
 claude plugin install secondmate@secondmate
 ```
 
-Update: run the marketplace update command the README gives: `claude plugin update`, then restart Claude Code.
+Update: `claude plugin marketplace update secondmate`, then `claude plugin update secondmate@secondmate`, then restart Claude Code.
 
 ## One-time models config (required)
 
