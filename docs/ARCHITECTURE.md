@@ -27,7 +27,7 @@ Two principles run through every component:
 | **Sub-agent-supervisor** | Claude Code (Sonnet), dispatched | plan, triage, orchestrate, adjudicate, integrate — the loop's stages 0-10 all run here | never writes project code itself |
 | **Planners** | 6 open-weight models via pi | each covers one dimension of the task in parallel | headless, edit-locked (Read/Grep/Bash, no edit/write) |
 | **Maker** | Claude or pi + GLM-5.3 | implement the change in an isolated worktree | works only in its own worktree |
-| **Checker** | a *different* model (GPT-5.6-Terra) | review the diff adversarially | physically read-only, edit-locked |
+| **Checker** | a *different* model (tier model) | review the diff adversarially | physically read-only, edit-locked |
 
 The separation is the point: **maker is not checker, and they run different model families** so their
 failure modes do not overlap. Planners are also a different family from both — genuine model diversity, not simulated.
@@ -35,6 +35,10 @@ The top-level supervisor is kept out of the workshop entirely: it dispatches, it
 so its own attention scales across however many tasks it hands off. The dispatched sub-agent-supervisor is
 where "never writes project code itself" actually applies — it commands the maker/checker/gate/hold/merge
 loop for its one task, but never builds.
+
+The model tier is chosen per dispatch at triage (`--tier`: `critical` / `normal` / `light`, default `normal`);
+maker and checker are both resolved through `bin/models.py` from `SM_MODELS_CONFIG` (flag > env > tier
+config), and the maker's ponytail level is `full` for loop rounds 1-2 and `ultra` from round 3.
 
 ## The loop
 
@@ -55,7 +59,7 @@ flowchart TD
     WT --> MK[Maker: implements]
     MK -. guarded by .-> GD[loop-guard.sh plus run-round.sh]
     MK -->|commit diff| PR[prune-output.sh: trim logs]
-    PR --> CH[launch-checker.sh: gpt-terra, edit-locked]
+    PR --> CH[launch-checker.sh: tier model, edit-locked]
     CH --> EV[/verdict envelope JSON/]
     EV --> VD{verdict.py}
     VD -->|fail| S3[Sub-supervisor: synthesize fix plan]
@@ -153,7 +157,9 @@ actually progresses — a same-process tracking aid local to its own run, distin
    its way past a real failure.
 
 4. **Check.** The diff is trimmed with `prune-output.sh` (model-free head/tail truncation), then
-   `launch-checker.sh` runs the cross-model, edit-locked checker with the verdict-envelope contract injected.
+   `launch-checker.sh` runs the cross-model, edit-locked checker with the verdict-envelope contract injected;
+   its model comes from `bin/models.py resolve --tier <tier> --role checker` (tier-aware, fail closed — no
+   hard-coded default).
    `launch-checker.sh` invokes `pi` with `--mode json` (after caller args, so caller's `--mode text` cannot override)
    and pipes the output through `checker-progress.py` to filter progress to stderr (live tool execution updates)
    while forwarding the final review text to stdout. The checker's final output must end with a machine-readable block:
@@ -796,6 +802,7 @@ dead, and it never auto-releases or auto-tears-down anything on its own.
 | `bin/new-worktree.sh` | isolated worktree per maker; marks it via `mark-maker.sh` |
 | `bin/run-round.sh` | timeout + idle watchdog + audit (used by planners + maker + checker) |
 | `bin/loop-guard.sh` | stuck-loop abort + round/spawn caps |
+| `bin/models.py` + `bin/models.example.json` | tier-aware maker/checker model resolution from `SM_MODELS_CONFIG` (no hard-coded defaults): `resolve` per role and tier (flag > `SM_*_MODEL` env > tier config), `ponytail-level` per loop round, `show` round disclosure line; R1 family-diversity and R2 frontier-checker rules, fail closed |
 | `bin/launch-checker.sh` + `bin/checker-envelope.md` | edit-locked cross-model checker + verdict contract; exports `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` so any claude-based checker session (harness or fallback) runs with Claude Code per-project auto-memory off — deterministic context every round, never per-cwd accumulated `MEMORY.md` state (pi-based checkers unaffected) |
 | `bin/checker-progress.py` | filter pi's --mode json output: progress to stderr, final text to stdout |
 | `bin/verdict.py` | deterministic pass/fail/error branching; with `--lenses` cross-checks lens coverage; enforces findings validation for `fail` verdicts (must have file:line or `[NOLOC]`); writes a `git-common-dir`-anchored `audit/lens-coverage.jsonl` ledger shared across every worktree of the repo (override via `SM_LENS_COVERAGE_LEDGER`) |
