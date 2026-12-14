@@ -32,6 +32,11 @@
                                                                         SHA; batch hold: T's entry has checked_sha
                                                                         == SHA AND T is in the answer's approved
                                                                         list). Otherwise exit 1, reason on stderr.
+                                                                        Optional --repo PATH, --base REF (default main), --branch NAME. With env SM_HOLD_DELTA_EQUIVALENCE=1, a hold
+                                                                        may also stand for a LATER tip T when the held sha H is an ancestor of T, every commit since H is a
+                                                                        clean merge of base or touches only audit/ or decisions.jsonl, and no file the task itself changed
+                                                                        differs between H and T (any uncertainty refuses); a delta acceptance appends ONE `hold_reused` line
+                                                                        to the decision ledger (the only write check-merge ever makes).
   hold.py selfcheck                                                 -> asserts the open-fold, SHA-binding, and
                                                                         provenance-token are correct
 
@@ -81,7 +86,7 @@ never silently dropped: whoever merges only merges the approved ones (see merge-
 a rejected task-id's claim stays open for rework, by construction, since this script never touches
 claim-ledger.py at all.
 """
-import json, sys, os, time, argparse, pathlib, hashlib, contextlib, io, tempfile, shutil, re
+import json, sys, os, time, argparse, pathlib, hashlib, contextlib, io, tempfile, shutil, re, subprocess
 try:
     import fcntl
 except ImportError:  # non-Unix (e.g. Windows) -> best-effort, no locking
@@ -114,7 +119,7 @@ def _recs():
             o = json.loads(line)
         except ValueError:
             _BAD += 1; continue
-        if isinstance(o, dict) and o.get("ev") in ("hold", "answer") and isinstance(o.get("id"), str):  # #5: id must be a hashable string
+        if isinstance(o, dict) and o.get("ev") in ("hold", "answer", "hold_reused") and isinstance(o.get("id"), str):  # #5: id must be a hashable string
             if o["ev"] == "answer":
                 # a valid answer is EITHER the original single-task shape ("a" present) OR a batch-hold
                 # answer ("approved"/"rejected" both present, as lists) -- an incomplete/mixed shape
@@ -301,6 +306,104 @@ def _merge_refusal(recs, hid, sha, task):
     if not sha or hold.get("sha") != sha:
         return f"hold {hid} is not bound to sha {sha}"
     return None
+
+
+# ---- delta-equivalence (opt-in via SM_HOLD_DELTA_EQUIVALENCE=1; default OFF) ----
+DELTA_ENV = "SM_HOLD_DELTA_EQUIVALENCE"
+
+
+def _delta_enabled():
+    return os.environ.get(DELTA_ENV) == "1"
+
+
+def _is_ledger_path(path):
+    return path == "decisions.jsonl" or path.startswith("audit/")
+
+
+def _git(repo, *args):
+    p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    return p.returncode, p.stdout
+
+
+def _delta_equivalent(repo, base, held, tip, branch=""):
+    """(True, info) when the hold bound to `held` may stand for `tip`: `held` is an ancestor of `tip`,
+    every commit added since `held` is either a clean merge of `base` or touches only ledger paths, and
+    no file the task itself changed differs between `held` and `tip`. Anything uncertain returns
+    (False, reason) -- fail closed."""
+    rc, out = _git(repo, "rev-parse", "--is-shallow-repository")
+    if rc != 0 or out.strip() != "false":
+        return False, "shallow or unknown clone: history incomplete"
+    shas = {}
+    for name, ref in (("held", held), ("tip", tip), ("base", base)):
+        rc, out = _git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}")
+        if rc != 0 or not out.strip():
+            return False, f"cannot resolve {name} {ref!r}"
+        shas[name] = out.strip()
+    if branch:
+        rc, out = _git(repo, "rev-parse", "--verify", "-q", branch + "^{commit}")
+        if rc != 0 or out.strip() != shas["tip"]:
+            return False, "branch tip moved"
+    if _git(repo, "merge-base", "--is-ancestor", shas["held"], shas["tip"])[0] != 0:
+        return False, "held sha is not an ancestor of the tip (rebased, reset or force-pushed)"
+    rc, out = _git(repo, "merge-base", "--all", shas["held"], shas["base"])
+    mbs = out.split()
+    if rc != 0 or len(mbs) != 1:
+        return False, "ambiguous merge-base"
+    rc, out = _git(repo, "diff", "--name-only", "-z", "--no-renames", mbs[0], shas["held"])
+    if rc != 0:
+        return False, "git diff failed"
+    task_files = {p for p in out.split("\0") if p and not _is_ledger_path(p)}
+    if not task_files:
+        return False, "no non-ledger task changes to approve"
+    rc, out = _git(repo, "diff", "--name-only", "-z", "--no-renames", shas["held"], shas["tip"])
+    if rc != 0:
+        return False, "git diff failed"
+    clash = sorted({p for p in out.split("\0") if p} & task_files)
+    if clash:
+        return False, f"task file {clash[0]} changed after the held sha"
+    rc, out = _git(repo, "rev-list", "--first-parent", "--parents", f"{shas['held']}..{shas['tip']}")
+    if rc != 0:
+        return False, "rev-list failed"
+    absorbed = []
+    for line in out.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        commit, parents = fields[0], fields[1:]
+        if len(parents) == 2:
+            p1, p2 = parents
+            if _git(repo, "merge-base", "--is-ancestor", p2, shas["base"])[0] != 0:
+                return False, f"merge {commit[:12]} brings in a commit that is not on {base}"
+            mrc, mout = _git(repo, "merge-tree", "--write-tree", p1, p2)
+            trc, tout = _git(repo, "rev-parse", commit + "^{tree}")
+            if mrc != 0 or trc != 0 or mout.split("\n")[0].strip() != tout.strip():
+                return False, f"merge {commit[:12]} is not a clean merge (conflict resolved by hand)"
+            absorbed.append(p2)
+        elif len(parents) == 1:
+            crc, cout = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", "-z", commit)
+            if crc != 0:
+                return False, f"diff-tree failed on {commit[:12]}"
+            for path in (x for x in cout.split("\0") if x):
+                if not _is_ledger_path(path):
+                    return False, f"commit {commit[:12]} changes non-ledger path {path}, not a base merge"
+        else:
+            return False, "unsupported commit shape"
+    return True, {"files": len(task_files), "absorbed": absorbed, "base": shas["base"]}
+
+
+def _held_sha(recs, hid, task):
+    """The sha an ANSWERED, APPROVED hold binds for `task`: its own sha, or the batch entry's checked_sha
+    when `task` is in the answer's approved list. Empty string when none of that holds."""
+    hold = next((r for r in recs if r["ev"] == "hold" and r["id"] == hid), None)
+    ans = next((r for r in recs if r["ev"] == "answer" and r["id"] == hid), None)
+    if hold is None or ans is None:
+        return ""
+    if hold.get("batch") is not None:
+        entry = next((e for e in hold["batch"] if e.get("task_id") == task), None)
+        if entry is None or task not in (ans.get("approved") or []):
+            return ""
+        return entry.get("checked_sha") or ""
+    return hold.get("sha") or ""
 
 
 def _run(argv):
@@ -655,7 +758,7 @@ def main(argv):
     sub = p.add_subparsers(dest="cmd", required=True)
     h = sub.add_parser("hold"); h.add_argument("--task", required=True); h.add_argument("--q", required=True); h.add_argument("--opts", default=""); h.add_argument("--sha", default=""); h.add_argument("--entries-file", default="")
     a = sub.add_parser("answer"); a.add_argument("id"); a.add_argument("--token", default=None); a.add_argument("--a", default=None); a.add_argument("--sha", default=""); a.add_argument("--approve", default=None); a.add_argument("--reject", default=None)
-    c = sub.add_parser("check-merge"); c.add_argument("--id", required=True); c.add_argument("--sha", required=True); c.add_argument("--task", required=True)
+    c = sub.add_parser("check-merge"); c.add_argument("--id", required=True); c.add_argument("--sha", required=True); c.add_argument("--task", required=True); c.add_argument("--repo", default="."); c.add_argument("--base", default="main"); c.add_argument("--branch", default="")
     sub.add_parser("open"); sub.add_parser("next"); sub.add_parser("selfcheck")
     args = p.parse_args(argv)
 
@@ -816,9 +919,24 @@ def main(argv):
                   f"decision, not a self-answered hold (see audit/decision/ via bin/audit-log.py search "
                   f"for past incidents of that).")
     elif args.cmd == "check-merge":
-        why = _merge_refusal(_recs(), args.id, args.sha, args.task)
-        if why:
+        recs = _recs()
+        why = _merge_refusal(recs, args.id, args.sha, args.task)
+        if not why:
+            return
+        held = _held_sha(recs, args.id, args.task)
+        if not (_delta_enabled() and held and held != args.sha):
             sys.exit(f"check-merge refused: {why}")
+        ok, info = _delta_equivalent(args.repo, args.base, held, args.sha, args.branch)
+        if not ok:
+            sys.exit(f"check-merge refused: {why}; delta-equivalence refused: {info}")
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+        with _ledger_lock():
+            _append({"ev": "hold_reused", "id": args.id, "ts": ts, "task": args.task, "from_sha": held,
+                     "to_sha": args.sha, "base": args.base, "files_compared": info["files"],
+                     "absorbed_base": info["absorbed"]})
+        print(f"check-merge: hold {args.id} reused for sha {args.sha} (held at {held}): "
+              f"{info['files']} task file(s) compared; absorbed base commit(s): "
+              f"{', '.join(x[:12] for x in info['absorbed']) or 'none'}", file=sys.stderr)
     elif args.cmd == "open":
         rows = open_decisions()
         if not rows and _BAD == 0:

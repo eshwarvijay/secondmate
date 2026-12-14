@@ -66,12 +66,18 @@
 # affects the clean check) and --preflight-only (stays read-only, no gh). Needs gh on PATH + authenticated and an origin on
 # github.com (HOST must be exactly github.com in https/ssh/scp-like form; no bypass hook), else exit 2 before ANY side effect. The lock is held for the WHOLE PR lifecycle (serializes PR merges: two PRs
 # appending to the same append-only ledger jsonl would conflict textually) -- waiters should raise --wait-timeout.
-#   After the lock: bin/hold.py check-merge (answered hold bound to the exact --checked-sha, else HOLD_MISMATCH exit 1), the
-#   early audit commit, verify-gate, BRANCH_MISMATCH / MERGE_HEAD / dirty checks -- all as in direct mode. Then: only
-#   ledger-only audit commits may be local-only on the base (else exit 2) -> adopt/refuse an existing sm-pr/<task> PR ->
-#   build P = local base + `git merge --no-ff <checked-sha>` in a THROWAWAY detached worktree (removed on every exit path;
-#   the primary checkout and its dirty ledgers are never touched, and after GitHub merges P with a merge commit the primary
-#   fast-forwards to it) -> plain push of P to NEW branch sm-pr/<task> -> gh pr create (argv + --body-file only) -> read-only
+#   After the lock: bin/hold.py check-merge (answered hold bound to the exact --checked-sha, else HOLD_MISMATCH exit 1; with
+#   SM_HOLD_DELTA_EQUIVALENCE=1 a delta-equivalent tip is accepted -- see hold.py; PR mode passes --repo/--base/--branch to
+#   check-merge), the early audit commit, verify-gate, BRANCH_MISMATCH / MERGE_HEAD / dirty checks -- all as in direct mode.
+#   Then: only ledger-only audit commits (any subject starting with 'audit: ledgers', still single-parent, tolerated paths
+#   only) may be local-only on the base (else exit 2) -> adopt/refuse an existing sm-pr/<task> PR -> build P in a THROWAWAY
+#   detached worktree based on origin/<base> (never the primary checkout): local ledger-only commits on <base> are carried in
+#   first (a plain fast-forward when local is merely ahead, a merge when both sides have commits; a conflict is resolved only
+#   for pure-append ledgers (metrics, merge-ledger, lens-coverage, decisions.jsonl) by keeping origin's lines then the local
+#   appended lines; any other conflict refuses with DIVERGED, MERGE_CONFLICT, exit 3, nothing pushed), then `git merge --no-ff
+#   <checked-sha>` (removed on every exit path; the primary checkout and its dirty ledgers are never touched, and after
+#   GitHub merges P with a merge commit the primary fast-forwards to it) -> plain push of P to NEW branch sm-pr/<task> ->
+#   gh pr create (argv + --body-file only) -> read-only
 #   protection / merge-method check -> bounded wait for REQUIRED checks -> `gh pr merge N --merge --match-head-commit P`
 #   (never --admin/--auto/--delete-branch; reviews and protection are never bypassed) -> delete the remote branch, fetch,
 #   `merge --ff-only origin/<base>` (a refusal only prints a NOTE with the manual command; nothing is reset/stashed) ->
@@ -405,12 +411,16 @@ _pr_precheck() {   # before the lock / any side effect: exit 2 on anything unusa
     || { echo "ERROR: --via-pr needs an 'origin' remote on github.com (https://[user@]github.com[:port]/o/r, ssh://[user@]github.com[:port]/o/r or [user@]github.com:o/r) -- nothing was touched." >&2; exit 2; }
 }
 
-_pr_check_hold() {   # read-only: answered hold bound to the exact checked sha
+_pr_check_hold() {   # read-only: answered hold bound to the exact checked sha (or a delta-equivalent tip, see hold.py)
+  local rc=0 hargs
+  hargs=(check-merge --id "$hold_id" --sha "$checked_sha" --task "${branch#sm/}" --repo "$repo" --base "$base" --branch "$branch")
   if [ -n "${SM_HOLD_LEDGER:-}" ]; then
-    python3 "$SCRIPT_DIR/hold.py" check-merge --id "$hold_id" --sha "$checked_sha" --task "${branch#sm/}" 2>"$PR_TMP/err" >/dev/null
+    python3 "$SCRIPT_DIR/hold.py" "${hargs[@]}" 2>"$PR_TMP/err" >/dev/null || rc=$?
   else
-    ( cd "$repo" && python3 "$SCRIPT_DIR/hold.py" check-merge --id "$hold_id" --sha "$checked_sha" --task "${branch#sm/}" ) 2>"$PR_TMP/err" >/dev/null
+    ( cd "$repo" && python3 "$SCRIPT_DIR/hold.py" "${hargs[@]}" ) 2>"$PR_TMP/err" >/dev/null || rc=$?
   fi
+  if [ "$rc" -eq 0 ] && [ -s "$PR_TMP/err" ]; then sed -n '1p' "$PR_TMP/err" | cut -c1-400 | sed 's/^/NOTE: /' >&2; fi
+  return "$rc"
 }
 
 # After GitHub merged: sync the primary WITHOUT touching its dirty ledger files (never reset/checkout/stash).
@@ -446,7 +456,7 @@ _pr_cycle() {
   for c in $(git -C "$repo" rev-list "refs/remotes/origin/$base..refs/heads/$base"); do
     subj="$(git -C "$repo" log -1 --format=%s "$c")"
     case "$subj" in
-      "audit: ledgers right before "*|"audit: ledgers after "*) ;;
+      "audit: ledgers"*) ;;
       *) bad="$bad ${c:0:12}"; bad_n=$((bad_n+1)); continue;;
     esac
     if [ "$(git -C "$repo" rev-list --parents -n1 "$c" | wc -w | tr -d ' ')" != 2 ] \
@@ -458,6 +468,14 @@ _pr_cycle() {
   if [ "$bad_n" -gt 0 ]; then
     echo "ERROR: local '$base' in $repo has $bad_n unpushed commit(s) that are not ledger-only audit commits (${bad# }) -- in PR mode they would ride into the PR unreviewed. Push them, or move them to a task branch, first. Nothing was pushed or opened." >&2
     return 2
+  fi
+
+  # Behind origin/<base> with no unpushed ledger commits: fast-forward the primary (never reset). Ahead with ledger-only
+  # commits: they are carried into the PR in step 3 instead. A refused fast-forward only prints a NOTE.
+  origin_only_n="$(git -C "$repo" rev-list --count "refs/heads/$base..refs/remotes/origin/$base" 2>/dev/null || echo 0)"
+  if [ "$audit_n" -eq 0 ] && [ "${origin_only_n:-0}" -gt 0 ]; then
+    git -C "$repo" merge --ff-only "refs/remotes/origin/$base" >/dev/null 2>"$PR_TMP/err" \
+      || echo "NOTE: local '$base' in $repo could not be fast-forwarded to origin/$base (a dirty file in the way?); the PR is built on origin/$base instead. Nothing was discarded." >&2
   fi
 
   # 2. idempotency: adopt an existing open PR (only if it is exactly this task's work), or refuse
@@ -507,12 +525,49 @@ _pr_cycle() {
       PR_REASON=PR_MERGE_REFUSED; return 12
     fi
 
-    # 3. build P in a THROWAWAY detached worktree: the primary checkout (and its dirty ledgers) is never touched
-    if [ "$kind" = task ]; then
-      PR_WT="$PR_TMP/wt"
-      if ! git -C "$repo" worktree add -q --detach "$PR_WT" "refs/heads/$base" >/dev/null 2>"$PR_TMP/err"; then
-        PR_WT=""; echo "ERROR: could not create the throwaway worktree:" >&2; _pr_err_line >&2; return 2
+    # 3. build P in a THROWAWAY detached worktree based on origin/<base> (never the primary checkout, never a rewrite of
+    #    local history): local ledger-only commits, if any, are carried in by a merge (a plain fast-forward when local is
+    #    merely ahead); the task merge then goes on top. Ledger commits that cannot be carried cleanly are refused
+    #    (MERGE_CONFLICT, nothing pushed). Pure-append ledgers may be carried with -X union (both sides appended lines).
+    PR_WT="$PR_TMP/wt"
+    if ! git -C "$repo" worktree add -q --detach "$PR_WT" "refs/remotes/origin/$base" >/dev/null 2>"$PR_TMP/err"; then
+      PR_WT=""; echo "ERROR: could not create the throwaway worktree:" >&2; _pr_err_line >&2; return 2
+    fi
+    if [ "$audit_n" -gt 0 ]; then
+      carry_msg="audit: carry local ledger commits of $base onto origin/$base"
+      carry_out="$(git -C "$PR_WT" merge --ff --no-edit -m "$carry_msg" "refs/heads/$base" 2>&1)"; carry_rc=$?
+      if [ "$carry_rc" -ne 0 ]; then
+        conflicts="$(git -C "$PR_WT" diff --name-only --diff-filter=U 2>/dev/null)"
+        # Only pure-append ledgers may be resolved here: both sides appended lines to the same base, so origin's lines
+        # followed by the local appended lines is exact (nothing is dropped). Any other conflicting path is refused.
+        if [ -n "$conflicts" ] && ! printf '%s\n' "$conflicts" | grep -vxF -e audit/metrics.jsonl -e audit/merge-ledger.jsonl -e audit/lens-coverage.jsonl -e decisions.jsonl >/dev/null; then
+          python3 - "$PR_WT" $conflicts >"$PR_TMP/carry_err" 2>&1 <<'LEDGER_CARRY_PY' && git -C "$PR_WT" commit -q --no-edit -m "$carry_msg" && carry_rc=0
+import subprocess, sys
+wt, files = sys.argv[1], sys.argv[2:]
+def git(*args, **kw):
+    return subprocess.run(["git", "-C", wt, *args], **kw)
+for f in files:
+    stage = {n: git("show", ":%d:%s" % (n, f), capture_output=True).stdout for n in (1, 2, 3)}
+    base, ours, theirs = stage[1], stage[2], stage[3]
+    if not (ours.startswith(base) and theirs.startswith(base)):
+        sys.exit("%s: not a pure append on both sides" % f)
+    with open(wt + "/" + f, "wb") as out:
+        out.write(ours + theirs[len(base):])
+    if git("add", "--", f).returncode != 0:
+        sys.exit("%s: git add failed" % f)
+LEDGER_CARRY_PY
+          carry_out="$(cat "$PR_TMP/carry_err" 2>/dev/null)"
+        fi
+        [ "$carry_rc" -eq 0 ] || git -C "$PR_WT" merge --abort >/dev/null 2>&1 || true
       fi
+      if [ "$carry_rc" -ne 0 ]; then
+        _pr_drop_wt
+        echo "DIVERGED: local '$base' in $repo has $audit_n ledger-only commit(s) that cannot be carried onto origin/$base cleanly (conflicting: $(printf '%s' "$conflicts" | tr '\n' ' ')). Nothing was pushed or opened. Reconcile the ledger files by hand, then re-run." >&2
+        printf '%s\n' "$carry_out" | sed -n '1,4p' | cut -c1-300 >&2
+        PR_REASON=MERGE_CONFLICT; return 3
+      fi
+    fi
+    if [ "$kind" = task ]; then
       merge_output="$(git -C "$PR_WT" merge --no-ff "$msha" -m "$message" 2>&1)"; merge_rc=$?
       if [ "$merge_rc" -ne 0 ]; then
         unmerged="$(git -C "$PR_WT" ls-files -u 2>/dev/null)"
@@ -526,11 +581,9 @@ _pr_cycle() {
         printf '%s\n' "$merge_output" >&2
         return 3
       fi
-      P="$(git -C "$PR_WT" rev-parse HEAD)"
-      _pr_drop_wt
-    else
-      P="$(git -C "$repo" rev-parse "refs/heads/$base")"
     fi
+    P="$(git -C "$PR_WT" rev-parse HEAD)"
+    _pr_drop_wt
 
     # 4. plain (never force) push of P to a NEW branch, then open the PR
     if ! LC_ALL=C git -C "$repo" push origin "$P:refs/heads/$rb" >"$PR_TMP/out" 2>&1; then

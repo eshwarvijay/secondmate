@@ -4,13 +4,16 @@
 #   1. base checker discipline (checker-prompt.md)   2. optional role lens(es)   3. verdict envelope
 #   4. your per-task addendum (the standing spec)     5. the LIVE layer for THIS round (auto-fresh, can't go stale)
 # The LIVE layer auto-gathers `git diff <base>..HEAD` (pruned) + a prior-round verdict file, plus your focus note.
-#   launch-checker.sh --addendum-text "..." [--lens redteam,qa] [--diff-base REF [--repo DIR]] [--live-text "..."] [--model M] [--thinking L] -- [extra args]
-# Env: SM_CHECKER_HARNESS(pi) SM_CHECKER_PROVIDER(amazon-bedrock) SM_CHECKER_MODEL(profile ARN)
-#      SM_CHECKER_TERRA_MODEL / SM_CHECKER_SOL_MODEL / SM_CHECKER_LUNA_MODEL override the Bedrock
-#      application-inference-profile ARNs used by the default and --model terra|sol|luna shortcuts.
-#      SM_CHECKER_THINKING(high) SM_CHECKER_PROMPT(<plugin>/bin/checker-prompt.md)
+#   launch-checker.sh --addendum-text "..." [--lens redteam,qa] [--diff-base REF [--repo DIR]] [--live-text "..."]
+#                              [--tier T] [--model M] [--maker-model M] [--allow-light-checker --reason TEXT] [--thinking L] -- [extra args]
+# Env: SM_CHECKER_HARNESS(pi) SM_CHECKER_PROVIDER(amazon-bedrock) SM_CHECKER_THINKING(high)
+#      SM_CHECKER_PROMPT(<plugin>/bin/checker-prompt.md)
 #      SM_LAST_VERDICT (default $SM_LOOP_STATE/last-verdict.md) -- prior round's checker output, auto-injected if present
 #      SM_CHECKER_DRYRUN=1 -- print the assembled harness command instead of running it (inspection / --selfcheck)
+# Checker model is resolved by bin/models.py (tier-aware): --tier {critical|normal|light} (default normal),
+#      --model VALUE (config KEY, profile ARN or raw id), --maker-model VALUE, --allow-light-checker --reason TEXT,
+#      env SM_CHECKER_MODEL, env SM_MODELS_CONFIG (default ~/.config/secondmate/models.json; see
+#      bin/models.example.json). The account inference-profile ARNs live only in that config file.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -34,15 +37,31 @@ if [ "${1:-}" = "--selfcheck" ]; then
   echo "$out" | grep -aq 'focus verify boundary'      || { echo "FAIL: focus note not injected"; fails=1; }
   echo "$out" | grep -aq 'THIS review round'          || { echo "FAIL: live header missing"; fails=1; }
   rm -rf "$t"
-  # Bedrock account access is constrained to application inference profiles: bare/global model IDs
-  # are explicitly denied. Check the default and every shortcut resolve to the intended configurable ARN.
-  out="$(SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec -- -p q 2>&1)" || { echo "FAIL: dryrun errored for model check"; fails=1; }
-  echo "$out" | grep -q 'application-inference-profile/ix4wy5mwpdbw' || { echo "FAIL: default Terra profile ARN missing"; fails=1; }
-  for _pair in 'terra:ix4wy5mwpdbw' 'sol:kjh30pazebx9' 'luna:q2fductrhi5w'; do
-    _shortcut="${_pair%%:*}"; _suffix="${_pair#*:}"
-    out="$(SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec --model "$_shortcut" -- -p q 2>&1)" || { echo "FAIL: dryrun errored for $_shortcut shortcut"; fails=1; }
-    echo "$out" | grep -q "application-inference-profile/$_suffix" || { echo "FAIL: $_shortcut profile ARN missing"; fails=1; }
-  done
+  # Tier-aware model resolution (bin/models.py): with a temp config in charge, the default tier, an
+  # explicit tier, and an explicit --model KEY must each land the intended profile ARN in the command.
+  _mc="$(mktemp -d)"
+  cat > "$_mc/models.json" <<'EOF'
+{ "version": 1,
+  "models": {
+    "sf-frontier": {"profile": "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/selfcheck-sf-frontier", "family": "anthropic", "class": "frontier"},
+    "so-open":     {"profile": "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/selfcheck-so-open",     "family": "qwen",      "class": "open"},
+    "sl-light":    {"profile": "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/selfcheck-sl-light",    "family": "anthropic", "class": "light"},
+    "sm-maker":    {"profile": "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/selfcheck-sm-maker",    "family": "zai",       "class": "open"}
+  },
+  "tiers": {
+    "critical": {"maker": "sm-maker", "checker": "sf-frontier"},
+    "normal":   {"maker": "sm-maker", "checker": "so-open"},
+    "light":    {"maker": "sm-maker", "checker": "sl-light"}
+  }
+}
+EOF
+  out="$(SM_MODELS_CONFIG="$_mc/models.json" SM_CHECKER_MODEL= SM_MAKER_MODEL= SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec -- -p q 2>&1)" || { echo "FAIL: dryrun errored for default tier"; fails=1; }
+  echo "$out" | grep -q 'application-inference-profile/selfcheck-so-open' || { echo "FAIL: default tier (normal) checker ARN missing"; fails=1; }
+  out="$(SM_MODELS_CONFIG="$_mc/models.json" SM_CHECKER_MODEL= SM_MAKER_MODEL= SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec --tier critical -- -p q 2>&1)" || { echo "FAIL: dryrun errored for --tier critical"; fails=1; }
+  echo "$out" | grep -q 'application-inference-profile/selfcheck-sf-frontier' || { echo "FAIL: --tier critical checker ARN missing"; fails=1; }
+  out="$(SM_MODELS_CONFIG="$_mc/models.json" SM_CHECKER_MODEL= SM_MAKER_MODEL= SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec --model sl-light -- -p q 2>&1)" || { echo "FAIL: dryrun errored for --model sl-light"; fails=1; }
+  echo "$out" | grep -q 'application-inference-profile/selfcheck-sl-light' || { echo "FAIL: --model sl-light checker ARN missing"; fails=1; }
+  rm -rf "$_mc"
   # Verify --mode json is included (required for progress filter) and checker-progress.py is used
   out="$(SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec -- -p q 2>&1)" || { echo "FAIL: dryrun errored for mode check"; fails=1; }
   # args are printed one per line, so --mode and json are on separate lines
@@ -77,17 +96,11 @@ fi
 
 harness="${SM_CHECKER_HARNESS:-pi}"
 provider="${SM_CHECKER_PROVIDER:-amazon-bedrock}"
-# This account's bedrock-access-guard policy allows only these application inference profiles;
-# it explicitly denies foundation-model and global inference-profile IDs. Keep each deployment
-# configurable because these ARNs are account- and region-specific.
-terra_model="${SM_CHECKER_TERRA_MODEL:-arn:aws:bedrock:us-east-1:164980860022:application-inference-profile/ix4wy5mwpdbw}"  # gpt-5.6-terra
-sol_model="${SM_CHECKER_SOL_MODEL:-arn:aws:bedrock:us-east-1:164980860022:application-inference-profile/kjh30pazebx9}"      # gpt-6.1-sol
-luna_model="${SM_CHECKER_LUNA_MODEL:-arn:aws:bedrock:us-east-1:164980860022:application-inference-profile/q2fductrhi5w}"    # gpt-6-luna
-model="${SM_CHECKER_MODEL:-$terra_model}"
 thinking="${SM_CHECKER_THINKING:-high}"
 base_prompt="${SM_CHECKER_PROMPT:-$SCRIPT_DIR/checker-prompt.md}"
 addendum_file="" addendum_text=""; lenses=()
 diff_base="" repo_dir="" live_text="" live_file=""
+tier="normal" model_flag="" maker_flag="" allow_light=0 reason="" allow_override=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --addendum) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; addendum_file="$2"; shift 2;;
@@ -97,12 +110,54 @@ while [ $# -gt 0 ]; do
     --repo) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; repo_dir="$2"; shift 2;;
     --live-text) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; live_text="$2"; shift 2;;
     --live-file) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; live_file="$2"; shift 2;;
-    --model) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; case "$2" in terra) model="$terra_model";; sol) model="$sol_model";; luna) model="$luna_model";; *) model="$2";; esac; shift 2;;
+    --model) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; model_flag="$2"; shift 2;;
+    --tier) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; tier="$2"; shift 2;;
+    --maker-model) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; maker_flag="$2"; shift 2;;
+    --allow-light-checker) allow_light=1; shift;;
+    --reason) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; reason="$2"; shift 2;;
     --thinking) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; thinking="$2"; shift 2;;
+    --allow-model-override) allow_override=1; shift;;
     --) shift; break;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
+
+# Passthrough guard: pi's own --model/--provider given after `--` would silently override the tier-resolved checker
+# (the last flag wins), so they are refused unless --allow-model-override --reason TEXT is given (then logged).
+_flagged=""
+for _pa in "$@"; do
+  case "$_pa" in
+    --model|--model=*|--provider|--provider=*) _flagged="$_flagged $_pa";;
+  esac
+done
+if [ -n "$_flagged" ]; then
+  if [ "$allow_override" != 1 ]; then
+    echo "refused: pass-through arg(s)$_flagged after -- would override the tier-resolved checker model. Select the model with --tier/--model before --, or pass --allow-model-override --reason TEXT (logged)." >&2
+    exit 2
+  fi
+  [ -n "$reason" ] || { echo "--allow-model-override requires --reason TEXT" >&2; exit 2; }
+  _ov_log="${SM_MODEL_OVERRIDE_LOG:-${SM_LOOP_STATE:-.secondmate}/model-overrides.jsonl}"
+  mkdir -p "$(dirname "$_ov_log")" 2>/dev/null || true
+  python3 - "$_ov_log" "$tier" "$reason" "$_flagged" <<'PYEOF' || { echo "could not write the model override log: $_ov_log" >&2; exit 2; }
+import datetime, json, sys
+path, tier, reason, flagged = sys.argv[1:5]
+rec = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+       "event": "passthrough-model-override", "tier": tier, "reason": reason, "args": flagged.split()}
+with open(path, "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec) + "\n")
+PYEOF
+  echo "warning: passthrough model override ($_flagged ) reason=$reason; logged to $_ov_log" >&2
+fi
+
+# Resolve the checker model through bin/models.py (tier-aware, fail closed): flag > SM_CHECKER_MODEL env >
+# config-tier precedence lives THERE, not here, and unknown --tier values are refused by models.py itself.
+# A refusal (exit 2) must stop the launch even in dry-run; models.py's stderr passes straight through.
+res_args=(resolve --tier "$tier" --role checker)
+[ -n "$model_flag" ] && res_args+=(--model "$model_flag")
+[ -n "$maker_flag" ] && res_args+=(--maker-model "$maker_flag")
+[ "$allow_light" = 1 ] && res_args+=(--allow-light-checker)
+[ -n "$reason" ] && res_args+=(--reason "$reason")
+model="$(python3 "$SCRIPT_DIR/models.py" "${res_args[@]}")" || exit 2
 
 [ -f "$base_prompt" ] || { echo "missing base checker discipline: $base_prompt (set SM_CHECKER_PROMPT)" >&2; exit 1; }
 addendum=""

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "models": {
+    "gpt-6.1-sol":     {"profile": "arn:aws:bedrock:REGION:ACCOUNT_ID:application-inference-profile/REPLACE-gpt-6.1-sol", "family": "openai", "class": "frontier"},
+    "sonnet-5.5":      {"profile": "arn:aws:bedrock:REGION:ACCOUNT_ID:application-inference-profile/REPLACE-sonnet-5.5", "family": "anthropic", "class": "frontier"},
+    "glm-5.3":         {"profile": "arn:aws:bedrock:REGION:ACCOUNT_ID:application-inference-profile/REPLACE-glm-5.3", "family": "zai", "class": "open"},
+    "qwen3-coder-next": {"profile": "arn:aws:bedrock:REGION:ACCOUNT_ID:application-inference-profile/REPLACE-qwen3-coder-next", "family": "qwen", "class": "open"},
+    "haiku-5.5":       {"profile": "arn:aws:bedrock:REGION:ACCOUNT_ID:application-inference-profile/REPLACE-haiku-5.5", "family": "anthropic", "class": "light"},
+    "ergo":            {"profile": "arn:aws:bedrock:REGION:ACCOUNT_ID:application-inference-profile/REPLACE-ergo", "family": "ergo", "class": "light"}
+  },
+  "tiers": {
+    "critical": {"maker": "glm-5.3", "checker": "sonnet-5.5"},
+    "normal":   {"maker": "glm-5.3", "checker": "qwen3-coder-next"},
+    "light":    {"maker": "glm-5.3", "checker": "haiku-5.5"}
+  }
+}

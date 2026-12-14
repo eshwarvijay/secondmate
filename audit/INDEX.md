@@ -9,10 +9,8 @@ entries per type -- it is NOT the full history. Look up older entries with:
   bin/audit-log.py show --type flow|decision --task <task-id>
   plain grep -r / ls over audit/flow/ and audit/decision/
 
-## Recent flow (orchestration mechanics) entries (15 of 66 total)
+## Recent flow (orchestration mechanics) entries (15 of 68 total)
 
-- 2026-10-08 — adhd-skip-marker: aborted after 5 non-converging real-bug checker fails (`audit/flow/2026-10-08--adhd-skip-marker.md`)
-- 2026-10-08 — budget-aware-checkpoints: 9-round checkpoint-hardening task + fork-collision process incident (`audit/flow/2026-10-08--budget-aware-checkpoints.md`)
 - 2026-10-08 — session-banner-todo-mention: close the deferred follow-up from 2026-10-02 by mentioning task-tracking-checklist seedi... (`audit/flow/2026-10-08--session-banner-todo-mention.md`)
 - 2026-10-08 — wire-budget-aware-sop: SKILL.md checkpoint cost/self-estimate flags + pane-reaper watchdog wiring (`audit/flow/2026-10-08--wire-budget-aware-sop.md`)
 - 2026-10-09 — Wire nested-context-file discovery into 4 pi-maker launch sites in SKILL.md (`audit/flow/2026-10-09--pi-nested-context-files.md`)
@@ -26,11 +24,11 @@ entries per type -- it is NOT the full history. Look up older entries with:
 - 2026-10-22 — bridge-register-taskworkflow: new submit-task CLI subcommand to actually submit TaskWorkflow via StartTask (`audit/flow/2026-10-22--bridge-register-taskworkflow.md`)
 - 2026-10-22 — run-task-temporal.sh: new whole-task TaskWorkflow validate-and-refuse CLI, 10 rounds (1 build + 9 fix), unanimous pla... (`audit/flow/2026-10-22--run-round-temporal-wiring.md`)
 - 2026-10-23 — drift-report-skill: new skill checks README/ARCHITECTURE.md against bin/ for drift, adapted from egm-drift-report (`audit/flow/2026-10-23--drift-report-skill.md`)
+- 2026-12-11 — merge-sequencer PR mode (increment 2) (`audit/flow/2026-12-11--ledger-concurrency-pr.md`)
+- 2026-12-11 — ledger locking and merge-sequencer ledger-only dirt (increment 1) (`audit/flow/2026-12-11--ledger-concurrency.md`)
 
-## Recent decision (choices, findings, escalations) entries (15 of 64 total)
+## Recent decision (choices, findings, escalations) entries (15 of 66 total)
 
-- 2026-10-08 — Abort + full teardown chosen over preserving the branch for inspection (`audit/decision/2026-10-08--adhd-skip-marker.md`)
-- 2026-10-08 — Ship additive-only budget fields + detection-only pane reaper; decline learned predictor/auto-kill; stop whack-a-mole... (`audit/decision/2026-10-08--budget-aware-checkpoints.md`)
 - 2026-10-08 — Insert a new "0." banner item (not a trailing bullet), closed by two checker-driven precision fixes; three process re... (`audit/decision/2026-10-08--session-banner-todo-mention.md`)
 - 2026-10-08 — wire-budget-aware-sop: substring-collision bug caught+fixed round 1->2; hold answer independently re-verified (`audit/decision/2026-10-08--wire-budget-aware-sop.md`)
 - 2026-10-09 — pi-nested-context-files: set-u-safe splice + -type f fixes; two integration escalations resolved by human/dispatcher (`audit/decision/2026-10-09--pi-nested-context-files.md`)
@@ -44,3 +42,5 @@ entries per type -- it is NOT the full history. Look up older entries with:
 - 2026-10-22 — submit-task subcommand design + scoped-down coverage ruling, checker-corroborated; 2 process gaps surfaced (claim/hol... (`audit/decision/2026-10-22--bridge-register-taskworkflow.md`)
 - 2026-10-22 — New separate script + unconditional real-path refusal (bridge CLI gap confirmed structural); 3 recurring point-fix-vs... (`audit/decision/2026-10-22--run-round-temporal-wiring.md`)
 - 2026-10-23 — drift-report-skill: scoped to 1-of-7 EGM skills; honest stale-brief correction accepted; teardown owner-flag fix (`audit/decision/2026-10-23--drift-report-skill.md`)
+- 2026-12-11 — PR mode decisions (`audit/decision/2026-12-11--ledger-concurrency-pr.md`)
+- 2026-12-11 — ledger locking and ledger-only dirt decisions (`audit/decision/2026-12-11--ledger-concurrency.md`)
