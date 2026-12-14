@@ -112,10 +112,16 @@ This is the spec the maker receives.
   After step 2 Spawn creates `<wt>`, start the Claude maker directly on the root_pane from `herdr worktree create`:
   ```bash
   herdr agent start sm-<task-id> --kind claude --pane <root_pane_id> -- --permission-mode auto || { echo "herdr agent start failed — abort" >&2; exit 1; }
-  herdr agent prompt sm-<task-id> "Implement: <goal>. You are the maker — write the code, run tests, commit to this worktree, then reply DONE. Do NOT invoke /loop-task or secondmate; the supervisor owns the checker loop. Operate under ponytail for this task — if it is not already active this session, invoke the ponytail skill via the Skill tool before writing any code. <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<goal>\">" --wait --timeout 600000
+  herdr agent prompt sm-<task-id> "Implement: <goal>. You are the maker — write the code, run tests, commit to this worktree, then reply DONE. Do NOT invoke /loop-task or secondmate; the supervisor owns the checker loop. Operate under ponytail $ponytail_level for this task — if it is not already active this session, invoke the ponytail skill via the Skill tool before writing any code. <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<goal>\">" --wait --timeout 600000
   ```
   The root_pane comes from `.result.root_pane.pane_id` of the `herdr worktree create` call. No split needed since the root_pane's cwd is already the worktree. Guard on the agent name before prompting — if the agent fails to start, abort rather than routing to a stale agent. Same `<task-id>` slug as the worktree branch. Give the goal + key constraints; Claude's own reasoning resolves the how — do not pre-specify steps that the maker's thinking can figure out.
 - **Simple** (well-specified, pure code, no external deps) → pi maker via herdr (when `HERDR_ENV=1`):
+  ```bash
+  tier="${tier:-normal}"                       # chosen by triage: critical | normal | light
+  maker_model="$(${CLAUDE_PLUGIN_ROOT}/bin/models.py resolve --tier "$tier" --role maker)" || exit 2
+  ponytail_level="$(${CLAUDE_PLUGIN_ROOT}/bin/models.py ponytail-level --round "$round")" || exit 2
+  ```
+  Resolve these fresh at each launch; `round` is the loop round number, 1 for the first maker run and +1 for each fix round.
   ```bash
   # Prerequisite: step 2 must have called mark-maker.sh after herdr worktree create (see step 2 for the full sequence)
   # agent name is TASK-SCOPED (sm-pi-<task-id>) — never a shared global name
@@ -123,7 +129,7 @@ This is the spec the maker receives.
   # (with <wt> = this worktree's path, fresh at every launch); their set -u-safe splices go into the pi
   # argv below (empty array = zero words)
   herdr agent start sm-pi-<task-id> --kind pi --pane <root_pane_id> \
-    -- --provider amazon-bedrock --model global.zai.glm-5.3 --thinking max --extension "${CLAUDE_PLUGIN_ROOT}/bin/scope-guard-extension.ts" "${nested_ctx_args[@]+"${nested_ctx_args[@]}"}" "${ponytail_args[@]+"${ponytail_args[@]}"}"
+    -- --provider amazon-bedrock --model "$maker_model" --thinking max --extension "${CLAUDE_PLUGIN_ROOT}/bin/scope-guard-extension.ts" "${nested_ctx_args[@]+"${nested_ctx_args[@]}"}" "${ponytail_args[@]+"${ponytail_args[@]}"}"
   herdr agent prompt sm-pi-<task-id> "<plan> <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<plan>\">" --wait --timeout 600000
   ```
   `<root_pane_id>` comes from `.result.root_pane.pane_id` of the `herdr worktree create` call (step 2), and the
@@ -135,7 +141,7 @@ This is the spec the maker receives.
   Use `--thinking max` (not `off`) — GLM's reasoning catches edge cases (null guards, trap safety,
   portability) that pure token prediction misses. Max is the ceiling for the pi maker — there is no higher
   tier to escalate to. Why max: multiple real `pi --thinking max`/`medium`/`high` invocations against this
-  exact amazon-bedrock / global.zai.glm-5.3 host empirically confirmed that max never behaves worse than
+  exact amazon-bedrock host running the GLM maker profile resolved by models.py empirically confirmed that max never behaves worse than
   medium or high (no errors, no degenerate output), and per every hosts-catalog entry max is the real
   reasoning ceiling for the whole GLM-5.3 model family. The tradeoff: max burns roughly 2-5x the reasoning
   tokens and wall-clock time per maker round vs medium. A supervisor may deliberately pick a lower level
@@ -148,7 +154,7 @@ This is the spec the maker receives.
   context-file args" and "Ponytail context arg" blocks with `<wt>` = this worktree's path, fresh at
   every launch; their set -u-safe splices go into the pi argv below — an empty array splices to zero
   words):
-  `cd <wt> && run-round.sh --label sm-pi-<task-id> -- pi --provider amazon-bedrock --model global.zai.glm-5.3 --thinking max --extension "${CLAUDE_PLUGIN_ROOT}/bin/scope-guard-extension.ts" "${nested_ctx_args[@]+"${nested_ctx_args[@]}"}" "${ponytail_args[@]+"${ponytail_args[@]}"}" -p "<plan> <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<plan>\">"`
+  `cd <wt> && run-round.sh --label sm-pi-<task-id> -- pi --provider amazon-bedrock --model "$maker_model" --thinking max --extension "${CLAUDE_PLUGIN_ROOT}/bin/scope-guard-extension.ts" "${nested_ctx_args[@]+"${nested_ctx_args[@]}"}" "${ponytail_args[@]+"${ponytail_args[@]}"}" -p "<plan> <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<plan>\">"`
 
   **Plan format — intent + constraints, not a recipe.** The maker has `--thinking max`; let it reason.
   A good plan gives:
@@ -166,8 +172,47 @@ This is the spec the maker receives.
   Note: routing happens at step 2 (Spawn). Steps 0a–0c produce the plan; steps 1–2 create the worktree; step 0d's maker command runs in that worktree.
 
 After either maker path completes, **always proceed to step 4 (Check)** — same pi checker regardless of which maker ran:
-`launch-checker.sh --addendum-text "..." --diff-base <base> --repo <wt> -- -p "review the change"` → `verdict.py`.
-Checker model: `global.openai.gpt-5.6-terra` (default `SM_CHECKER_MODEL`). Maker ≠ checker invariant holds regardless of which maker path is chosen.
+`launch-checker.sh --addendum-text "..." --diff-base <base> --repo <wt> --tier "$tier" --maker-model "$maker_model" -- -p "review the change"` → `verdict.py`.
+Checker model: resolved by the same tier (`${CLAUDE_PLUGIN_ROOT}/bin/models.py resolve --tier "$tier" --role checker --maker-model "$maker_model"`, or implicit through launch-checker.sh --tier). Maker and checker must be different families; models.py refuses otherwise. See "Model tiers, ponytail escalation and the fix-only rule" below.
+
+### Model tiers, ponytail escalation and the fix-only rule
+
+The triage step picks one model tier per dispatch and exports it as `tier` (default `normal`). This is
+the MODEL tier — different from the triage "rigor tier" (`full`/`fast`) and independent of it.
+
+| tier | maker | checker |
+|------|-------|---------|
+| critical (access control, customer data or export, injection, privacy, infra or prod deploys) | frontier GPT profile (gpt-6.1-sol) | frontier Sonnet 5.5 profile |
+| normal (ordinary code) | open-weight GLM 5.3 profile | open-weight model of a DIFFERENT family (Qwen3 Coder Next) |
+| light (docs, copy, small plumbing) | GLM 5.3 (or Ergo for small tasks) | Ergo or Haiku 5.5 |
+
+The profile ARNs live only in the user's config file (`${SM_MODELS_CONFIG:-~/.config/secondmate/models.json}`,
+template `${CLAUDE_PLUGIN_ROOT}/bin/models.example.json`); `SM_MAKER_MODEL` / `SM_CHECKER_MODEL` env values win
+over the config, and an explicit `--model` flag wins over env.
+
+Rules enforced by models.py (fail closed, exit 2): R1 — maker and checker must be different families,
+no override. R2 — a critical dispatch refuses a checker whose class is not frontier, unless
+`--allow-light-checker --reason "<why>"` is passed, and then the override is logged to
+`$SM_MODEL_OVERRIDE_LOG`.
+
+Ponytail escalation: `full` for loop rounds 1 and 2, `ultra` from round 3 on. Round numbers are the
+maker round count (first run = 1, every fix round +1).
+
+Fix-only rule for checkers and supervisors: the checker fails a round ONLY on CONFIRMED defects —
+executed, with a concrete triggering input, in the changed code — in four classes: correctness
+against the contract, security or access or injection, data loss, regression of an existing test.
+SUSPECTED items, speculative edge cases, style and doc nits and pre-existing problems are NON-BLOCKING
+notes. The supervisor adjudicates each finding itself and sends only the confirmed, necessary items to
+the maker, as the fix brief. Non-blocking notes go into the decision entry only, never into a maker brief.
+
+Escalation after failures: after the 2nd failing round, the next maker run (round 3) runs at ponytail
+`ultra` and its fix brief is narrowed to the listed confirmed defects only. After the 3rd failing round,
+stop looping: report to the dispatcher with the findings, using the `SM_STUCK_NEED_HUMAN` terminal tag
+(dispatch exit 2). Never start a 4th maker round.
+
+Disclosure: the text of every hold you open must start with the disclosure line
+`${CLAUDE_PLUGIN_ROOT}/bin/models.py show --tier "$tier" --round "$round"` (it prints
+`[tier=... maker=... checker=... ponytail=... round=N]`). Put that line first in the `--q` text.
 
 ## The loop (executed inside the dispatched sub-supervisor's own context — steps 1-11)
 
@@ -202,6 +247,8 @@ after the task-specific instruction (`<goal>`/`<plan>`/`<fix plan>`) and before 
 quote (and any trailing `--wait --timeout 600000`):
 
 ```
+Ponytail level for this round: <ponytail_level> (full in rounds 1-2, ultra from round 3; the level comes from models.py ponytail-level --round N and is the only rule).
+
 Before you reply DONE, write or update the round-state handoff file: `${SM_ROUND_STATE:-${SM_LOOP_STATE:-.secondmate}/round-state.md}`. Write it atomically. Write to a temp file in the same directory, then `mv` the temp file over the real path. Never write the file directly — a direct write can leave a partial file. Write the four prose sections you know directly: Objective, Active, Blocked, Next Move. The supervisor adds the Completed and Relevant Files sections later, from git history, when it synthesizes a restart. You may leave a placeholder for Completed and Relevant Files, or omit them.
 
 If the task breaks into checkable sub-goals, also maintain `${SM_ROUND_STATE:-${SM_LOOP_STATE:-.secondmate}}/feature-list.json`. This file holds a JSON array of `{id, description, status: "pending"|"pass"|"fail", verified_by, round}`. The array is cumulative: it reflects the current state, not an append-only log. Write it atomically too, with the same temp-file-then-mv idiom as round-state.md. Never write it directly, to avoid a partial file. `verified_by` must name the concrete command, test, or check and its actual result whenever status is pass or fail. It may be null only when status is pending. This file is optional. A single-round task never needs to create it.
@@ -217,7 +264,8 @@ $([ -f "${SM_ROUND_STATE:-${SM_LOOP_STATE:-.secondmate}/feature-list.json}" ] &&
 $(${CLAUDE_PLUGIN_ROOT}/bin/lesson-lookup.py --task "<goal|plan|fix plan>" --task-id "<task-id>")
 ```
 
-Every call site in this file carries a short pointer, instead of retyping this block: *"append the
+The supervisor substitutes the level it resolved for this round for `<ponytail_level>` when it appends
+this block. Every call site in this file carries a short pointer, instead of retyping this block: *"append the
 \"Maker prompt closing boilerplate\" block, substituting `--task \"<X>\"`"*. `<X>` stands for that
 site's own `<goal>`, `<plan>`, or `<fix plan>` text. The call site substitutes `<X>` into the `--task`
 argument shown above.
@@ -285,6 +333,11 @@ path (ponytail not installed) splices to zero words instead of an unbound-variab
 ponytail as a companion to install; this is not the place to install it. Same exemption as
 `nested_ctx_args`: the "Pi herdr maker (still running)" prompt-only site never runs it.
 
+The ponytail level is chosen per round, not per task. Rounds 1 and 2 run `full`; round 3 and later run
+`ultra` (`${CLAUDE_PLUGIN_ROOT}/bin/models.py ponytail-level --round N` is the only place this is
+computed). The skill file injected above is the same for both levels; the level is conveyed by the
+prompt line from the boilerplate.
+
 1. **Triage** — classify the task `ship` (produces a diff) vs `scout` (report only; skip the checker and
    the gate), and a rigor tier: `full` (checker + verify-gate + human hold) or `fast` (tests + gate only).
    For a reasoning-heavy question with no tools needed (root-cause, triage, plan review, pre-mortem),
@@ -324,7 +377,7 @@ ponytail as a companion to install; this is not the place to install it. Same ex
 4. **Check** — after the maker commits, trim bulky logs then run the cross-model checker:
    - **Strict rule: when `HERDR_ENV=1`, the checker MUST run in a visible herdr pane — headless is prohibited.** Use the "Checker pane" recipe under "Visible orchestration in herdr" below, not the plain invocation shown in this step. The plain `launch-checker.sh` call below is ONLY for when `HERDR_ENV` is not `1`, or `${CLAUDE_PLUGIN_ROOT}/bin/herdr-pane.sh check` fails.
    - `${CLAUDE_PLUGIN_ROOT}/bin/prune-output.sh` on big command output before feeding it in.
-   - `${CLAUDE_PLUGIN_ROOT}/bin/launch-checker.sh --addendum-text "TASK/SPEC/HAMMER/INVARIANTS ..." --diff-base <base-ref> --repo <wt> --live-text "<what changed this round + what to focus on>" -- -p "review the change described in the LIVE block"`
+   - `${CLAUDE_PLUGIN_ROOT}/bin/launch-checker.sh --addendum-text "TASK/SPEC/HAMMER/INVARIANTS ..." --diff-base <base-ref> --repo <wt> --tier "$tier" --maker-model "$maker_model" --live-text "<what changed this round + what to focus on>" -- -p "review the change described in the LIVE block"`
      — edit-locked (`--exclude-tools edit,write`), verdict-envelope injected automatically. **Layered, freshest LAST:** (1) static
      eval-tuned discipline, (2) optional lenses, (3) envelope, (4) your **standing** per-task addendum (TASK/SPEC/HAMMER/INVARIANTS —
      stable across the task's rounds), (5) the **LIVE** layer for THIS round. The addendum is the *standard*; the live layer rides *on top* as fresh, current context.
@@ -351,11 +404,11 @@ ponytail as a companion to install; this is not the place to install it. Same ex
    - Branch on the verdict deterministically, NOT on the checker's prose:
      `${CLAUDE_PLUGIN_ROOT}/bin/verdict.py <checker-output>` → exit 0 pass / 1 fail / 2 error|refused. When lenses were injected via `--lens`, add `--lenses <comma-separated-list>` to cross-check the envelope's `lens_coverage` field (the checker is told each lens's exact name and should report `{"lens_coverage": {"<name>": true, ...}}`). A missing lens triggers `ambiguous` (exit 2). Also for `fail` verdicts, findings must contain file:line tokens or the explicit escape hatch `[NOLOC]`; invalid findings trigger `ambiguous`.
    - **On `fail` — loop back to the maker, never fix inline as supervisor.** The supervisor reads the
-     findings, synthesizes a concrete fix plan, then routes it to the task-scoped maker:
+     findings, synthesizes a concrete fix plan. Adjudicate first: keep only CONFIRMED, necessary items (see "Model tiers, ponytail escalation and the fix-only rule"); everything else is recorded as non-blocking and is not sent. Only the confirmed brief is routed to the task-scoped maker:
      - *Pi herdr maker (still running):* `herdr agent prompt sm-pi-<task-id> "<fix plan> <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<fix plan>\">" --wait --timeout 600000`
-     - *Pi herdr maker (exited/done):* immediately before the start, run the "Nested context-file args" and "Ponytail context arg" blocks (with `<wt>` = this maker's worktree, fresh at every restart), then `herdr agent start sm-pi-<task-id> --kind pi --pane <root_pane_id> -- --provider amazon-bedrock --model global.zai.glm-5.3 --thinking max --extension "${CLAUDE_PLUGIN_ROOT}/bin/scope-guard-extension.ts" "${nested_ctx_args[@]+"${nested_ctx_args[@]}"}" "${ponytail_args[@]+"${ponytail_args[@]}"}"`, then prompt with the same fix plan and checklist.
-     - *Headless pi maker:* immediately before the launch, run the "Nested context-file args" and "Ponytail context arg" blocks (with `<wt>` = this maker's worktree, fresh at every round), then `cd <wt> && run-round.sh --label sm-pi-<task-id> -- pi --provider amazon-bedrock --model global.zai.glm-5.3 --thinking max --extension "${CLAUDE_PLUGIN_ROOT}/bin/scope-guard-extension.ts" "${nested_ctx_args[@]+"${nested_ctx_args[@]}"}" "${ponytail_args[@]+"${ponytail_args[@]}"}" -p "<fix plan> <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<fix plan>\">"`
-     - *Claude maker:* `herdr agent prompt sm-<task-id> "You are the maker. Do NOT invoke /loop-task or secondmate. Operate under ponytail for this task — if it is not already active this session, invoke the ponytail skill via the Skill tool before writing any code. <fix plan> <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<fix plan>\">" --wait --timeout 600000`
+     - *Pi herdr maker (exited/done):* immediately before the start, run the "Nested context-file args" and "Ponytail context arg" blocks (with `<wt>` = this maker's worktree, fresh at every restart), then `herdr agent start sm-pi-<task-id> --kind pi --pane <root_pane_id> -- --provider amazon-bedrock --model "$maker_model" --thinking max --extension "${CLAUDE_PLUGIN_ROOT}/bin/scope-guard-extension.ts" "${nested_ctx_args[@]+"${nested_ctx_args[@]}"}" "${ponytail_args[@]+"${ponytail_args[@]}"}"`, then prompt with the same fix plan and checklist.
+     - *Headless pi maker:* immediately before the launch, run the "Nested context-file args" and "Ponytail context arg" blocks (with `<wt>` = this maker's worktree, fresh at every round), then `cd <wt> && run-round.sh --label sm-pi-<task-id> -- pi --provider amazon-bedrock --model "$maker_model" --thinking max --extension "${CLAUDE_PLUGIN_ROOT}/bin/scope-guard-extension.ts" "${nested_ctx_args[@]+"${nested_ctx_args[@]}"}" "${ponytail_args[@]+"${ponytail_args[@]}"}" -p "<fix plan> <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<fix plan>\">"`
+     - *Claude maker:* `herdr agent prompt sm-<task-id> "You are the maker. Do NOT invoke /loop-task or secondmate. Operate under ponytail $ponytail_level for this task — if it is not already active this session, invoke the ponytail skill via the Skill tool before writing any code. <fix plan> <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<fix plan>\">" --wait --timeout 600000`
      The supervisor NEVER writes project code itself — synthesizing the fix plan is analysis, not implementation.
      Every fix round goes through Check with a refreshed `--live-text` and an incremented unique round marker.
      **Restart amplio-style hybrid:** When the supervisor restarts a maker mid-round (due to `loop-guard.sh` exit-5 restart signal,
@@ -770,7 +823,7 @@ back to the headless path). Every split uses `--no-focus` so the captain's focus
 - **Maker pane** — start the Claude maker directly on the root_pane from `herdr worktree create` (no split needed since the root_pane's cwd is already the worktree), then drive via `agent prompt`:
   ```bash
   herdr agent start sm-<task-id> --kind claude --pane <root_pane_id> -- --permission-mode auto || { echo "herdr agent start failed — abort" >&2; exit 1; }
-  herdr agent prompt sm-<task-id> "Implement: <goal>. You are the maker — write the code, run tests, commit to this worktree, then reply DONE. Do NOT invoke /loop-task or secondmate; the supervisor owns the checker loop. Operate under ponytail for this task — if it is not already active this session, invoke the ponytail skill via the Skill tool before writing any code. <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<goal>\">" --wait --timeout 600000
+  herdr agent prompt sm-<task-id> "Implement: <goal>. You are the maker — write the code, run tests, commit to this worktree, then reply DONE. Do NOT invoke /loop-task or secondmate; the supervisor owns the checker loop. Operate under ponytail $ponytail_level for this task — if it is not already active this session, invoke the ponytail skill via the Skill tool before writing any code. <append the \"Maker prompt closing boilerplate\" block, substituting --task \"<goal>\">" --wait --timeout 600000
   ```
   If Claude shows a one-time folder-trust prompt, accept it once: `herdr agent send-keys sm-<task-id> enter`. The maker's output is
   its file edits — read them with `git -C <worktree> diff`, not from the pane.
@@ -783,7 +836,7 @@ back to the headless path). Every split uses `--no-focus` so the captain's focus
   cat > /tmp/checker-<task-id>-r<N>.sh << SCRIPT_EOF
 ${CLAUDE_PLUGIN_ROOT}/bin/launch-checker.sh \
   --lens qa/coverage --addendum-text '...' \
-  --diff-base <base-ref> --repo <wt> \
+  --diff-base <base-ref> --repo <wt> --tier "$tier" --maker-model "$maker_model" \
   --live-text '<what changed this round>' \
   -- -p 'Review the change.' ; echo ___SM_R<N>_DONE_\$?
 SCRIPT_EOF
