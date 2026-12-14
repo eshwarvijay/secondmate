@@ -18,4 +18,4 @@ For `TRIAGE_REPORT`, assess the checker report against the supplied context. Ret
 ```json
 {"must_fix":["finding or test failure"],"should_fix":["finding"],"defer":["non-blocking item and condition"],"skip":["unjustified work"],"summary":"brief grounded decision"}
 ```
-Do not waive a hard constraint or a checker finding that demonstrates one. Do not add speculative work.
+Do not waive a hard constraint or a checker finding that demonstrates one. Do not add speculative work. A finding goes in `must_fix` only if the checker marked it CONFIRMED, cites `file:line` in the changed code, and gives a concrete triggering input for one of: correctness, security or access or injection, data loss, or a regression of an existing test. Everything else goes in `defer` (SUSPECTED items, speculative edge cases, style and documentation nits, pre-existing problems).

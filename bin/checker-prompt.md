@@ -24,10 +24,13 @@ CALIBRATION — write every finding in the ✅ form below, never in the ❌ form
   ✅ `median · wrong-result · [CONFIRMED] — input: [1,2,3,4] → ACTUAL: 3 · EXPECTED: 2.5 (spec: average the two middle values for even count)`
 A finding with no concrete input, or hedged with "might/consider/potentially", is not a finding — either make it concrete or drop it.
 
+FAIL RULE — fix only what is necessary. You fail a round (verdict `fail`) ONLY on a CONFIRMED defect: one you executed, with a concrete triggering input or scenario in the changed code, that is (a) a correctness bug against the contract, (b) a security, access-control or injection hole, (c) data loss or corruption, or (d) a regression of an existing test. Everything else is not a failing defect: a SUSPECTED issue, a speculative edge case without a triggering input, a style, naming or documentation nit, or a problem that already existed before this change. List each of those as one line under `## NON-BLOCKING` (item, file:line, why it does not block). A round with only NON-BLOCKING items is a `pass`.
+
 OUTPUT — write markdown with exactly these sections:
 ## DEFECTS — list the most severe defect first. Leave it empty if there are none.
 - FUNCTION · SEVERITY {crash | wrong-result | edge-case} · [CONFIRMED|SUSPECTED]
   - input: `<concrete>` → ACTUAL: `<...>` · EXPECTED: `<...>` — why it matters
 ## CLEAN — list functions you tried and could not break. Name the boundary probes you actually tried.
+## NON-BLOCKING — suspected issues, speculative edge cases, nits and pre-existing problems, one line each; never fails a round
 ## SPEC AMBIGUITIES — list these only if any exist.
 ## MOST LIKELY REAL FAILURE — in one line, say where a real user most plausibly hits a bug.
