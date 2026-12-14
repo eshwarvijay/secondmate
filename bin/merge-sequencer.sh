@@ -405,12 +405,16 @@ _pr_precheck() {   # before the lock / any side effect: exit 2 on anything unusa
     || { echo "ERROR: --via-pr needs an 'origin' remote on github.com (https://[user@]github.com[:port]/o/r, ssh://[user@]github.com[:port]/o/r or [user@]github.com:o/r) -- nothing was touched." >&2; exit 2; }
 }
 
-_pr_check_hold() {   # read-only: answered hold bound to the exact checked sha
+_pr_check_hold() {   # read-only: answered hold bound to the exact checked sha (or a delta-equivalent tip, see hold.py)
+  local rc=0 hargs
+  hargs=(check-merge --id "$hold_id" --sha "$checked_sha" --task "${branch#sm/}" --repo "$repo" --base "$base" --branch "$branch")
   if [ -n "${SM_HOLD_LEDGER:-}" ]; then
-    python3 "$SCRIPT_DIR/hold.py" check-merge --id "$hold_id" --sha "$checked_sha" --task "${branch#sm/}" 2>"$PR_TMP/err" >/dev/null
+    python3 "$SCRIPT_DIR/hold.py" "${hargs[@]}" 2>"$PR_TMP/err" >/dev/null || rc=$?
   else
-    ( cd "$repo" && python3 "$SCRIPT_DIR/hold.py" check-merge --id "$hold_id" --sha "$checked_sha" --task "${branch#sm/}" ) 2>"$PR_TMP/err" >/dev/null
+    ( cd "$repo" && python3 "$SCRIPT_DIR/hold.py" "${hargs[@]}" ) 2>"$PR_TMP/err" >/dev/null || rc=$?
   fi
+  if [ "$rc" -eq 0 ] && [ -s "$PR_TMP/err" ]; then sed -n '1p' "$PR_TMP/err" | cut -c1-400 | sed 's/^/NOTE: /' >&2; fi
+  return "$rc"
 }
 
 # After GitHub merged: sync the primary WITHOUT touching its dirty ledger files (never reset/checkout/stash).

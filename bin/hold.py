@@ -350,7 +350,13 @@ def _delta_equivalent(repo, base, held, tip, branch=""):
     task_files = {p for p in out.split("\0") if p and not _is_ledger_path(p)}
     if not task_files:
         return False, "no non-ledger task changes to approve"
-    rc, out = _git(repo, "rev-list", "--parents", f"{shas['held']}..{shas['tip']}")
+    rc, out = _git(repo, "diff", "--name-only", "-z", "--no-renames", shas["held"], shas["tip"])
+    if rc != 0:
+        return False, "git diff failed"
+    clash = sorted({p for p in out.split("\0") if p} & task_files)
+    if clash:
+        return False, f"task file {clash[0]} changed after the held sha"
+    rc, out = _git(repo, "rev-list", "--first-parent", "--parents", f"{shas['held']}..{shas['tip']}")
     if rc != 0:
         return False, "rev-list failed"
     absorbed = []
@@ -377,12 +383,6 @@ def _delta_equivalent(repo, base, held, tip, branch=""):
                     return False, f"commit {commit[:12]} changes non-ledger path {path}, not a base merge"
         else:
             return False, "unsupported commit shape"
-    rc, out = _git(repo, "diff", "--name-only", "-z", "--no-renames", shas["held"], shas["tip"])
-    if rc != 0:
-        return False, "git diff failed"
-    clash = sorted({p for p in out.split("\0") if p} & task_files)
-    if clash:
-        return False, f"task file {clash[0]} changed after the held sha"
     return True, {"files": len(task_files), "absorbed": absorbed, "base": shas["base"]}
 
 
