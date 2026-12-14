@@ -118,6 +118,56 @@ def test_missing_config_points_at_example(monkeypatch, tmp_path):
     assert r.returncode == 2 and "models.example.json" in r.stderr
 
 
+def prepare_passthrough(monkeypatch, tmp_path):
+    """prepare() plus explicitly-empty SM_CHECKER_MODEL/SM_MAKER_MODEL, exactly as the launcher's selfcheck does."""
+    prepare(monkeypatch, tmp_path)
+    monkeypatch.setenv("SM_CHECKER_MODEL", "")
+    monkeypatch.setenv("SM_MAKER_MODEL", "")
+
+
+def test_passthrough_model_is_refused(monkeypatch, tmp_path):
+    prepare_passthrough(monkeypatch, tmp_path)
+    r = run("--addendum-text", "spec", "--", "--model", "foo", "-p", "q")
+    assert r.returncode == 2
+    assert "--model" in r.stderr and "--allow-model-override" in r.stderr
+
+
+def test_passthrough_provider_eq_form_is_refused(monkeypatch, tmp_path):
+    prepare_passthrough(monkeypatch, tmp_path)
+    r = run("--addendum-text", "spec", "--", "--provider=foo", "-p", "q")
+    assert r.returncode == 2
+
+
+def test_override_without_reason_is_refused(monkeypatch, tmp_path):
+    prepare_passthrough(monkeypatch, tmp_path)
+    r = run("--allow-model-override", "--addendum-text", "spec", "--", "--model", "foo", "-p", "q")
+    assert r.returncode == 2 and "--reason" in r.stderr
+
+
+def test_override_with_reason_is_allowed_and_logged(monkeypatch, tmp_path):
+    prepare_passthrough(monkeypatch, tmp_path)
+    log = tmp_path / "ov.jsonl"
+    monkeypatch.setenv("SM_MODEL_OVERRIDE_LOG", str(log))
+    r = run("--allow-model-override", "--reason", "selfcheck",
+            "--addendum-text", "spec", "--", "--model", "foo", "-p", "q")
+    assert r.returncode == 0  # dry-run prints the assembled command
+    assert "passthrough model override" in r.stderr  # warning goes to stderr
+    lines = log.read_text().strip().splitlines()
+    assert len(lines) == 1  # exactly one JSON line appended
+    rec = json.loads(lines[0])
+    assert set(rec) == {"ts", "event", "tier", "reason", "args"}
+    assert rec["event"] == "passthrough-model-override"
+    assert rec["reason"] == "selfcheck"
+    assert rec["args"] == ["--model"]
+
+
+def test_plain_run_unchanged(monkeypatch, tmp_path):
+    prepare_passthrough(monkeypatch, tmp_path)
+    r = run("--addendum-text", "spec", "--", "-p", "q")
+    assert r.returncode == 0 and checker_model(r).endswith("/so")
+    assert "refused" not in r.stderr and "override" not in r.stderr  # no guard noise
+
+
 def test_no_real_account_id_in_script():
     text = SCRIPT.read_text(encoding="utf-8")
     reals = [m for m in re.findall(r"\b\d{12}\b", text) if m != "000000000000"]

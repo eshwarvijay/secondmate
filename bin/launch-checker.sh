@@ -100,7 +100,7 @@ thinking="${SM_CHECKER_THINKING:-high}"
 base_prompt="${SM_CHECKER_PROMPT:-$SCRIPT_DIR/checker-prompt.md}"
 addendum_file="" addendum_text=""; lenses=()
 diff_base="" repo_dir="" live_text="" live_file=""
-tier="normal" model_flag="" maker_flag="" allow_light=0 reason=""
+tier="normal" model_flag="" maker_flag="" allow_light=0 reason="" allow_override=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --addendum) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; addendum_file="$2"; shift 2;;
@@ -116,10 +116,38 @@ while [ $# -gt 0 ]; do
     --allow-light-checker) allow_light=1; shift;;
     --reason) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; reason="$2"; shift 2;;
     --thinking) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; thinking="$2"; shift 2;;
+    --allow-model-override) allow_override=1; shift;;
     --) shift; break;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
+
+# Passthrough guard: pi's own --model/--provider given after `--` would silently override the tier-resolved checker
+# (the last flag wins), so they are refused unless --allow-model-override --reason TEXT is given (then logged).
+_flagged=""
+for _pa in "$@"; do
+  case "$_pa" in
+    --model|--model=*|--provider|--provider=*) _flagged="$_flagged $_pa";;
+  esac
+done
+if [ -n "$_flagged" ]; then
+  if [ "$allow_override" != 1 ]; then
+    echo "refused: pass-through arg(s)$_flagged after -- would override the tier-resolved checker model. Select the model with --tier/--model before --, or pass --allow-model-override --reason TEXT (logged)." >&2
+    exit 2
+  fi
+  [ -n "$reason" ] || { echo "--allow-model-override requires --reason TEXT" >&2; exit 2; }
+  _ov_log="${SM_MODEL_OVERRIDE_LOG:-${SM_LOOP_STATE:-.secondmate}/model-overrides.jsonl}"
+  mkdir -p "$(dirname "$_ov_log")" 2>/dev/null || true
+  python3 - "$_ov_log" "$tier" "$reason" "$_flagged" <<'PYEOF' || { echo "could not write the model override log: $_ov_log" >&2; exit 2; }
+import datetime, json, sys
+path, tier, reason, flagged = sys.argv[1:5]
+rec = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+       "event": "passthrough-model-override", "tier": tier, "reason": reason, "args": flagged.split()}
+with open(path, "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec) + "\n")
+PYEOF
+  echo "warning: passthrough model override ($_flagged ) reason=$reason; logged to $_ov_log" >&2
+fi
 
 # Resolve the checker model through bin/models.py (tier-aware, fail closed): flag > SM_CHECKER_MODEL env >
 # config-tier precedence lives THERE, not here, and unknown --tier values are refused by models.py itself.
