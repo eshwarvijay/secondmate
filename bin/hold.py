@@ -81,7 +81,7 @@ never silently dropped: whoever merges only merges the approved ones (see merge-
 a rejected task-id's claim stays open for rework, by construction, since this script never touches
 claim-ledger.py at all.
 """
-import json, sys, os, time, argparse, pathlib, hashlib, contextlib, io, tempfile, shutil, re
+import json, sys, os, time, argparse, pathlib, hashlib, contextlib, io, tempfile, shutil, re, subprocess
 try:
     import fcntl
 except ImportError:  # non-Unix (e.g. Windows) -> best-effort, no locking
@@ -301,6 +301,89 @@ def _merge_refusal(recs, hid, sha, task):
     if not sha or hold.get("sha") != sha:
         return f"hold {hid} is not bound to sha {sha}"
     return None
+
+
+# ---- delta-equivalence (opt-in via SM_HOLD_DELTA_EQUIVALENCE=1; default OFF) ----
+DELTA_ENV = "SM_HOLD_DELTA_EQUIVALENCE"
+
+
+def _delta_enabled():
+    return os.environ.get(DELTA_ENV) == "1"
+
+
+def _is_ledger_path(path):
+    return path == "decisions.jsonl" or path.startswith("audit/")
+
+
+def _git(repo, *args):
+    p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    return p.returncode, p.stdout
+
+
+def _delta_equivalent(repo, base, held, tip, branch=""):
+    """(True, info) when the hold bound to `held` may stand for `tip`: `held` is an ancestor of `tip`,
+    every commit added since `held` is either a clean merge of `base` or touches only ledger paths, and
+    no file the task itself changed differs between `held` and `tip`. Anything uncertain returns
+    (False, reason) -- fail closed."""
+    rc, out = _git(repo, "rev-parse", "--is-shallow-repository")
+    if rc != 0 or out.strip() != "false":
+        return False, "shallow or unknown clone: history incomplete"
+    shas = {}
+    for name, ref in (("held", held), ("tip", tip), ("base", base)):
+        rc, out = _git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}")
+        if rc != 0 or not out.strip():
+            return False, f"cannot resolve {name} {ref!r}"
+        shas[name] = out.strip()
+    if branch:
+        rc, out = _git(repo, "rev-parse", "--verify", "-q", branch + "^{commit}")
+        if rc != 0 or out.strip() != shas["tip"]:
+            return False, "branch tip moved"
+    if _git(repo, "merge-base", "--is-ancestor", shas["held"], shas["tip"])[0] != 0:
+        return False, "held sha is not an ancestor of the tip (rebased, reset or force-pushed)"
+    rc, out = _git(repo, "merge-base", "--all", shas["held"], shas["base"])
+    mbs = out.split()
+    if rc != 0 or len(mbs) != 1:
+        return False, "ambiguous merge-base"
+    rc, out = _git(repo, "diff", "--name-only", "-z", "--no-renames", mbs[0], shas["held"])
+    if rc != 0:
+        return False, "git diff failed"
+    task_files = {p for p in out.split("\0") if p and not _is_ledger_path(p)}
+    if not task_files:
+        return False, "no non-ledger task changes to approve"
+    rc, out = _git(repo, "rev-list", "--parents", f"{shas['held']}..{shas['tip']}")
+    if rc != 0:
+        return False, "rev-list failed"
+    absorbed = []
+    for line in out.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        commit, parents = fields[0], fields[1:]
+        if len(parents) == 2:
+            p1, p2 = parents
+            if _git(repo, "merge-base", "--is-ancestor", p2, shas["base"])[0] != 0:
+                return False, f"merge {commit[:12]} brings in a commit that is not on {base}"
+            mrc, mout = _git(repo, "merge-tree", "--write-tree", p1, p2)
+            trc, tout = _git(repo, "rev-parse", commit + "^{tree}")
+            if mrc != 0 or trc != 0 or mout.split("\n")[0].strip() != tout.strip():
+                return False, f"merge {commit[:12]} is not a clean merge (conflict resolved by hand)"
+            absorbed.append(p2)
+        elif len(parents) == 1:
+            crc, cout = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", "-z", commit)
+            if crc != 0:
+                return False, f"diff-tree failed on {commit[:12]}"
+            for path in (x for x in cout.split("\0") if x):
+                if not _is_ledger_path(path):
+                    return False, f"commit {commit[:12]} changes non-ledger path {path}, not a base merge"
+        else:
+            return False, "unsupported commit shape"
+    rc, out = _git(repo, "diff", "--name-only", "-z", "--no-renames", shas["held"], shas["tip"])
+    if rc != 0:
+        return False, "git diff failed"
+    clash = sorted({p for p in out.split("\0") if p} & task_files)
+    if clash:
+        return False, f"task file {clash[0]} changed after the held sha"
+    return True, {"files": len(task_files), "absorbed": absorbed, "base": shas["base"]}
 
 
 def _run(argv):
