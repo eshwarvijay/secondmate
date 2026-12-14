@@ -32,3 +32,8 @@ def test_supervisor_prompt_must_fix_gate():
 
 def test_envelope_pass_means_no_confirmed_defects():
     assert "no CONFIRMED defects" in _read("checker-envelope.md")
+
+
+def test_envelope_findings_are_confirmed_defects_only():
+    assert "CONFIRMED defects only" in _read("checker-envelope.md")
+    assert "Never place a NON-BLOCKING item in the envelope findings array" in _read("checker-prompt.md")

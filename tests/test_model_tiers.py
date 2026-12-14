@@ -143,6 +143,17 @@ def test_same_family_refused_even_with_override(monkeypatch, tmp_path):
     assert r.returncode == 2  # R1 has no override at all
 
 
+def test_same_family_after_normalisation_refused(monkeypatch, tmp_path):
+    # "OpenAI" vs "openai " are one family once normalised; R1 must refuse it
+    cfg = make_config()
+    cfg["models"]["open-1"]["family"] = "OpenAI"
+    cfg["models"]["open-2"]["family"] = "openai "
+    use_config(monkeypatch, tmp_path, cfg)
+    r = cli("resolve", "--tier", "normal", "--role", "maker",
+            "--allow-light-checker", "--reason", "x")
+    assert r.returncode == 2 and "family" in r.stderr
+
+
 # ------------------------------------------------------------ config hygiene
 
 def test_example_file_is_refused_as_placeholder(monkeypatch, tmp_path):

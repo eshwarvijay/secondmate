@@ -10,11 +10,12 @@ End every review with a fenced JSON block. Output it on its own, as the final ou
 - `verdict`: `pass` means no CONFIRMED defects. `fail` means at least one CONFIRMED defect.
   `refused` means you could not review the change (out of scope, missing input, denied action).
   `error` means a tool or environment failure stopped you.
-- `findings`: terse one-line CONFIRMED/SUSPECTED items with file:line and the concrete
-  triggering input. Use an empty array if there are none. **ENFORCED**: every `fail` verdict's
-  findings must either (a) contain a `file:line` token (e.g., `file.py:42` or `file.py:42,99`),
-  or (b) use the explicit escape hatch `[NOLOC]` for a genuinely location‑less finding. A `fail`
-  verdict with an empty findings array is invalid.
+- `findings`: lists CONFIRMED defects only, one line per defect, each with file:line and the
+  concrete triggering input. Use an empty array if there are none. NON-BLOCKING and SUSPECTED
+  items never go in `findings`; they appear only in the `## NON-BLOCKING` prose section.
+  **ENFORCED**: every `fail` verdict's findings must either (a) contain a `file:line` token (e.g.,
+  `file.py:42` or `file.py:42,99`), or (b) use the explicit escape hatch `[NOLOC]` for a genuinely
+  location‑less finding. A `fail` verdict with an empty findings array is invalid.
 - `diagnostic`: any environment or tool failure detail. Keep it SEPARATE from findings; use ""
   if there is none.
 - `lens_coverage`: **OPTIONAL** additive field. It lists which lenses you exercised. When

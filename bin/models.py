@@ -61,11 +61,15 @@ def validate_config(cfg, path):
             if slot.get(role) not in models: raise Refused(f"{path}: tiers.{tier}.{role} must name a KEY from 'models'")
 
 def lookup_model(cfg, value):
-    """A config KEY, a configured profile ARN, or a raw model id -> resolved entry."""
+    """A config KEY, a configured profile ARN, or a raw model id -> resolved entry.
+    Family is normalised here, once, so R1 compares like with like."""
     models = cfg["models"]
-    if value in models: return {"key": value, **models[value]}
+    if value in models:
+        entry = models[value]
+        return {"key": value, **entry, "family": entry["family"].strip().casefold()}
     for key, entry in models.items():
-        if entry["profile"] == value: return {"key": None, **entry}
+        if entry["profile"] == value:
+            return {"key": None, **entry, "family": entry["family"].strip().casefold()}
     return {"key": None, "profile": value, "family": "unknown", "class": "unknown"}
 
 def resolve_role(cfg, tier, role, explicit):
@@ -224,6 +228,9 @@ def selfcheck():
     good = _selfcheck_config()
     light = _selfcheck_config(critical_checker="light-1")   # critical checker is class light
     same = _selfcheck_config(normal_checker="same-open")    # normal maker+checker both family zai
+    cosmetic = _selfcheck_config()                           # same family, but case/whitespace differ
+    cosmetic["models"]["open-maker"]["family"] = "OpenAI"
+    cosmetic["models"]["open-2"]["family"] = "openai "
     placeholder = _selfcheck_config()
     placeholder["models"]["m-front"]["profile"] = FAKE_ARN.format("REPLACE-m-front")
     missing = os.path.join(tempfile.mkdtemp(prefix="models-selfcheck-miss-"), "models.json")
@@ -236,6 +243,7 @@ def selfcheck():
         ("critical light checker refused", ["resolve", "--tier", "critical", "--role", "checker"], light, None, 2, "", "frontier"),
         ("override without reason refused", ["resolve", "--tier", "critical", "--role", "checker", "--allow-light-checker"], light, None, 2, "", None),
         ("same family refused even with override", ["resolve", "--tier", "normal", "--role", "maker", "--allow-light-checker", "--reason", "x"], same, None, 2, "", "family"),
+        ("same family after case/whitespace normalisation refused", ["resolve", "--tier", "normal", "--role", "maker", "--allow-light-checker", "--reason", "x"], cosmetic, None, 2, "", "family"),
         ("missing config points at the example", ["resolve", "--role", "maker"], None, {"SM_MODELS_CONFIG": missing}, 2, "", "models.example.json"),
         ("placeholder profile refused", ["resolve", "--role", "maker"], placeholder, None, 2, "", "models.example.json"),
         ("show prints the exact disclosure line", ["show", "--tier", "critical", "--round", "1"], good, None, 0,
