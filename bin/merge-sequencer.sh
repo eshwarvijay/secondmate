@@ -66,12 +66,18 @@
 # affects the clean check) and --preflight-only (stays read-only, no gh). Needs gh on PATH + authenticated and an origin on
 # github.com (HOST must be exactly github.com in https/ssh/scp-like form; no bypass hook), else exit 2 before ANY side effect. The lock is held for the WHOLE PR lifecycle (serializes PR merges: two PRs
 # appending to the same append-only ledger jsonl would conflict textually) -- waiters should raise --wait-timeout.
-#   After the lock: bin/hold.py check-merge (answered hold bound to the exact --checked-sha, else HOLD_MISMATCH exit 1), the
-#   early audit commit, verify-gate, BRANCH_MISMATCH / MERGE_HEAD / dirty checks -- all as in direct mode. Then: only
-#   ledger-only audit commits may be local-only on the base (else exit 2) -> adopt/refuse an existing sm-pr/<task> PR ->
-#   build P = local base + `git merge --no-ff <checked-sha>` in a THROWAWAY detached worktree (removed on every exit path;
-#   the primary checkout and its dirty ledgers are never touched, and after GitHub merges P with a merge commit the primary
-#   fast-forwards to it) -> plain push of P to NEW branch sm-pr/<task> -> gh pr create (argv + --body-file only) -> read-only
+#   After the lock: bin/hold.py check-merge (answered hold bound to the exact --checked-sha, else HOLD_MISMATCH exit 1; with
+#   SM_HOLD_DELTA_EQUIVALENCE=1 a delta-equivalent tip is accepted -- see hold.py; PR mode passes --repo/--base/--branch to
+#   check-merge), the early audit commit, verify-gate, BRANCH_MISMATCH / MERGE_HEAD / dirty checks -- all as in direct mode.
+#   Then: only ledger-only audit commits (any subject starting with 'audit: ledgers', still single-parent, tolerated paths
+#   only) may be local-only on the base (else exit 2) -> adopt/refuse an existing sm-pr/<task> PR -> build P in a THROWAWAY
+#   detached worktree based on origin/<base> (never the primary checkout): local ledger-only commits on <base> are carried in
+#   first (a plain fast-forward when local is merely ahead, a merge when both sides have commits; a conflict is resolved only
+#   for pure-append ledgers (metrics, merge-ledger, lens-coverage, decisions.jsonl) by keeping origin's lines then the local
+#   appended lines; any other conflict refuses with DIVERGED, MERGE_CONFLICT, exit 3, nothing pushed), then `git merge --no-ff
+#   <checked-sha>` (removed on every exit path; the primary checkout and its dirty ledgers are never touched, and after
+#   GitHub merges P with a merge commit the primary fast-forwards to it) -> plain push of P to NEW branch sm-pr/<task> ->
+#   gh pr create (argv + --body-file only) -> read-only
 #   protection / merge-method check -> bounded wait for REQUIRED checks -> `gh pr merge N --merge --match-head-commit P`
 #   (never --admin/--auto/--delete-branch; reviews and protection are never bypassed) -> delete the remote branch, fetch,
 #   `merge --ff-only origin/<base>` (a refusal only prints a NOTE with the manual command; nothing is reset/stashed) ->

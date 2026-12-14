@@ -32,6 +32,11 @@
                                                                         SHA; batch hold: T's entry has checked_sha
                                                                         == SHA AND T is in the answer's approved
                                                                         list). Otherwise exit 1, reason on stderr.
+                                                                        Optional --repo PATH, --base REF (default main), --branch NAME. With env SM_HOLD_DELTA_EQUIVALENCE=1, a hold
+                                                                        may also stand for a LATER tip T when the held sha H is an ancestor of T, every commit since H is a
+                                                                        clean merge of base or touches only audit/ or decisions.jsonl, and no file the task itself changed
+                                                                        differs between H and T (any uncertainty refuses); a delta acceptance appends ONE `hold_reused` line
+                                                                        to the decision ledger (the only write check-merge ever makes).
   hold.py selfcheck                                                 -> asserts the open-fold, SHA-binding, and
                                                                         provenance-token are correct
 
