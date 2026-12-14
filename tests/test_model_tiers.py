@@ -195,13 +195,6 @@ def test_selfcheck_exits_zero(monkeypatch, tmp_path):
     assert r.returncode == 0 and "ok" in r.stdout
 
 
-# bin/launch-checker.sh predates this task and carries env-overridable Bedrock defaults with a
-# real account id; it is out of scope for this slice ("do not edit any other file"). The follow-up
-# slice that migrates those ARNs into the models config must DELETE this exception. Everything
-# else under bin/ and skills/ is scanned with no exceptions.
-LEGACY = {"bin/launch-checker.sh"}
-
-
 def test_guard_no_real_aws_ids_in_bin_or_skills():
     """No real AWS account id or inference-profile id in bin/ or skills/.
 
@@ -212,7 +205,7 @@ def test_guard_no_real_aws_ids_in_bin_or_skills():
     for sub in ("bin", "skills"):
         for p in sorted((ROOT / sub).rglob("*")):
             rel = str(p.relative_to(ROOT))
-            if not p.is_file() or rel == "bin/models.example.json" or rel in LEGACY:
+            if not p.is_file() or rel == "bin/models.example.json":
                 continue
             try:
                 text = p.read_text(encoding="utf-8")
