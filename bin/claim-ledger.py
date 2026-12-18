@@ -110,6 +110,14 @@ def _team_mode():
     return value == "1"
 
 
+_LEDGER_FALLBACK = False  # True when the default path degraded to the CWD-relative fallback
+_FORCE_STRICT = False  # set by `status --json`: structured readers always use the strict history contract
+
+
+def _strict():
+    return _team_mode() or _FORCE_STRICT
+
+
 def _unknown(message):
     print(f"UNKNOWN: claim ledger {message}; refusing", file=sys.stderr)
     raise SystemExit(3)
@@ -128,7 +136,10 @@ def _default_ledger_path():
     if os.environ.get("SM_LOOP_STATE"):
         return pathlib.Path(os.environ["SM_LOOP_STATE"]) / "claims.jsonl"
     try:
-        out = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+        out = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                             capture_output=True, text=True)
+        if out.returncode != 0:  # git < 2.31 lacks --path-format: retry plain (resolved against cwd below)
+            out = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True)
         if out.returncode == 0 and out.stdout.strip():
             common_dir = pathlib.Path(out.stdout.strip())
             if not common_dir.is_absolute():
@@ -151,6 +162,8 @@ def _default_ledger_path():
         pass  # git not installed/found -- fall through to the loud-warning CWD-relative fallback below
     if _team_mode():
         _unknown("cannot resolve its shared git-common-dir (set an explicit SM_CLAIM_LEDGER outside git)")
+    global _LEDGER_FALLBACK
+    _LEDGER_FALLBACK = True
     sys.stderr.write(
         "WARNING: claim-ledger.py could not resolve a git-common-dir (not inside a git repo, or git not "
         "found) -- falling back to a CWD-relative ./.secondmate/claims.jsonl, which will NOT be shared "
@@ -207,7 +220,7 @@ def _recs():
     global _BAD
     _BAD = 0
     recs = []
-    team = _team_mode()
+    team = _strict()
     if team:
         import stat
         try:
@@ -278,7 +291,7 @@ def open_claims(recs=None):
     never trusting an earlier separately-fetched status call (closes the TOCTOU class the committee flagged)."""
     from_disk = recs is None
     recs = _recs() if from_disk else recs
-    strict = from_disk and _team_mode()
+    strict = from_disk and _strict()
     open_by_task = {}
     for r in recs:
         current = open_by_task.get(r["task_id"])
@@ -777,7 +790,9 @@ def main(argv):
     s.add_argument("--reason", required=True)
     s.add_argument("--scope")
 
-    sub.add_parser("status")
+    st = sub.add_parser("status")
+    st.add_argument("--json", action="store_true",
+                    help="read-only structured output (strict history validation, never exposes tokens)")
     sub.add_parser("list")
     sub.add_parser("selfcheck")
 
@@ -788,6 +803,11 @@ def main(argv):
     k.add_argument("--scope", required=True)
     args = p.parse_args(argv)
     _team_mode()  # Validate even with an explicit ledger path, before any mutation.
+    if args.cmd == "status" and args.json:
+        global _FORCE_STRICT
+        _FORCE_STRICT = True
+        if _LEDGER_FALLBACK:
+            _unknown("cannot resolve its shared git-common-dir (set an explicit SM_CLAIM_LEDGER outside git)")
 
     if args.cmd in ("claim", "release", "steal", "token"):
         if not _valid_task_id(args.task_id):
@@ -873,6 +893,14 @@ def main(argv):
             print(f"stole {args.task_id} from {prev['owner']} for {args.owner} token={token}: {args.reason}")
         else:
             print(f"claimed (via steal, no prior open claim) {args.task_id} for {args.owner} token={token}: {args.reason}")
+
+    elif args.cmd == "status" and args.json:
+        # strict fold: any malformed/contradictory history already exited 3 (UNKNOWN) inside open_claims().
+        claims = []
+        for task_id, r in sorted(open_claims().items()):
+            claims.append({"task_id": task_id, "owner": r["owner"], "claimed_at": r.get("ts"),
+                           "event": r["ev"], "scope": r.get("scope"), "operation": r.get("operation")})
+        print(json.dumps({"claims": claims}, sort_keys=True))
 
     elif args.cmd in ("status", "list"):
         opened = open_claims()

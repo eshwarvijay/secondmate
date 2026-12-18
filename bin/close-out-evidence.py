@@ -114,19 +114,28 @@ def herdr_owner(wt):
         return False, None
     owners = []
     for w in ws["workspaces"]:
-        wtinfo = w.get("worktree")
-        if wtinfo is not None and not isinstance(wtinfo, dict):
-            unknown.append("herdr workspace list: bad worktree field"); return False, None
-        cp = (wtinfo or {}).get("checkout_path")
-        if isinstance(cp, str) and real(cp) == wt:
+        if "worktree" not in w or w["worktree"] is None:
+            continue  # explicit clean nonownership: a plain (non-worktree) workspace
+        wtinfo = w["worktree"]
+        if not isinstance(wtinfo, dict):
+            unknown.append(f"herdr workspace {w['workspace_id']}: malformed worktree field"); return False, None
+        cp = wtinfo.get("checkout_path")
+        if not isinstance(cp, str) or not cp or not os.path.isabs(cp):
+            unknown.append(f"herdr workspace {w['workspace_id']}: worktree.checkout_path missing/malformed"); return False, None
+        if real(cp) == wt:
             owners.append(w["workspace_id"])
     if len(owners) > 1:
         unknown.append(f"herdr: {len(owners)} workspaces claim {wt}"); return False, None
     owner = owners[0] if owners else None
     for p in panes["panes"]:
-        for key in ("cwd", "foreground_cwd"):
-            c = p.get(key)
-            if isinstance(c, str) and c and inside(c, wt) and p["workspace_id"] != owner:
+        cwd = p.get("cwd")
+        if not isinstance(cwd, str) or not cwd:
+            unknown.append(f"herdr pane {p.get('pane_id', '?')}: cwd missing/malformed"); return False, None
+        fg = p.get("foreground_cwd")
+        if fg is not None and not isinstance(fg, str):
+            unknown.append(f"herdr pane {p.get('pane_id', '?')}: foreground_cwd malformed"); return False, None
+        for c in (cwd, fg):
+            if c and inside(c, wt) and p["workspace_id"] != owner:
                 refuse.append(f"herdr pane {p.get('pane_id', '?')} (workspace {p['workspace_id']}) is inside {wt} but not owned by its workspace")
                 break
     return True, owner
@@ -221,18 +230,29 @@ def main():
 
     # claim: absence is only believed after a successful, clean status query
     claim_open = None
-    rc, out, err = claim_cli(a.repo, "status")
-    if rc != 0 or "WARNING:" in out:
-        unknown.append(f"claim status query failed or ledger corrupt (rc={rc}): {(err or out).strip()[:200]}")
+    rc, out, err = claim_cli(a.repo, "status", "--json")
+    rows = None
+    if rc != 0:
+        unknown.append(f"claim status query failed or ledger unreadable/invalid (rc={rc}): {(err or out).strip()[:200]}")
     else:
-        lines = [l for l in out.splitlines() if l.strip()]
-        if not all(re.match(r"\[[A-Za-z0-9_-]+\] owner=", l) for l in lines):
-            unknown.append("claim status output unparseable")
+        try:
+            o = json.loads(out)
+            rows = o["claims"]
+            if not isinstance(rows, list) or not all(
+                    isinstance(r, dict) and isinstance(r.get("task_id"), str) and isinstance(r.get("owner"), str)
+                    for r in rows):
+                raise ValueError("bad claims shape")
+        except (ValueError, KeyError, TypeError):
+            rows = None
+            unknown.append("claim status --json output unparseable")
+    if rows is not None:
+        row = [r for r in rows if r["task_id"] == a.task_id]
+        if len(row) > 1:
+            unknown.append(f"claim status lists {len(row)} open claims for {a.task_id}")
         else:
-            row = [l for l in lines if l.startswith(f"[{a.task_id}] owner=")]
             claim_open = bool(row)
-            if row and f"owner={a.owner} claimed_at=" not in row[0]:
-                refuse.append(f"claim {a.task_id} is owned by someone other than --owner {a.owner}")
+            if row and row[0]["owner"] != a.owner:  # full exact owner, never a substring/prefix
+                refuse.append(f"claim {a.task_id} is owned by {row[0]['owner']!r}, not --owner {a.owner!r}")
             elif row:
                 rc, tok, err = claim_cli(a.repo, "token", "--task-id", a.task_id)
                 if rc != 0:

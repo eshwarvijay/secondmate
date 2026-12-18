@@ -308,3 +308,92 @@ def test_selfcheck_is_hermetic():
     env = dict(os.environ, PATH="/usr/bin:/bin:/opt/homebrew/bin")
     p = sh("bash", SCRIPT, "--selfcheck", env=env, check=False)
     assert p.returncode == 0 and p.stdout.strip() == "ok", p.stdout + p.stderr
+
+
+@pytest.mark.parametrize("mode", ["typo", "true", "2", " 1"])
+def test_invalid_team_mode_rejected_before_destruction(e, mode):
+    e.make_task()
+    env = dict(e.env, SM_TEAM_MODE=mode)
+    p = sh("bash", SCRIPT, "--repo", e.repo, "--task-id", e.name, "--owner", "o", "--token", "wrong",
+           "--base", "origin/main", env=env, check=False)
+    assert p.returncode == 2 and "SM_TEAM_MODE" in p.stderr
+    e.kept()
+
+
+def _ws(wt_field):
+    return ('case "$1 $2" in\n'
+            f'"workspace list") echo \'{{"id":"a","result":{{"workspaces":[{{"workspace_id":"w1","worktree":{wt_field}}}]}}}}\';;\n'
+            '"pane list") echo \'{"id":"b","result":{"panes":[]}}\';;\n'
+            '"worktree remove") exit 1;;\nesac')
+
+
+@pytest.mark.parametrize("field", ['{"checkout_path":42}', '{"checkout_path":null}', '{}', '"str"', '[]',
+                                   '{"checkout_path":"relative/path"}', '{"checkout_path":""}'])
+def test_herdr_malformed_workspace_ownership_is_unknown(e, field):
+    e.make_task()
+    e.herdr(_ws(field))
+    p = e.close(backend="herdr")
+    assert p.returncode == 3 and "UNKNOWN" in p.stderr, p.stderr
+    e.kept()
+
+
+@pytest.mark.parametrize("pane", ['{"pane_id":"p","workspace_id":"w1"}', '{"pane_id":"p","workspace_id":"w1","cwd":7}',
+                                  '{"pane_id":"p","workspace_id":"w1","cwd":"/x","foreground_cwd":5}'])
+def test_herdr_malformed_pane_paths_are_unknown(e, pane):
+    e.make_task()
+    e.herdr(herdr_ok_body(os.path.realpath(e.wt), panes=pane))
+    p = e.close(backend="herdr")
+    assert p.returncode == 3 and "pane" in p.stderr, p.stderr
+    e.kept()
+
+
+def test_herdr_plain_workspace_is_clean_nonownership(e):
+    e.make_task()
+    e.herdr('case "$1 $2" in\n"workspace list") echo \'{"id":"a","result":{"workspaces":[{"workspace_id":"w9","worktree":null},{"workspace_id":"w8"}]}}\';;\n'
+            '"pane list") echo \'{"id":"b","result":{"panes":[{"pane_id":"p","workspace_id":"w9","cwd":"/elsewhere","foreground_cwd":null}]}}\';;\nesac')
+    p = e.close(backend="herdr")
+    assert p.returncode == 0, p.stderr
+    assert not e.branch_exists() and not e.wt.exists() and not e.claim_open()
+
+
+def test_owner_must_match_exactly_before_destruction(e):
+    e.make_task(claim=False)
+    out = sh(sys.executable, LEDGER_CLI, "claim", "--task-id", e.name, "--owner", "o claimed_at=spoof",
+             cwd=e.repo, env=e.env).stdout
+    tok = re.search(r"token=(\w+)", out).group(1)
+    p = e.close(token=tok)
+    assert p.returncode == 1 and "not --owner" in p.stderr
+    e.kept()
+
+
+@pytest.mark.parametrize("kind", ["garbage", "broken_symlink", "enotdir", "duplicate", "contradictory_release",
+                                  "bad_token", "steal_no_reason"])
+def test_unknown_claim_history_no_cleanup(e, kind):
+    e.make_task()
+    led = e.tmp / "claims.jsonl"
+    rec = json.loads(led.read_text().splitlines()[0])
+    env = {}
+    if kind == "garbage":
+        led.open("a").write("{garbage\n")
+    elif kind == "broken_symlink":
+        led.unlink(); led.symlink_to(e.tmp / "nowhere")
+    elif kind == "enotdir":
+        (e.tmp / "afile").write_text("x"); env["SM_CLAIM_LEDGER"] = str(e.tmp / "afile" / "claims.jsonl")
+    elif kind == "duplicate":
+        led.open("a").write(json.dumps(dict(rec, owner="other")) + "\n")
+    elif kind == "contradictory_release":
+        led.open("a").write(json.dumps({"ev": "released", "task_id": e.name, "owner": "zzz"}) + "\n")
+    elif kind == "bad_token":
+        led.open("a").write(json.dumps(dict(rec, task_id="u", token="short")) + "\n")
+    elif kind == "steal_no_reason":
+        led.open("a").write(json.dumps(dict(rec, ev="stolen", task_id="u")) + "\n")
+    p = e.close(**env)
+    assert p.returncode == 3 and "UNKNOWN" in p.stderr, p.stderr
+    assert e.branch_exists() and e.wt.exists()
+
+
+def test_claim_released_only_after_removal(e):
+    e.make_task()
+    p = e.close(MOCK_GIT_FAIL="worktree")
+    assert p.returncode in (3, 4)
+    e.kept()

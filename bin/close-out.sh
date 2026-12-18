@@ -58,6 +58,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Reject an invalid team mode before ANY other work (selfcheck or destructive legacy path).
+case "${SM_TEAM_MODE:-}" in
+    ""|0|1) ;;
+    *) echo "invalid SM_TEAM_MODE='${SM_TEAM_MODE}'; want 0 or 1" >&2; exit 2;;
+esac
+
 failures=""
 refuse() { failures="${failures}  - $1\n"; }
 
