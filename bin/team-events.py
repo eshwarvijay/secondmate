@@ -151,12 +151,31 @@ def kind_dir(kind, create=False):
             kd.mkdir(parents=True, exist_ok=True)
         except OSError as e:
             raise TeamEventError(f"cannot create event dir {kd}: {e}")
-    elif not kd.exists():
-        return None
-    # Final defense-in-depth lstat on the two path components we own: refuse them being symlinks
-    # even on a configured absolute root (post-mkdir, so a race-planted symlink is caught too).
-    for p in (kd, root) if kd.exists() else ():
-        st = os.lstat(str(p))
+    # Fail-closed inspection (never Path.exists(), which swallows ENOTDIR etc.): only a clean ENOENT on
+    # the kind dir means "absent". Symlink / non-directory / any other error refuses. Checked even on a
+    # configured absolute root (post-mkdir, so a race-planted symlink is caught too).
+    try:
+        os.lstat(str(kd))
+    except FileNotFoundError:
+        if not create:
+            # the root itself must still not be a symlink / non-directory
+            try:
+                rst = os.lstat(str(root))
+            except FileNotFoundError:
+                return None
+            except OSError as e:
+                raise TeamEventError(f"cannot inspect {root}: {e}")
+            if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+                raise TeamEventError(f"refusing: {root} is a symlink or not a directory")
+            return None
+        raise TeamEventError(f"event dir {kd} vanished after creation")
+    except OSError as e:
+        raise TeamEventError(f"cannot inspect {kd}: {e}")
+    for p in (kd, root):
+        try:
+            st = os.lstat(str(p))
+        except OSError as e:
+            raise TeamEventError(f"cannot inspect {p}: {e}")
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise TeamEventError(f"refusing: {p} is a symlink or not a directory")
     return kd
@@ -217,7 +236,8 @@ def iter_events(kind, strict=True):
     if d is None:
         return [], 0
     try:
-        names = sorted(d.glob("*.json"))
+        with os.scandir(str(d)) as it:   # propagates errors (unlike Path.glob, which swallows them)
+            names = sorted(d / e.name for e in it if e.name.endswith(".json"))
     except OSError as e:
         if strict:
             raise TeamEventError(f"cannot list {d}: {e}")

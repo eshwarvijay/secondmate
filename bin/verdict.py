@@ -161,6 +161,10 @@ def _ledger_lock():
             fcntl.flock(lf, fcntl.LOCK_UN)
 
 
+class LensEventError(Exception):
+    pass
+
+
 def _record_lens_coverage(requested, covered, missing, verdict):
     """Append one JSON line to audit/lens-coverage.jsonl -- or, under SM_TEAM_MODE=1, write one new
     immutable event audit/events/lens-coverage/<unique-id>.json (no aggregate write; an invalid
@@ -181,7 +185,9 @@ def _record_lens_coverage(requested, covered, missing, verdict):
                                                  "covered": covered, "missing": missing, "verdict": verdict})
             sys.stderr.write(f"lens-coverage event: {p}\n")
         except Exception as e:
-            sys.stderr.write(f"warning: ledger write failed: {e}\n")
+            # team-mode event failure is FATAL: never let the caller see a passing verdict with the
+            # coverage evidence lost
+            raise LensEventError(f"team-mode lens-coverage event write failed: {e}")
         return
     try:
         with _ledger_lock():
@@ -599,7 +605,11 @@ def main(argv):
     if args.lenses is not None:  # Flag was present (even if empty)
         missing, covered = check_lens_coverage(requested_lenses, envelope)
         # Record to ledger regardless of outcome
-        _record_lens_coverage(requested_lenses, covered, missing, verdict_word)
+        try:
+            _record_lens_coverage(requested_lenses, covered, missing, verdict_word)
+        except LensEventError as e:
+            sys.stderr.write(f"error: {e}\n")
+            sys.exit(EXIT["error"])
         # If any lens missing, result must be ambiguous (exit 2)
         if missing:
             verdict_word = "ambiguous"

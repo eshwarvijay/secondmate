@@ -865,6 +865,8 @@ def main(argv):
     sub.add_parser("selfcheck")
 
     args = p.parse_args(argv)
+    if args.cmd != "selfcheck":
+        _team_mode()   # invalid SM_TEAM_MODE rejects BEFORE any lock/file/index write
     {
         "add": cmd_add,
         "show": cmd_show,

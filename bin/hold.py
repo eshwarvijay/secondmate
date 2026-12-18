@@ -86,7 +86,7 @@ never silently dropped: whoever merges only merges the approved ones (see merge-
 a rejected task-id's claim stays open for rework, by construction, since this script never touches
 claim-ledger.py at all.
 """
-import json, sys, os, time, argparse, pathlib, hashlib, contextlib, io, tempfile, shutil, re, subprocess
+import json, stat, sys, os, time, argparse, pathlib, hashlib, contextlib, io, tempfile, shutil, re, subprocess
 try:
     import fcntl
 except ImportError:  # non-Unix (e.g. Windows) -> best-effort, no locking
@@ -135,8 +135,78 @@ def _valid_rec(o):
         # a valid answer is EITHER the original single-task shape ("a" present) OR a batch-hold
         # answer ("approved"/"rejected" both present, as lists) -- an incomplete/mixed shape
         # must not close a hold (finding #1's original rationale, extended to the new shape).
-        return "a" in o or (isinstance(o.get("approved"), list) and isinstance(o.get("rejected"), list))
+        # STRICT: exactly one shape. Single: "a" (str) and neither list key. Batch: both list keys
+        # (lists of valid task-id strings) and no "a". Mixed shapes never close a hold.
+        if "a" in o:
+            return isinstance(o["a"], str) and "approved" not in o and "rejected" not in o
+        return all(isinstance(o.get(k), list) and all(_valid_task_id(t) for t in o[k])
+                   for k in ("approved", "rejected"))
+    if o["ev"] == "hold" and o.get("batch") is not None:
+        b = o["batch"]
+        if not (isinstance(b, list) and b and all(isinstance(e, dict) and _valid_task_id(e.get("task_id"))
+                                                  and isinstance(e.get("checked_sha"), str)
+                                                  and isinstance(e.get("digest"), str) for e in b)):
+            return False
+        if len({e["task_id"] for e in b}) != len(b):
+            return False
     return True
+
+
+def _answer_problem(hold, ans):
+    """None if `ans` is a complete, well-formed answer for `hold`; else the reason. A batch hold needs a
+    batch answer whose approved/rejected lists are duplicate-free, disjoint, within the batch and
+    together cover every entry; a single-task hold needs a single-shape ("a") answer."""
+    if hold.get("batch") is not None:
+        if "a" in ans or "approved" not in ans or "rejected" not in ans:
+            return "answer shape does not match batch hold"
+        ap, rj = ans["approved"], ans["rejected"]
+        if len(set(ap)) != len(ap) or len(set(rj)) != len(rj):
+            return "duplicate task-id in answer"
+        if set(ap) & set(rj):
+            return "task-id both approved and rejected"
+        ids = {e["task_id"] for e in hold["batch"]}
+        if (set(ap) | set(rj)) != ids:
+            return "answer does not classify exactly the batch's task-ids"
+        return None
+    if "a" not in ans or "approved" in ans or "rejected" in ans:
+        return "answer shape does not match single-task hold"
+    return None
+
+
+def _check_answers(recs):
+    """Cross-validate every answer against its hold; returns the number of violations."""
+    holds = {}
+    for r in recs:
+        if r["ev"] == "hold":
+            holds.setdefault(r["id"], r)
+    bad = 0
+    for r in recs:
+        if r["ev"] == "answer" and r["id"] in holds:
+            why = _answer_problem(holds[r["id"]], r)
+            if why:
+                if _team():
+                    sys.exit(f"hold: invalid answer for hold {r['id']}: {why} -- refusing (fail closed)")
+                bad += 1
+    return bad
+
+
+def _ledger_state():
+    """'absent' | 'file'; anything else (broken symlink, ENOTDIR, EACCES, non-regular) refuses."""
+    try:
+        st = os.stat(str(LEDGER))
+    except FileNotFoundError:
+        try:
+            os.lstat(str(LEDGER))
+        except FileNotFoundError:
+            return "absent"
+        except OSError as e:
+            sys.exit(f"hold: cannot inspect {LEDGER} -- refusing (fail closed): {e}")
+        sys.exit(f"hold: {LEDGER} is a broken symlink -- refusing (fail closed)")
+    except OSError as e:
+        sys.exit(f"hold: cannot inspect {LEDGER} -- refusing (fail closed): {e}")
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(f"hold: {LEDGER} is not a regular file -- refusing (fail closed)")
+    return "file"
 
 
 def _identity(o):
@@ -175,7 +245,7 @@ def _recs():
     _BAD = 0
     recs = []
     team = _team()
-    if LEDGER.exists():
+    if _ledger_state() == "file":
         try:
             text = LEDGER.read_text(errors="replace")   # finding #5: tolerate invalid UTF-8
         except OSError as e:
@@ -194,6 +264,7 @@ def _recs():
     if team:
         recs += _team_recs()   # legacy history first, then chronological events
         _check_conflicts(recs)
+    _BAD += _check_answers(recs)
     return recs
 
 
@@ -378,7 +449,10 @@ def _merge_refusal(recs, hid, sha, task):
             return f"task {task} is not part of batch hold {hid}"
         if entry.get("checked_sha") != sha:
             return f"batch hold {hid} is bound to a different sha for task {task}"
-        if task not in (ans.get("approved") or []):
+        why = _answer_problem(hold, ans)
+        if why:
+            return f"batch hold {hid} has an invalid answer: {why}"
+        if task not in ans["approved"]:
             return f"task {task} was not approved in batch hold {hid}"
         return None
     if not sha or hold.get("sha") != sha:
@@ -478,7 +552,7 @@ def _held_sha(recs, hid, task):
         return ""
     if hold.get("batch") is not None:
         entry = next((e for e in hold["batch"] if e.get("task_id") == task), None)
-        if entry is None or task not in (ans.get("approved") or []):
+        if entry is None or _answer_problem(hold, ans) or task not in ans["approved"]:
             return ""
         return entry.get("checked_sha") or ""
     return hold.get("sha") or ""
@@ -839,6 +913,8 @@ def main(argv):
     c = sub.add_parser("check-merge"); c.add_argument("--id", required=True); c.add_argument("--sha", required=True); c.add_argument("--task", required=True); c.add_argument("--repo", default="."); c.add_argument("--base", default="main"); c.add_argument("--branch", default="")
     sub.add_parser("open"); sub.add_parser("next"); sub.add_parser("selfcheck")
     args = p.parse_args(argv)
+    if args.cmd != "selfcheck":
+        _team()   # invalid SM_TEAM_MODE rejects BEFORE any lock/ledger/event write
 
     if args.cmd == "hold":
         if args.entries_file and args.sha:
