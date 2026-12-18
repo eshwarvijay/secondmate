@@ -86,6 +86,12 @@
 #   extra audit-only PR (sm-pr/audit-<task>) through the same cycle function. In every PR-mode failure the base has not
 #   advanced beyond the early audit commit, nothing was pushed to <base>, and the worktree/temp files are removed.
 #
+# Merge queue (opt-in, PR path only): SM_MERGE_QUEUE=1 enqueues via bin/merge-queue.py (`gh pr merge N --match-head-commit P`, no
+# method/--auto/--admin flag) instead of the legacy check-wait/BEHIND gate; BEHIND is fine (GitHub tests the combined candidate),
+# DIRTY/missing queue/non-MERGE method/head or base mismatch refuse. SUCCESS only after the PR is OBSERVED MERGED with a valid
+# mergeCommit (exit 9 state unknown | 10 removed/closed | 11 --pr-timeout, PR left queued | 12 refused). SM_TEAM_MODE=1 requires
+# --via-pr and the queue (SM_MERGE_QUEUE=0 refused, exit 2). Env SM_QUEUE_GRACE (60s) bounds waiting for a vanished entry.
+#
 # Ledger-only dirt (default; SM_STRICT_CLEAN=1 restores the OLD strict behavior EXACTLY -- no early commit,
 # no tolerance, same message and exit 2): parallel supervisors' tool-owned ledger writers dirty the primary
 # checkout, which used to make the clean-state check below refuse (exit 2). Via bin/ledger-lock.py:
@@ -178,6 +184,7 @@ LEDGER_LOCK="$SCRIPT_DIR/ledger-lock.py"
 # each invoked from within their OWN worktree but targeting the SAME --repo, silently resolve to two
 # different locks and never actually serialize against each other at all.
 LOCK_HELD=0
+PR_ERR_EARLY="${TMPDIR:-/tmp}/sm-mq-early.$$"
 PR_TMP="" PR_WT="" PR_REASON="" PR_NUM="" PR_MERGED_SHA=""   # PR mode state (see _pr_cycle)
 
 _release_lock() {
@@ -351,7 +358,8 @@ try:
                 print("PENDING")
     elif mode == "view":
         assert isinstance(d, dict)
-        print(clean(d["state"]), clean(d["mergeStateStatus"]), clean(d["headRefOid"]))
+        o = (d.get("mergeCommit") or {}).get("oid", "")
+        print(clean(d["state"]), clean(d["mergeStateStatus"]), clean(d["headRefOid"]), o if SHA.fullmatch(o or "") else "-")
     elif mode == "repo":
         print({True: "true", False: "false"}.get(d.get(sys.argv[2]), "unknown"))
 except (AssertionError, KeyError, TypeError, AttributeError):
@@ -409,6 +417,13 @@ _pr_precheck() {   # before the lock / any side effect: exit 2 on anything unusa
   _gh auth status >/dev/null 2>&1 || { echo "ERROR: 'gh auth status' failed -- gh is not authenticated (run 'gh auth login' yourself; this script never prompts) -- nothing was touched." >&2; exit 2; }
   _pr_origin_ok "$(git -C "$repo" config --get remote.origin.url 2>/dev/null)" \
     || { echo "ERROR: --via-pr needs an 'origin' remote on github.com (https://[user@]github.com[:port]/o/r, ssh://[user@]github.com[:port]/o/r or [user@]github.com:o/r) -- nothing was touched." >&2; exit 2; }
+  if [ "$merge_queue" = 1 ]; then
+    [ "$pr_method" = merge ] || { echo "ERROR: SM_MERGE_QUEUE=1 needs SM_PR_MERGE_METHOD=merge (got $pr_method) -- nothing was touched." >&2; exit 2; }
+    # discover the configured queue BEFORE any side effect: absent / non-MERGE / unreadable all fail closed
+    python3 "$SCRIPT_DIR/merge-queue.py" discover --repo "$repo" --base "$base" >/dev/null 2>"$PR_ERR_EARLY" \
+      || { echo "ERROR: SM_MERGE_QUEUE=1 but the GitHub merge queue for '$base' is unusable -- nothing was touched:" >&2; sed -n '1,3p' "$PR_ERR_EARLY" | cut -c1-300 >&2; rm -f "$PR_ERR_EARLY"; exit 2; }
+    rm -f "$PR_ERR_EARLY"
+  fi
 }
 
 _pr_check_hold() {   # read-only: answered hold bound to the exact checked sha (or a delta-equivalent tip, see hold.py)
@@ -424,13 +439,25 @@ _pr_check_hold() {   # read-only: answered hold bound to the exact checked sha (
 }
 
 # After GitHub merged: sync the primary WITHOUT touching its dirty ledger files (never reset/checkout/stash).
-_pr_finish() {   # _pr_finish REMOTE_BRANCH
-  local rb="$1" ff_out
-  git -C "$repo" fetch origin "+refs/heads/$base:refs/remotes/origin/$base" >/dev/null 2>&1 || echo "WARNING: git fetch origin $base failed after the merge -- local '$base' was not synced." >&2
-  PR_MERGED_SHA="$(git -C "$repo" rev-parse --verify "refs/remotes/origin/$base^{commit}" 2>/dev/null || echo "")"
+_pr_finish() {   # _pr_finish REMOTE_BRANCH [MERGE_COMMIT_OID [EXPECTED_HEAD]] -- only after an OBSERVED merge
+  local rb="$1" moid="${2:-}" ehead="${3:-}" ff_out fetched=0
+  if git -C "$repo" fetch origin "+refs/heads/$base:refs/remotes/origin/$base" >/dev/null 2>&1; then fetched=1
+  else echo "WARNING: git fetch origin $base failed after the merge -- local '$base' was not synced." >&2; fi
+  if [ -n "$moid" ]; then
+    PR_MERGED_SHA="$moid"   # GitHub's own mergeCommit drives the result, never a possibly stale/moved base tip
+    if [ "$fetched" = 1 ] && [ -n "$ehead" ] && git -C "$repo" cat-file -e "$moid^{commit}" 2>/dev/null \
+       && ! git -C "$repo" merge-base --is-ancestor "$ehead" "$moid" 2>/dev/null; then
+      echo "REFUSE: merge commit ${moid:0:12} does not contain the reviewed head ${ehead:0:12} (exact-SHA lineage broken)." >&2; return 1
+    fi
+  elif [ "$fetched" = 1 ]; then
+    PR_MERGED_SHA="$(git -C "$repo" rev-parse --verify "refs/remotes/origin/$base^{commit}" 2>/dev/null || echo "")"
+  else
+    PR_MERGED_SHA=""   # never report a stale base sha as the merge result
+  fi
   if [ -n "$(git -C "$repo" ls-remote --heads origin "refs/heads/$rb" 2>/dev/null)" ]; then
     git -C "$repo" push origin --delete "$rb" >/dev/null 2>&1 || echo "WARNING: could not delete remote branch $rb (delete it by hand: git push origin --delete $rb)." >&2
   fi
+  [ "$fetched" = 1 ] || return 0
   if ! ff_out="$(git -C "$repo" merge --ff-only "refs/remotes/origin/$base" 2>&1)"; then
     echo "NOTE: the PR merged on GitHub, but local '$base' in $repo could not be fast-forwarded (a dirty ledger file the merge touches, or local '$base' diverged). Nothing was discarded. When ready: git -C $repo merge --ff-only origin/$base" >&2
     printf '%s\n' "$ff_out" | sed -n '1,3p' | cut -c1-300 >&2
@@ -443,8 +470,8 @@ _pr_finish() {   # _pr_finish REMOTE_BRANCH
 # 10 check failed | 11 timeout | 12 refused; PR_REASON = ledger reason_code to log ("" = unlogged precondition).
 _pr_cycle() {
   local name="$1" title="$2" msha="$3" rb="sm-pr/$1" kind=task
-  local c subj bad="" bad_n=0 audit_n=0 res head="" P="" n oid tree lsout url merged_n=""
-  local merge_output merge_rc unmerged mflag mkey allowed start errs=0 empties=0 views=0 req=1 out state mss vhead
+  local c subj bad="" bad_n=0 audit_n=0 res head="" P="" n oid tree lsout url merged_n="" merged_oid=""
+  local merge_output merge_rc unmerged mflag mkey allowed start errs=0 empties=0 views=0 req=1 out state mss vhead moid basis qok mq_rc mq_out
   [ -n "$msha" ] || kind=audit
   PR_REASON="" PR_NUM=""
 
@@ -490,9 +517,18 @@ _pr_cycle() {
       if ! git -C "$repo" fetch origin "refs/heads/$rb" >/dev/null 2>"$PR_TMP/err"; then
         echo "ERROR: could not fetch $rb from origin:" >&2; _pr_err_line >&2; PR_REASON=PR_PUSH_FAILED; return 9
       fi
-      tree="$(git -C "$repo" merge-tree --write-tree "refs/remotes/origin/$base" "$msha" 2>/dev/null)" || tree=""
+      basis="refs/remotes/origin/$base" qok=1
+      if [ "$merge_queue" = 1 ]; then
+        # queued PRs may be BEHIND: compare against the base P was built on (P^1), which must be origin/<base> + ledger-only commits
+        if [ "$(git -C "$repo" rev-list --parents -n1 "$head" | wc -w | tr -d ' ')" = 3 ] \
+           && [ "$(git -C "$repo" rev-parse "$head^2" 2>/dev/null)" = "$msha" ] \
+           && git -C "$repo" diff --name-only "refs/remotes/origin/$base...$head^1" 2>/dev/null | "$LEDGER_LOCK" tolerated; then
+          basis="$head^1"
+        else qok=0; fi
+      fi
+      tree="$(git -C "$repo" merge-tree --write-tree "$basis" "$msha" 2>/dev/null)" || tree=""
       tree="${tree%%$'\n'*}"
-      if [ "$(git -C "$repo" rev-parse FETCH_HEAD 2>/dev/null)" != "$head" ] \
+      if [ "$qok" != 1 ] || [ "$(git -C "$repo" rev-parse FETCH_HEAD 2>/dev/null)" != "$head" ] \
          || ! git -C "$repo" merge-base --is-ancestor "$msha" "$head" 2>/dev/null \
          || [ -z "$tree" ] \
          || ! git -C "$repo" diff --name-only "$tree" "$(git -C "$repo" rev-parse "$head^{tree}")" | "$LEDGER_LOCK" tolerated; then
@@ -509,11 +545,11 @@ _pr_cycle() {
     if [ "$kind" = task ]; then
       while read -r n oid; do
         [ -n "$oid" ] || continue
-        if git -C "$repo" merge-base --is-ancestor "$msha" "$oid" 2>/dev/null; then merged_n="$n"; break; fi
+        if git -C "$repo" merge-base --is-ancestor "$msha" "$oid" 2>/dev/null; then merged_n="$n"; merged_oid="$oid"; break; fi
       done < <(_gh pr list --head "$rb" --state merged --json number,headRefOid,mergeCommit 2>/dev/null | _pyj merged)
       if [ -n "$merged_n" ]; then
         PR_NUM="$merged_n"; echo "NOTE: PR #$PR_NUM for $rb is already MERGED and contains the checked sha -- not merging again." >&2
-        _pr_finish "$rb"; return 0
+        _pr_finish "$rb" "$merged_oid" "$msha"; return 0
       fi
     fi
     # 2c. a remote branch without an open PR is never overwritten
@@ -620,6 +656,27 @@ PYEOF
     echo "NOTE: opened PR #$PR_NUM ($rb -> $base), ${P:0:12}" >&2
   fi
 
+  # 4q. GitHub merge queue (SM_MERGE_QUEUE=1): GitHub owns combined-candidate checks and ordering, so none of the legacy
+  #     required-check wait / BEHIND gate below applies. Success only after the PR is OBSERVED merged (exact head/base).
+  if [ "$merge_queue" = 1 ]; then
+    mq_rc=0
+    mq_out="$(python3 "$SCRIPT_DIR/merge-queue.py" merge --repo "$repo" --base "$base" --pr "$PR_NUM" --head "$P" \
+              --timeout "$pr_timeout" --interval "$pr_poll" 2>"$PR_TMP/err")" || mq_rc=$?
+    sed -n '1,6p' "$PR_TMP/err" | cut -c1-400 >&2
+    case "$mq_rc" in
+      0) read -r state moid <<<"$mq_out"
+         if [ "$state" != MERGED ] || ! printf '%s' "$moid" | grep -Eq '^[0-9a-f]{40}$'; then
+           echo "ERROR: merge-queue helper gave no verified MERGED result; PR #$PR_NUM not reported merged." >&2; PR_REASON=PR_PUSH_FAILED; return 9
+         fi
+         _pr_finish "$rb" "$moid" "$P" || { PR_REASON=PR_MERGE_REFUSED; return 12; }
+         return 0;;
+      9) PR_REASON=PR_PUSH_FAILED; return 9;;
+      10) PR_REASON=PR_CHECKS_FAILED; return 10;;
+      11) PR_REASON=PR_TIMEOUT; return 11;;
+      *) PR_REASON=PR_MERGE_REFUSED; return 12;;
+    esac
+  fi
+
   # 5. read-only notes: branch protection, allowed merge methods (never changes any GitHub setting)
   if _gh api "repos/{owner}/{repo}/branches/$base/protection" >/dev/null 2>"$PR_TMP/err"; then
     echo "NOTE: $base is branch-protected on GitHub; required reviews/checks are NOT bypassed." >&2
@@ -683,10 +740,10 @@ PYEOF
   # 7. merge exactly P as a merge commit (TOCTOU: --match-head-commit); reviews/protection are never bypassed
   while :; do
     res="$(_gh pr view "$PR_NUM" --json state,mergeStateStatus,headRefOid,mergeCommit 2>"$PR_TMP/err" | _pyj view)"
-    read -r state mss vhead <<<"$res"
+    read -r state mss vhead moid <<<"$res"
     case "$state" in
       OPEN) ;;
-      MERGED) echo "NOTE: PR #$PR_NUM was already merged out of band." >&2; _pr_finish "$rb"; return 0;;
+      MERGED) echo "NOTE: PR #$PR_NUM was already merged out of band." >&2; _pr_finish "$rb" "${moid#-}"; return 0;;
       ERR) views=$((views+1))
            if [ "$views" -lt 3 ]; then sleep "$pr_poll"; continue; fi
            echo "ERROR: 'gh pr view' failed repeatedly (PR #$PR_NUM left open):" >&2; _pr_err_line >&2; PR_REASON=PR_PUSH_FAILED; return 9;;
@@ -712,7 +769,20 @@ PYEOF
     printf '%s\n' "$merge_output" | sed -n '1,8p' | cut -c1-500 | tr -c '[:print:]\n' '?' >&2
     PR_REASON=PR_MERGE_REFUSED; return 12
   fi
-  _pr_finish "$rb"
+  # gh exit 0 is NOT proof of a merge (a configured queue only enqueues): observe MERGED with the expected head first
+  views=0
+  while :; do
+    res="$(_gh pr view "$PR_NUM" --json state,mergeStateStatus,headRefOid,mergeCommit 2>"$PR_TMP/err" | _pyj view)"
+    read -r state mss vhead moid <<<"$res"
+    if [ "$state" = MERGED ] && [ "$vhead" = "$P" ]; then break; fi
+    views=$((views+1))
+    if [ "$views" -ge 3 ]; then
+      echo "REFUSE: 'gh pr merge' succeeded for PR #$PR_NUM but it is not MERGED (state=${state:-?}; a merge queue may have only enqueued it). Not reported as merged; use SM_MERGE_QUEUE=1 with a configured queue." >&2
+      PR_REASON=PR_MERGE_REFUSED; return 12
+    fi
+    sleep "$pr_poll"
+  done
+  _pr_finish "$rb" "${moid#-}" "$P" || { PR_REASON=PR_MERGE_REFUSED; return 12; }
   return 0
 }
 
@@ -2976,6 +3046,16 @@ if [ "$preflight_only" = "1" ]; then
   echo "PREFLIGHT OK: --preflight-only confirms no merge conflict (clean merge)." >&2
   exit 8
 fi
+
+# Team mode (SM_TEAM_MODE=1): the PR path and the GitHub merge queue are mandatory; direct pushes are never allowed.
+merge_queue=0
+case "${SM_MERGE_QUEUE:-}" in 1) merge_queue=1;; 0|'') ;; *) echo "invalid SM_MERGE_QUEUE: $SM_MERGE_QUEUE (want 1 or 0)" >&2; exit 2;; esac
+if [ "${SM_TEAM_MODE:-}" = 1 ]; then
+  [ "$via_pr" = 1 ] || { echo "REFUSE: SM_TEAM_MODE=1 requires --via-pr (direct push is never allowed in team mode) -- nothing was touched." >&2; exit 2; }
+  [ "${SM_MERGE_QUEUE:-}" != 0 ] || { echo "REFUSE: SM_TEAM_MODE=1 requires the merge queue; SM_MERGE_QUEUE=0 is refused -- nothing was touched." >&2; exit 2; }
+  merge_queue=1
+fi
+[ "$merge_queue" != 1 ] || [ "$via_pr" = 1 ] || { echo "REFUSE: SM_MERGE_QUEUE=1 applies to the PR path only; add --via-pr -- nothing was touched." >&2; exit 2; }
 
 [ "$via_pr" != 1 ] || _pr_precheck   # exit 2 before ANY side effect (no lock, no ledger line)
 
