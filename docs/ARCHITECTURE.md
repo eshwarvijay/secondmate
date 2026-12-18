@@ -18,6 +18,47 @@ Two principles run through every component:
 - **State lives on disk, not in a conversation.** Every decision, loop counter, and audit record is a file.
   Kill any session and the next one reconciles from disk. A restart is a non-event.
 
+## Separate-clone team mode (opt-in)
+
+The loop and detailed direct-push/PR mechanics below describe the legacy single-clone
+workflow unless stated otherwise. `SM_TEAM_MODE=1` replaces its shared-aggregate and
+integration assumptions; invalid values refuse before side effects. See
+[`team-workflow.md`](team-workflow.md) for migration and owner-authorized rollout.
+
+- GitHub, not a laptop lock, coordinates integration. Team mode requires PR mode,
+  `SM_MERGE_QUEUE=1`, a remote **MERGE** queue and independently required application
+  CI on `merge_group`'s combined `github.sha`. Code cannot provision these settings.
+  An attestation may avoid duplicate model review, never candidate tests.
+- The gate/sequencer require repeatable `--allow` or newline `SM_ALLOWED_PATHS`.
+  Explicit flags override env; the gate checks authored changes from the common
+  ancestor, excluding upstream-only files. Scope remains advisory, not a sandbox.
+- `merge-queue.py discover` validates policy; `merge` enqueues the exact PR head and
+  revalidates policy/state with bounded requests. Queue acceptance/timeout is not
+  success: preserve the PR and task resources, inspect/resume rather than duplicate.
+- Observed merge/head/base and fresh fetched ancestry must be proven before local
+  completion. Expected-head remote deletion is conditional (a deletion lease, never
+  a forced ref update). Query/deletion/synchronization errors remain unresolved.
+- Merge records join other immutable `audit/events/<kind>/<id>.json` files. Historical
+  aggregates and tracked INDEX/counters are frozen; generated views stay local.
+  `ledger-lock.py verify-new-delta --repo R --base B --head H` validates new regular
+  `100644 blob` additions, not merely paths. It permits immutable event files (matching
+  JSON metadata required), plus new per-task flow/decision Markdown and review JSON
+  artifacts (their contents are not validated by this exemption). Team aggregate appends and automatic legacy-ledger conflict resolution are refused.
+- Team SUCCESS evidence-write failure exits 9 without completion or legacy fallback.
+  Team `--audit-followup` is refused: a separate audit PR requires separate reviewed-SHA
+  approval. Legacy `SM_HOLD_DELTA_EQUIVALENCE` is ignored in team mode: the human
+  approval stays exact-SHA while candidate testing advances separately. No automatic
+  hold answers, admin bypass or forced branch updates.
+- Cleanup requires exact recorded ownership, strict history and explicit backend.
+  `claim-ledger.py status --json` exposes full owner/scope without tokens; corrupt,
+  conflicting, unreadable, invalid-UTF-8 or broken-symlink history is UNKNOWN, not empty.
+  Team `close-out.sh` routes to `close-out-evidence.py`; malformed/unavailable Herdr
+  ownership never permits destructive Git fallback. `teardown-check.sh` reports
+  ABSENT (0), PRESENT (1), UNKNOWN/UNVERIFIED (3), never a clean result for a failed query.
+- Shared Jira/GitHub owner/scope declarations coordinate people, not distributed
+  locks. Lessons require task evidence and human adoption; local metrics remain
+  caller-reported observations, not spending enforcement or authenticated identity.
+
 ## Roles
 
 | Role | Who | Job | Constraint |
@@ -323,10 +364,10 @@ actually progresses — a same-process tracking aid local to its own run, distin
    `bin/teardown-check.sh --task-id <id> --repo <repo>` runs immediately after as an advisory confirmation:
    it independently checks whether a git worktree, the `sm/<task-id>` branch, a herdr pane/agent, or a
    `claim-ledger.py` entry for this task-id is still around — exit 0 clean, nonzero if anything's still
-   present, per its own printed report. It cannot verify HOW anything got left behind, only THAT it did;
-   the supervisor decides what to do with a nonzero report. A headless run with no herdr to check reports
-   that specific check as its own "unknown" condition rather than a false "clean", but that alone never
-   blocks an otherwise-clean headless teardown from reporting success. **Accepted limitation:** its herdr
+   present, per its own printed report; exit 3 means UNKNOWN/UNVERIFIED and is NOT cleanup success.
+   It cannot verify HOW anything got left behind, only THAT it did; the supervisor decides how to
+   resolve a nonzero report. An unreachable Herdr check blocks a success exit. For an intentionally
+   headless task, explicitly pass `--no-herdr` to skip that check rather than claiming absence. **Accepted limitation:** its herdr
    check covers maker agents only (`sm-<task-id>`/`sm-pi-<task-id>`) — a leaked visible checker pane
    (the "Checker pane" recipe's `herdr-pane.sh split`) has no task-id-derived identity anywhere in this
    repo's current herdr integration, so it's invisible to this check and would report clean; closing that
@@ -802,6 +843,15 @@ dead, and it never auto-releases or auto-tears-down anything on its own.
 
 ## Component map
 
+Legacy behavior is described below; the team-mode section above overrides aggregate
+writes, automatic ledger conflict resolution, audit followups and direct integration.
+
+| Team component | Guarantee |
+|---|---|
+| `bin/merge-queue.py` | strict MERGE policy/state, exact-head enqueue, bounded observation; only observed merge succeeds, timeout retains remote work |
+| `bin/close-out-evidence.py` | fresh ancestry, exact registered ownership and claim, explicit backend; UNKNOWN never authorizes fallback/cleanup |
+
+
 | Path | Guarantee |
 |---|---|
 | `skills/secondmate/SKILL.md` | the SOP the supervisor follows |
@@ -819,7 +869,11 @@ dead, and it never auto-releases or auto-tears-down anything on its own.
 | `bin/launch-checker.sh` + `bin/checker-envelope.md` | edit-locked cross-model checker + verdict contract; exports `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` so any claude-based checker session (harness or fallback) runs with Claude Code per-project auto-memory off — deterministic context every round, never per-cwd accumulated `MEMORY.md` state (pi-based checkers unaffected); pi's `--model`/`--provider` after `--` are refused (exit 2) unless `--allow-model-override --reason TEXT` is given, which appends one `passthrough-model-override` JSON line to `SM_MODEL_OVERRIDE_LOG` (default `${SM_LOOP_STATE:-.secondmate}/model-overrides.jsonl`) |
 | `bin/checker-progress.py` | filter pi's --mode json output: progress to stderr, final text to stdout |
 | `bin/verdict.py` | deterministic pass/fail/error branching; with `--lenses` cross-checks lens coverage; enforces findings validation for `fail` verdicts (must have file:line or `[NOLOC]`); writes a `git-common-dir`-anchored `audit/lens-coverage.jsonl` ledger shared across every worktree of the repo (override via `SM_LENS_COVERAGE_LEDGER`) |
-| `bin/verify-gate.sh` | pre-integration ground-truth gate |
+| `bin/verify-gate.sh` | pre-integration ground-truth gate; team requires declared scope, measured from merge base; exact reviewed SHA, clean/nonempty committed work, no unfinished Git operations, query failures refuse |
+| `bin/scope-drift.py` | read-only endpoint scope report with repeatable `--allow`; enumerates nested untracked paths, refuses malformed glob classes/Git errors; `selfcheck`. The gate separately selects the merge-base comparison |
+| `bin/scope-overlap.py` | read-only open-PR exact-name scope comparison across clones (`--repo OWNER/REPO --scope KIND:KEY=OP`); undeclared/invalid scopes remain visible, failed/truncated queries are UNKNOWN. Invalid team mode refuses before remote queries, including the direct fetch API; never reserves/stops other tasks |
+| `bin/merge-queue.py` | bounded GitHub MERGE-queue policy discovery/enqueue/observation, exact head pinning; no protection bypass or provisioning. See team-mode queue/exit contracts above |
+| `bin/close-out-evidence.py` | team closeout engine: explicit backend, fresh fetched ancestry, exact registered ownership and claim evidence, strict nonblank Herdr workspace/pane identity; refuses unknown evidence and stops partial cleanup before releasing ownership. Invalid mode refuses before any query/write |
 | `bin/team-events.py` | opt-in (`SM_TEAM_MODE=1`) immutable event store for multi-clone teams: one uniquely named (`<ts>Z-<host>-<uuid4>`) file per record under `audit/events/<kind>/`, created via temp+`link(2)` (no overwrite, symlink-safe), merged by git with no shared-file conflicts; readers fold legacy aggregate history + events and fail closed on corrupt history (holds additionally on conflicting answers). Used by `log-round.sh` (`metrics`), `verdict.py` (`lens-coverage`), `hold.py` (`hold`), `lesson-lookup.py tag`/`propose` (`lesson-feedback`/`lesson-proposal`; lookup + `lesson-curator.py` count baseline + events); `audit-log.py` writes its index to a local ignored view. Local scope/progress/claim ledgers remain per-machine and do NOT coordinate laptops. Invalid `SM_TEAM_MODE` values are refused, never routed to legacy |
 | `bin/ledger-lock.py` | shared ledger writer lock + ledger-only-dirt helper: `append` (bounded `flock` on `<ledger>.lock`, one whole-line `O_APPEND` write), `dirt`/`commit` (tolerated-ledger classification; explicit-path audit commit under the writer locks), `retry-count`; used by `log-round.sh`, `merge-sequencer.sh`, `audit-log.py`, `review-attestation.py` — see "Concurrent ledger writers and ledger-only dirt" |
 | `bin/merge-sequencer.sh` | serializes concurrent merges to `main`; validates `--worktree` is an ACTUAL linked worktree of `--repo` (matching `git-common-dir`) before doing anything else, refusing an independent/stale clone; re-invokes `verify-gate.sh` fresh inside a singleton lock immediately before merging; confirms `--branch` itself resolves to exactly `--checked-sha` (`BRANCH_MISMATCH` otherwise); refuses before merging if `$repo` already has an unrelated in-progress merge/dirty state (excluding the EXACT path of its own lock dir — and its ledger file only for a non-tolerated in-repo `SM_MERGE_LEDGER` override or under `SM_STRICT_CLEAN=1` — never a basename match, from that check); on its own merge attempt failing, distinguishes a real content conflict (`MERGE_CONFLICT`, `git ls-files -u` non-empty) from a policy-hook rejection with no actual conflict (`MERGE_REJECTED`), aborting cleanly either way; never rebases, never reverts a landed local merge on push failure; a genuine push race (origin advanced, or a concurrent server-side ref-transaction race — both distinguished from a real hook/protected-branch rejection by git's own client-generated framing, never by the hook's own message text) is recovered automatically, lock held throughout, bounded at 3 total push attempts (`PUSH_RACE_RECOVERED`/`PUSH_RACE_EXHAUSTED`); a LOCAL `pre-push` hook (no `remote: ` framing at all) disables this text-based race detection entirely for that repo, by design — checked before the first push and monotonically re-checked (never reset once true) before every retry, so a self-deleting hook or one installed mid-recovery can't evade it; `--preflight-only` checks for a conflict via `git merge-tree --write-tree` without ever acquiring the lock or touching `$repo`'s working tree/index/branch-refs/ledger; prints an advisory pre-merge version/docs-sync reminder right before every real merge (never on `--preflight-only`); append-only `audit/merge-ledger.jsonl` with a closed reason-code enum, and a ledger-write failure itself is a loud stderr `WARNING`, never a silent loss; `--via-pr` (opt-in) routes the merge through a GitHub PR with CI, an answered-hold check (`hold.py check-merge`) and the lock held across the PR lifecycle, building `P` on `origin/<base>` (never the local base) with local `audit: ledgers` commits carried in by a merge — a carry conflict auto-resolved only for pure-append ledgers (origin's lines first), anything else `DIVERGED` (`MERGE_CONFLICT`, exit 3, nothing pushed) — see "PR mode" |
@@ -842,7 +896,7 @@ dead, and it never auto-releases or auto-tears-down anything on its own.
 | `bin/lessons/debugging/` | subdirectory for debugging-related lessons |
 | `bin/lessons/testing/` | subdirectory for testing-related lessons |
 | `bin/lessons/workflow/` | subdirectory for workflow-related lessons |
-| `bin/teardown-check.sh` | advisory post-teardown scan: worktree / `sm/<id>` branch / herdr pane-agent / claim-ledger.py entry for a task-id — exit 0 clean, nonzero if anything's still present; degrades an unreachable herdr check to its own "unknown" line rather than a false "clean", without blocking a genuinely clean headless teardown. Accepted limitation: the herdr check covers maker agents only, never a leaked checker pane (no task-id-derived pane identity exists in this repo's current herdr integration) |
+| `bin/teardown-check.sh` | advisory post-teardown scan: worktree / `sm/<id>` branch / herdr pane-agent / claim-ledger.py entry for a task-id — exit 0 confirmed clean, 1 present, 3 UNKNOWN; degrades an unreachable herdr check to its own "unknown" line rather than a false "clean", with exit 3 (UNKNOWN/UNVERIFIED), never cleanup success. Explicit `--no-herdr` skips that check for an intentionally headless task. Accepted limitation: the herdr check covers maker agents only, never a leaked checker pane (no task-id-derived pane identity exists in this repo's current herdr integration) |
 | `bin/close-out.sh` | mechanical post-integration teardown for one task, from the primary checkout — the SOP teardown step as ONE fail-closed command instead of a manual checklist: verifies the `sm/<task-id>` branch is merged into the integration base (default `origin/main`) and the worktree clean before destroying anything; worktree removed via `herdr worktree remove` (panes close with the workspace) or plain `git worktree remove` fallback, never `--force` over a dirty tree; branch deleted with plain `-d` (refuses unmerged tips); claim released via `claim-ledger.py release --token` and kept open while the branch is unmerged (unmerged work is still owned work); exit 0 = torn down or nothing left, exit 1 = REFUSE listing every failing condition (mirrors `verify-gate.sh` reporting); identical invocation for a supervisor or an operator who took over mid-loop; `--selfcheck` proves merged-teardown, wrong-token-refused, unmerged-kept, dirty-refused paths hermetically in a throwaway fixture repo |
 | `bin/pr-review-state.py` | CI review memory in append-only bot comments: selects the LATEST trusted state for the repo+PR (head-SHA ancestry is informational only — `prior_relation` `ancestor`/`rewritten`/`unknown` — since amended PRs never keep ancestors), renders the next versioned comment (maintainer waivers, effective gate verdict bounded by the strict `verdict.py` result passed as required `--checker-verdict` — a waiver never upgrades `error`/ambiguous; all persisted fields type-validated, context cursor, neutralised untrusted text, state JSON without `<`/`>`), plus `prior-md`, `history`, `next-link` helpers |
 | `bin/pr-review-context.py` | builds the untrusted, capped, incremental PR/Jira context file, the read cursor and the verified maintainer waivers (non-author OWNER/MEMBER, unedited, line-start `secondmate:waive F-<id> <reason>`) consumed by `reusable-review.yml` |

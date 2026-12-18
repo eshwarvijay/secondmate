@@ -13,6 +13,8 @@ enqueue rejected) | 2 usage."""
 import argparse, json, os, re, subprocess, sys, time
 
 SHA = re.compile(r"[0-9a-f]{40}")
+REQUEST_DEADLINE = None
+ENTRY_STATES = {"QUEUED", "AWAITING_CHECKS", "MERGEABLE", "UNMERGEABLE", "LOCKED"}
 Q_CFG = ("query($owner:String!,$name:String!,$branch:String!){repository(owner:$owner,name:$name)"
          "{mergeQueue(branch:$branch){id configuration{mergeMethod}}}}")
 Q_PR = ("query($owner:String!,$name:String!,$branch:String!,$number:Int!){repository(owner:$owner,name:$name)"
@@ -32,8 +34,12 @@ def clean(x, n=300):
 
 def gh(repo, *args):
     env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1", GH_PAGER="cat")
+    timeout = 30 if REQUEST_DEADLINE is None else max(1, min(30, REQUEST_DEADLINE - time.monotonic()))
     try:
-        p = subprocess.run(["gh", *args], cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        p = subprocess.run(["gh", *args], cwd=repo, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Exit(9, "gh request timed out; remote PR/queue state is UNKNOWN (not cancelled)")
     except OSError as e:
         raise Exit(9, "cannot run gh: %s" % clean(e))
     return p.returncode, p.stdout, p.stderr
@@ -74,7 +80,9 @@ def graphql(repo, query, owner, name, base, number=None):
 
 
 def check_queue(repo_data, base):
-    q = repo_data.get("mergeQueue")
+    if "mergeQueue" not in repo_data:
+        raise Exit(9, "merge queue configuration missing from response (UNKNOWN)")
+    q = repo_data["mergeQueue"]
     if q is None:
         raise Exit(12, "REFUSE: no GitHub merge queue is configured for branch '%s'. Not bypassed; configure it by hand." % clean(base))
     try:
@@ -82,7 +90,7 @@ def check_queue(repo_data, base):
         qid = q["id"]
     except (KeyError, TypeError):
         raise Exit(9, "merge queue configuration unreadable (unknown infrastructure) -- failing closed")
-    if not isinstance(qid, str) or not isinstance(method, str):
+    if not isinstance(qid, str) or not qid or not isinstance(method, str):
         raise Exit(9, "merge queue configuration malformed -- failing closed")
     if method != "MERGE":
         raise Exit(12, "REFUSE: merge queue for '%s' uses mergeMethod=%s; only MERGE keeps the reviewed sha an ancestor of the base." % (clean(base), clean(method, 40)))
@@ -95,10 +103,16 @@ def read_pr(p):
         if not isinstance(p, dict):
             raise TypeError
         state, head, base = p["state"], p["headRefOid"], p["baseRefName"]
-        mc = p.get("mergeCommit")
-        oid = mc.get("oid") if isinstance(mc, dict) else None
-        e = p.get("mergeQueueEntry")
-        es = (e.get("state") or "UNKNOWN") if isinstance(e, dict) else None
+        mc = p["mergeCommit"]
+        if mc is not None and (not isinstance(mc, dict) or not isinstance(mc.get("oid"), str)):
+            raise TypeError
+        oid = mc["oid"] if mc is not None else None
+        e = p["mergeQueueEntry"]
+        if e is not None:
+            if (not isinstance(e, dict) or not isinstance(e.get("id"), str) or not e["id"]
+                    or not isinstance(e.get("state"), str) or e["state"] not in ENTRY_STATES):
+                raise TypeError
+        es = e["state"] if e is not None else None
         if not all(isinstance(x, str) for x in (state, head, base)):
             raise TypeError
     except (KeyError, TypeError, AttributeError):
@@ -113,10 +127,12 @@ def cmd_discover(a):
 
 
 def cmd_merge(a):
+    global REQUEST_DEADLINE
     if not SHA.fullmatch(a.head):
         raise Exit(2, "--head must be a full 40-hex sha")
-    owner, name = resolve_repo(a.repo)
     deadline = time.monotonic() + a.timeout
+    REQUEST_DEADLINE = deadline
+    owner, name = resolve_repo(a.repo)
     enqueued = False
     errs = misses = 0
     miss_since = None
@@ -127,8 +143,7 @@ def cmd_merge(a):
     while True:
         try:
             r = graphql(a.repo, Q_PR, owner, name, a.base, a.pr)
-            if first:
-                check_queue(r, a.base)
+            check_queue(r, a.base)  # Revalidate policy while waiting, not just before enqueue.
             state, head, base, oid, es = read_pr(r.get("pullRequest"))
             errs = 0
         except Exit as e:
@@ -156,6 +171,8 @@ def cmd_merge(a):
             else:
                 unknown_diag = False
                 if es is not None:
+                    if es == "UNMERGEABLE":
+                        raise Exit(10, "PR #%d queue entry is UNMERGEABLE; inspect its checks/reviews. Resources retained." % a.pr)
                     seen_entry, misses, miss_since = True, 0, None
                     diag = "queued (entry state %s)" % clean(es, 40)
                 else:
@@ -202,8 +219,12 @@ def main(argv):
             s.add_argument("--head", required=True)
             s.add_argument("--timeout", type=int, default=1800)
             s.add_argument("--interval", type=int, default=20)
-            s.add_argument("--grace", type=int, default=int(os.environ.get("SM_QUEUE_GRACE", "60")))
+            s.add_argument("--grace", type=int, default=os.environ.get("SM_QUEUE_GRACE", "60"))
     a = ap.parse_args(argv)
+    if os.environ.get("SM_TEAM_MODE", "") not in ("", "0", "1"):
+        ap.error("invalid SM_TEAM_MODE: want 0 or 1 (no remote requests made)")
+    if a.cmd == "merge" and (a.pr <= 0 or min(a.timeout, a.interval, a.grace) < 0):
+        ap.error("--pr must be positive; timeout, interval and grace must be nonnegative")
     try:
         {"discover": cmd_discover, "merge": cmd_merge}[a.cmd](a)
     except Exit as e:

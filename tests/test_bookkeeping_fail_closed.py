@@ -108,6 +108,26 @@ def test_invalid_mode_rejects_before_writes_hold(tmp_path):
     assert list(work.iterdir()) == []
 
 
+@pytest.mark.parametrize("command", ["add", "migrate", "reindex"])
+def test_direct_audit_writers_validate_mode_before_any_write(tmp_path, monkeypatch, command):
+    import io
+    from types import SimpleNamespace
+    work = tmp_path / "work"; work.mkdir()
+    body = tmp_path / "legacy.md"
+    body.write_text("## 2026-01-01 — t\n\nbody\n")
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("SM_TEAM_MODE", "typo")
+    monkeypatch.setenv("SM_AUDIT_DIR", str(work / "audit"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("body\n"))
+    spec = importlib.util.spec_from_file_location("audit_direct_mode", BIN / "audit-log.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    args = SimpleNamespace(type="flow", task="t", date="2026-01-01", title="t",
+                           body_file=None, force=False, file=str(body))
+    with pytest.raises(SystemExit, match="invalid SM_TEAM_MODE"):
+        getattr(mod, "cmd_" + command)(args)
+    assert list(work.iterdir()) == []
+
+
 def test_invalid_mode_rejects_before_writes_audit_log(tmp_path):
     env = env_for(tmp_path, SM_TEAM_MODE="typo", SM_AUDIT_DIR=str(tmp_path / "audit"))
     body = tmp_path / "body.md"

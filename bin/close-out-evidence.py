@@ -105,10 +105,12 @@ def herdr_owner(wt):
     ws = herdr_json("workspace", "list")
     panes = herdr_json("pane", "list")
     if ws is not None and not (isinstance(ws.get("workspaces"), list) and all(
-            isinstance(w, dict) and isinstance(w.get("workspace_id"), str) for w in ws["workspaces"])):
+            isinstance(w, dict) and isinstance(w.get("workspace_id"), str) and w["workspace_id"].strip()
+            for w in ws["workspaces"])):
         unknown.append("herdr workspace list: schema invalid"); ws = None
     if panes is not None and not (isinstance(panes.get("panes"), list) and all(
-            isinstance(p, dict) and isinstance(p.get("workspace_id"), str) for p in panes["panes"])):
+            isinstance(p, dict) and isinstance(p.get("workspace_id"), str) and p["workspace_id"].strip()
+            for p in panes["panes"])):
         unknown.append("herdr pane list: schema invalid"); panes = None
     if ws is None or panes is None or len(unknown) > n:
         return False, None

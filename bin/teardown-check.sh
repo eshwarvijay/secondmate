@@ -10,7 +10,7 @@
 #         3 = nothing found present but some state is UNKNOWN -- NOT a successful cleanup.
 #   teardown-check.sh --selfcheck
 #
-# Advisory only: a nonzero exit signals "something is still around", never a hard failure the caller
+# Advisory only: a nonzero exit signals present OR UNKNOWN state, never a hard failure the caller
 # must treat as fatal -- the supervisor (a prose-synthesizing loop, not a `set -e` shell script) decides
 # what to do with the signal. Degrades gracefully when herdr/HERDR_ENV isn't available (this repo also
 # runs fully headless via new-worktree.sh): that case is reported as its own "unknown" condition, never
@@ -32,6 +32,11 @@
 # scope here; matches this repo's own precedent for other accepted, documented-not-chased gaps (e.g.
 # pi-scope-guard's /scope-guard-marker gap, sync-worktree-skills' ancestor-dangling-symlink gap).
 set -euo pipefail
+
+case "${SM_TEAM_MODE:-}" in
+  ""|0|1) ;;
+  *) echo "invalid SM_TEAM_MODE: want 0 or 1 (no queries made)" >&2; exit 2;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXTRA_AGENTS=() NO_HERDR=0
@@ -405,10 +410,9 @@ dirty=0
 any_unknown=0
 
 # worktree, herdr, and claim can each report a real "unknown" (the check itself couldn't be
-# performed) alongside present/clean; only "present" ever sets dirty, matching _herdr_agent_state's
-# own established convention -- "unknown" is reported honestly but never forces a false "incomplete"
-# on its own (a headless run with no herdr, or a transiently-unreadable producer, must not
-# permanently block an otherwise-clean teardown from reporting success). _check_branch stays a plain
+# performed) alongside present/clean; only "present" sets dirty, while UNKNOWN sets
+# any_unknown and prevents success (exit 3). Explicit --no-herdr skips that check for
+# intentionally headless tasks; an unreadable producer is never waved through. _check_branch stays a plain
 # boolean -- it's a single unpiped `git rev-parse --verify`, not one of the two producer|grep-shaped
 # checks this round's fix targets.
 wt_state="$(_check_worktree "$repo" "$task_id")"

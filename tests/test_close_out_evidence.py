@@ -347,6 +347,27 @@ def test_herdr_malformed_pane_paths_are_unknown(e, pane):
     e.kept()
 
 
+@pytest.mark.parametrize("location", ["workspace", "pane"])
+@pytest.mark.parametrize("workspace_id", ["", " ", "\t"])
+def test_blank_herdr_workspace_identity_is_unknown_not_git_fallback(e, location, workspace_id):
+    import json
+    e.make_task()
+    workspaces = [{"workspace_id": workspace_id if location == "workspace" else "w1",
+                   "worktree": {"checkout_path": os.path.realpath(e.wt)}}]
+    panes = [] if location == "workspace" else [{"pane_id": "p", "workspace_id": workspace_id,
+                                                 "cwd": "/elsewhere", "foreground_cwd": None}]
+    ws = json.dumps({"result": {"workspaces": workspaces}})
+    ps = json.dumps({"result": {"panes": panes}})
+    e.herdr(f'''case "$1 $2" in
+"workspace list") echo '{ws}';;
+"pane list") echo '{ps}';;
+*) echo 'destructive command must not run' >&2; exit 99;;
+esac''')
+    result = e.close(backend="herdr")
+    assert result.returncode == 3 and "schema" in result.stderr, result.stderr
+    e.kept()
+
+
 def test_herdr_plain_workspace_is_clean_nonownership(e):
     e.make_task()
     e.herdr('case "$1 $2" in\n"workspace list") echo \'{"id":"a","result":{"workspaces":[{"workspace_id":"w9","worktree":null},{"workspace_id":"w8"}]}}\';;\n'

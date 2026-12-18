@@ -54,6 +54,7 @@ def _ledger_lock_mod():
 @contextlib.contextmanager
 def _audit_lock():
     """Exclusive writer lock <audit dir>/INDEX.md.lock around add/reindex/migrate (bounded wait, SM_LEDGER_LOCK_TIMEOUT)."""
+    _team_mode()  # Direct API callers must refuse invalid mode BEFORE creating the lock.
     ll = _ledger_lock_mod()
     try:
         fd = ll.acquire(str(_audit_dir() / "INDEX.md.lock"))
@@ -188,6 +189,7 @@ def _iter_entries(kind):
 
 
 def cmd_add(args):
+    _team_mode()  # Before reading stdin/body files as well as before any filesystem mutation.
     if args.type not in ("flow", "decision"):
         sys.exit(f"invalid --type {args.type!r}: must be flow or decision")
     if not _valid_task_id(args.task):

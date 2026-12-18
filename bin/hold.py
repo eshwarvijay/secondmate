@@ -32,7 +32,8 @@
                                                                         SHA; batch hold: T's entry has checked_sha
                                                                         == SHA AND T is in the answer's approved
                                                                         list). Otherwise exit 1, reason on stderr.
-                                                                        Optional --repo PATH, --base REF (default main), --branch NAME. With env SM_HOLD_DELTA_EQUIVALENCE=1, a hold
+                                                                        Optional --repo PATH, --base REF (default main), --branch NAME. In legacy mode only, with env
+SM_HOLD_DELTA_EQUIVALENCE=1, a hold
                                                                         may also stand for a LATER tip T when the held sha H is an ancestor of T, every commit since H is a
                                                                         clean merge of base or touches only audit/ or decisions.jsonl, and no file the task itself changed
                                                                         differs between H and T (any uncertainty refuses); a delta acceptance appends ONE `hold_reused` line
@@ -479,7 +480,9 @@ DELTA_ENV = "SM_HOLD_DELTA_EQUIVALENCE"
 
 
 def _delta_enabled():
-    return os.environ.get(DELTA_ENV) == "1"
+    # The legacy path-only audit exemption is not sufficient approval evidence for team mode.
+    # Queue candidates can advance independently without changing the approved task SHA.
+    return not _team() and os.environ.get(DELTA_ENV) == "1"
 
 
 def _is_ledger_path(path):

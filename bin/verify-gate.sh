@@ -27,6 +27,7 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
+case "${SM_TEAM_MODE:-}" in 0|1|'') ;; *) echo "invalid SM_TEAM_MODE: $SM_TEAM_MODE (want 0 or 1)" >&2; exit 2;; esac
 
 # _wt_status <wt> -> sets ST (porcelain text) and returns git's own exit status. An unreadable status
 # (corrupt index, git failure) must REFUSE -- it must never collapse into an empty string == "clean".
@@ -40,7 +41,7 @@ _inprogress() {
     p="$(git -C "$wt" rev-parse --git-path "$n" 2>/dev/null)" || return 2
     [ -n "$p" ] || return 2
     case "$p" in /*) ;; *) p="$wt/$p";; esac
-    [ -e "$p" ] && found+=("$n")
+    { [ -e "$p" ] || [ -L "$p" ]; } && found+=("$n")
   done
   [ "${#found[@]}" -eq 0 ] || printf '%s ' "${found[@]}"
   return 0
@@ -64,7 +65,7 @@ gate() {  # gate <worktree> <base> <checked_sha> <test_cmd> [allow...] ; prints 
   if [ "$irc" -ne 0 ]; then fail+=("cannot determine in-progress git operations -- unknown, refusing")
   elif [ -n "$ip" ]; then fail+=("git operation in progress: ${ip% }"); fi
   # base must resolve
-  local base_sha=""; base_sha="$(git -C "$wt" rev-parse --verify "${base}^{commit}" 2>/dev/null || true)"
+  local base_sha=""; base_sha="$(git -C "$wt" rev-parse --verify "${base}^{commit}" 2>/dev/null)" || base_sha=""
   [ -n "$base_sha" ] || fail+=("base ref '$base' does not resolve")
   local head=""; head="$(git -C "$wt" rev-parse --verify 'HEAD^{commit}' 2>/dev/null)" || head=""
   if [ -z "$head" ]; then
@@ -87,12 +88,18 @@ gate() {  # gate <worktree> <base> <checked_sha> <test_cmd> [allow...] ; prints 
       fail+=("head moved since checker verdict: checked=$checked now=$head (RE-RUN THE CHECKER)")
     fi
   fi
-  # scope drift (opt-in, advisory declaration vs evidence): any drift OR unknown refuses.
+  # Scope is authored work since the common ancestor, not new upstream files absent from this
+  # branch. The standalone helper remains an endpoint comparison to its explicit --base.
   if [ "${#allow[@]}" -gt 0 ] && [ -n "$base_sha" ]; then
-    local -a aargs=(); local a
+    local -a aargs=(); local a scope_base=""
+    scope_base="$(git -C "$wt" merge-base "$base_sha" "$head" 2>/dev/null)" || scope_base=""
     for a in "${allow[@]}"; do aargs+=(--allow "$a"); done
     local sout src2=0
-    sout="$(python3 "$GATE_DIR/scope-drift.py" --worktree "$wt" --base "$base_sha" "${aargs[@]}" 2>&1)" || src2=$?
+    if [ -z "$scope_base" ]; then
+      sout="UNKNOWN: cannot resolve scope fork point"; src2=2
+    else
+      sout="$(python3 "$GATE_DIR/scope-drift.py" --worktree "$wt" --base "$scope_base" "${aargs[@]}" 2>&1)" || src2=$?
+    fi
     case "$src2" in
       0) ;;
       1) fail+=("scope drift: $(printf '%s\n' "$sout" | grep '^DRIFT:' | sed 's/^DRIFT: *//; s/ (.*//' | paste -sd, -)");;
@@ -139,5 +146,8 @@ fi
 [ -n "$checked_sha" ] || { echo "need --checked-sha (the exact commit the checker reviewed); refusing to gate without it" >&2; exit 2; }
 if [ "${#allow_paths[@]}" -eq 0 ] && [ -n "${SM_ALLOWED_PATHS:-}" ]; then
   while IFS= read -r _l; do [ -n "${_l// }" ] && allow_paths+=("$_l"); done <<< "$SM_ALLOWED_PATHS"
+fi
+if [ "${SM_TEAM_MODE:-}" = 1 ] && [ "${#allow_paths[@]}" -eq 0 ]; then
+  echo "need --allow PATH_OR_GLOB or SM_ALLOWED_PATHS: declared scope is required in team mode" >&2; exit 2
 fi
 gate "$worktree" "$base" "$checked_sha" "$test_cmd" ${allow_paths[@]+"${allow_paths[@]}"}

@@ -23,6 +23,7 @@ Exit: 0 none | 1 conflicts | 3 unknown | 2 usage.
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -54,6 +55,9 @@ def _class(op):
 
 
 def fetch_prs(repo, limit):
+    mode = os.environ.get("SM_TEAM_MODE", "")
+    if mode not in ("", "0", "1"):
+        raise ValueError(f"invalid SM_TEAM_MODE={mode!r}; want 0 or 1 (no remote requests made)")
     try:
         p = subprocess.run(["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", str(limit),
                             "--json", "number,title,url,body"], capture_output=True, text=True, timeout=120)
@@ -110,6 +114,9 @@ def main(argv):
         return 2
     try:
         prs = fetch_prs(a.repo, a.limit)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
     except RuntimeError as e:
         print("SCOPE-OVERLAP: unknown")
         print(f"UNKNOWN: {e} -- this is NOT a 'no conflicts' result; other PRs' scopes were not read")
