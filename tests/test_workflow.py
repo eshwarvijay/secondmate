@@ -211,7 +211,9 @@ def test_repo_tests_workflow_is_pinned_least_privilege_and_runs_the_docker_repro
     p = ROOT.joinpath(".github", "workflows", "tests.yml"); t = p.read_text(); w = yaml.safe_load(t)
     assert set(w[True]) == {"pull_request", "push"} and w[True]["push"]["branches"] == ["main"]
     assert w["permissions"] == {"contents": "read"} and "secrets." not in t and "permissions" not in w["jobs"]["tests"]
-    assert w["jobs"]["tests"]["runs-on"] == "ubuntu-latest"
+    # Keep the runner compatible with the exact interpreter: ubuntu-latest moved
+    # to 26.04, which has no setup-python build for the pinned Python 3.12.10.
+    assert w["jobs"]["tests"]["runs-on"] == "ubuntu-24.04"
     uses = [s["uses"] for s in w["jobs"]["tests"]["steps"] if "uses" in s]
     assert uses and all(re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", u) for u in uses)
     assert all(re.search(re.escape(u) + r" # v\d", t) for u in uses)
