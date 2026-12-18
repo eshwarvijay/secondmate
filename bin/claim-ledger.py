@@ -4,6 +4,11 @@
 """claim-ledger.py -- atomic task-id claims so concurrently-running sub-agent-supervisors (each in its own
 git worktree) never work the same task at once.
 
+SCOPE OF COORDINATION: this ledger is a LOCAL file (one clone / its worktrees on one machine). It does NOT
+coordinate across laptops or clones. Cross-colleague ownership belongs in a shared system -- GitHub issue/PR
+bodies with `Secondmate-Scope:` lines, compared read-only by bin/scope-overlap.py. A `conflicts` exit 0
+here means only "no conflicting claim in THIS local ledger".
+
   claim-ledger.py claim   --task-id ID --owner LABEL [--scope K:KEY=OP]     -> claims ID iff no open claim
                                                                                 exists; prints a --token the
                                                                                 caller must save to release it.
