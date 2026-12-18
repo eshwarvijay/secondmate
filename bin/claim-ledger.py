@@ -102,6 +102,19 @@ except ImportError:  # non-Unix (e.g. Windows) -> best-effort, no locking
 _SCRIPT_PATH = os.path.abspath(__file__)
 
 
+def _team_mode():
+    value = os.environ.get("SM_TEAM_MODE", "")
+    if value not in ("", "0", "1"):
+        print(f"invalid SM_TEAM_MODE={value!r}; want 0 or 1", file=sys.stderr)
+        raise SystemExit(2)
+    return value == "1"
+
+
+def _unknown(message):
+    print(f"UNKNOWN: claim ledger {message}; refusing", file=sys.stderr)
+    raise SystemExit(3)
+
+
 def _default_ledger_path():
     """Resolve the ledger path when SM_CLAIM_LEDGER and SM_LOOP_STATE are both unset. Anchoring to plain
     CWD would defeat the entire point of this script: every herdr-launched sub-agent-supervisor runs with
@@ -136,6 +149,8 @@ def _default_ledger_path():
             return anchor / ".secondmate" / "claims.jsonl"
     except OSError:
         pass  # git not installed/found -- fall through to the loud-warning CWD-relative fallback below
+    if _team_mode():
+        _unknown("cannot resolve its shared git-common-dir (set an explicit SM_CLAIM_LEDGER outside git)")
     sys.stderr.write(
         "WARNING: claim-ledger.py could not resolve a git-common-dir (not inside a git repo, or git not "
         "found) -- falling back to a CWD-relative ./.secondmate/claims.jsonl, which will NOT be shared "
@@ -192,9 +207,24 @@ def _recs():
     global _BAD
     _BAD = 0
     recs = []
-    if not LEDGER.exists():
+    team = _team_mode()
+    if team:
+        import stat
+        try:
+            mode = LEDGER.lstat().st_mode
+        except FileNotFoundError:
+            return recs
+        except OSError as e:
+            _unknown(f"cannot inspect {LEDGER}: {e}")
+        if not stat.S_ISREG(mode):
+            _unknown(f"{LEDGER} is not a regular file")
+    elif not LEDGER.exists():
         return recs
-    for line in LEDGER.read_text(errors="replace").splitlines():
+    try:
+        text = LEDGER.read_text(encoding="utf-8", errors="strict" if team else "replace")
+    except (OSError, UnicodeError) as e:
+        _unknown(f"cannot read {LEDGER}: {e}")
+    for line in text.splitlines():
         if not line.strip():
             continue
         try:
@@ -216,6 +246,8 @@ def _recs():
             recs.append(o)
         else:
             _BAD += 1
+    if team and _BAD:
+        _unknown(f"has {_BAD} malformed line(s) in {LEDGER}")
     return recs
 
 
@@ -244,9 +276,21 @@ def open_claims(recs=None):
     """Fold the ledger to {task_id: currently-open claim record}. This is THE ONE fold primitive that
     both `status` and `steal` use -- steal re-folds fresh, inside the lock, immediately before deciding,
     never trusting an earlier separately-fetched status call (closes the TOCTOU class the committee flagged)."""
-    recs = _recs() if recs is None else recs
+    from_disk = recs is None
+    recs = _recs() if from_disk else recs
+    strict = from_disk and _team_mode()
     open_by_task = {}
     for r in recs:
+        current = open_by_task.get(r["task_id"])
+        if strict:
+            if not _valid_task_id(r["task_id"]) or not r["owner"]:
+                _unknown("contains an invalid task/owner")
+            if r["ev"] == "claimed" and current is not None:
+                _unknown(f"contains conflicting claims for {r['task_id']}")
+            if r["ev"] == "stolen" and not (isinstance(r.get("reason"), str) and r["reason"].strip()):
+                _unknown("contains a steal without a human reason")
+            if r["ev"] == "released" and (current is None or current["owner"] != r["owner"]):
+                _unknown(f"contains a contradictory release for {r['task_id']}")
         if r["ev"] in ("claimed", "stolen"):
             open_by_task[r["task_id"]] = r
         elif r["ev"] == "released":
@@ -743,6 +787,7 @@ def main(argv):
     k = sub.add_parser("conflicts")
     k.add_argument("--scope", required=True)
     args = p.parse_args(argv)
+    _team_mode()  # Validate even with an explicit ledger path, before any mutation.
 
     if args.cmd in ("claim", "release", "steal", "token"):
         if not _valid_task_id(args.task_id):
