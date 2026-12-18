@@ -89,7 +89,8 @@ def fake(tmp_path):
     d = tmp_path / "fake"; d.mkdir()
     bindir = tmp_path / "bin"; bindir.mkdir()
     g = bindir / "gh"; g.write_text(FAKE_GH % {"py": sys.executable}); g.chmod(0o755)
-    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "FAKE_GH_DIR": str(d), "SM_QUEUE_GRACE": "0"}
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "FAKE_GH_DIR": str(d), "SM_QUEUE_GRACE": "0",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
     class F:
         def __init__(s): s.env, s.dir = env, d
@@ -280,6 +281,10 @@ def git(*a, cwd=None):
 def seq(tmp_path, fake):
     origin = tmp_path / "origin.git"; git("init", "-q", "--bare", "-b", "main", str(origin))
     prim = tmp_path / "prim"; git("init", "-q", "-b", "main", str(prim))
+    # Sequencer-created PR worktrees share this repository config. Never rely on
+    # the developer's global identity (fresh hosted runners have none).
+    git("config", "user.name", "t", cwd=prim)
+    git("config", "user.email", "t@x", cwd=prim)
     (prim / "file.txt").write_text("base\n"); (prim / "audit").mkdir()
     git("add", ".", cwd=prim); git("commit", "-qm", "init", cwd=prim)
     git("config", "url.%s.insteadOf" % origin, "https://github.com/own/repo.git", cwd=prim)
