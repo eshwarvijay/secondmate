@@ -104,34 +104,104 @@ def _valid_task_id(task_id):
     return isinstance(task_id, str) and bool(_TASK_ID_RE.match(task_id))
 
 
+_TEAM_MODULE = None
+
+
+def _team_events():
+    global _TEAM_MODULE
+    if _TEAM_MODULE is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "secondmate_team_events", pathlib.Path(__file__).resolve().parent / "team-events.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _TEAM_MODULE = module
+    return _TEAM_MODULE
+
+
+def _team():
+    """True iff SM_TEAM_MODE=1; an invalid value exits (never silently legacy)."""
+    try:
+        return _team_events().team_mode()
+    except Exception as e:
+        sys.exit(f"hold: {e}")
+
+
+def _valid_rec(o):
+    """The one record-shape rule shared by legacy ledger lines and team-mode event files."""
+    if not (isinstance(o, dict) and o.get("ev") in ("hold", "answer", "hold_reused") and isinstance(o.get("id"), str)):
+        return False
+    if o["ev"] == "answer":
+        # a valid answer is EITHER the original single-task shape ("a" present) OR a batch-hold
+        # answer ("approved"/"rejected" both present, as lists) -- an incomplete/mixed shape
+        # must not close a hold (finding #1's original rationale, extended to the new shape).
+        return "a" in o or (isinstance(o.get("approved"), list) and isinstance(o.get("rejected"), list))
+    return True
+
+
+def _identity(o):
+    return json.dumps({k: v for k, v in o.items() if k not in ("event_id", "event_kind", "ts")}, sort_keys=True)
+
+
+def _team_recs():
+    """Team-mode event records (kind 'hold'), FAIL CLOSED: any corrupt/unreadable/invalid event, or two
+    non-identical answers/holds for one id (e.g. two clones answering the same hold differently),
+    aborts -- an earlier approval is never accepted over unreadable or contradictory history."""
+    try:
+        events, _bad = _team_events().iter_events("hold", strict=True)
+    except Exception as e:
+        sys.exit(f"hold: team-mode history unreadable/corrupt -- refusing (fail closed): {e}")
+    for o in events:
+        if not _valid_rec(o):
+            sys.exit(f"hold: invalid event record {o.get('event_id')} -- refusing (fail closed)")
+    return events
+
+
+def _check_conflicts(recs):
+    seen = {}
+    for r in recs:
+        if r["ev"] in ("hold", "answer"):
+            k = (r["ev"], r["id"])
+            if k in seen and seen[k] != _identity(r):
+                sys.exit(f"hold: conflicting {r['ev']} records for id {r['id']} -- refusing (fail closed); "
+                         f"reconcile manually")
+            seen[k] = _identity(r)
+
+
 def _recs():
     # finding #6: parse tolerantly — skip malformed/incomplete lines but COUNT them, so `open` warns
     # (fail-closed) instead of a partial write silently hiding a pending decision.
     global _BAD
     _BAD = 0
     recs = []
-    if not LEDGER.exists():
-        return recs
-    for line in LEDGER.read_text(errors="replace").splitlines():   # finding #5: tolerate invalid UTF-8
-        if not line.strip():
-            continue
+    team = _team()
+    if LEDGER.exists():
         try:
-            o = json.loads(line)
-        except ValueError:
-            _BAD += 1; continue
-        if isinstance(o, dict) and o.get("ev") in ("hold", "answer", "hold_reused") and isinstance(o.get("id"), str):  # #5: id must be a hashable string
-            if o["ev"] == "answer":
-                # a valid answer is EITHER the original single-task shape ("a" present) OR a batch-hold
-                # answer ("approved"/"rejected" both present, as lists) -- an incomplete/mixed shape
-                # must not close a hold (finding #1's original rationale, extended to the new shape).
-                has_single = "a" in o
-                has_batch = isinstance(o.get("approved"), list) and isinstance(o.get("rejected"), list)
-                if not (has_single or has_batch):
-                    _BAD += 1; continue
-            recs.append(o)
-        else:
-            _BAD += 1
+            text = LEDGER.read_text(errors="replace")   # finding #5: tolerate invalid UTF-8
+        except OSError as e:
+            sys.exit(f"hold: cannot read {LEDGER} -- refusing (fail closed): {e}")
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                o = json.loads(line)
+            except ValueError:
+                _BAD += 1; continue
+            if _valid_rec(o):
+                recs.append(o)
+            else:
+                _BAD += 1
+    if team:
+        recs += _team_recs()   # legacy history first, then chronological events
+        _check_conflicts(recs)
     return recs
+
+
+def _fail_closed_on_bad():
+    """Decision-binding commands (answer, check-merge) refuse when the ledger has malformed lines:
+    a skipped line could be the record that supersedes/contradicts an approval."""
+    if _BAD:
+        sys.exit(f"hold: {_BAD} malformed line(s) in {LEDGER} -- refusing (fail closed); reconcile manually")
 
 
 _VERDICT_MODULE = None
@@ -200,6 +270,14 @@ def _build_digest(task_id, envelope):
 
 
 def _append(rec):
+    if _team():
+        # team mode: one new immutable event file, never an aggregate append; failure = failure
+        try:
+            path = _team_events().write_event("hold", rec)
+        except Exception as e:
+            sys.exit(f"hold: team-mode event write failed (no legacy fallback): {e}")
+        print(f"event: {path}", file=sys.stderr)
+        return
     # ONE os.write of the whole line on an O_APPEND fd (callers hold _ledger_lock for read-check-append)
     data = (json.dumps(rec) + "\n").encode("utf-8")
     fd = os.open(str(LEDGER), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
@@ -833,6 +911,7 @@ def main(argv):
     elif args.cmd == "answer":
         with _ledger_lock():   # C-fix: read-check-append is atomic vs concurrent answers
             recs = _recs()
+            _fail_closed_on_bad()
             hold_by_id = {r["id"]: r for r in recs if r["ev"] == "hold"}
             answered = {r["id"] for r in recs if r["ev"] == "answer"}
             if args.id not in hold_by_id:
@@ -920,6 +999,7 @@ def main(argv):
                   f"for past incidents of that).")
     elif args.cmd == "check-merge":
         recs = _recs()
+        _fail_closed_on_bad()
         why = _merge_refusal(recs, args.id, args.sha, args.task)
         if not why:
             return

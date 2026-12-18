@@ -228,6 +228,7 @@ def collect_curation(lessons_dir, ledger_path):
     for filepath, fm, _body in load_lessons(lessons_dir):
         parsed[str(filepath)] = fm
 
+    fb = _LL.feedback_counts()   # team-mode lesson-feedback events (event-id deduped), on top of the baseline
     ledger_rows = _read_ledger_rows(ledger_path)
     total_rows = len(ledger_rows)
     # set(): a row naming an id twice still names it once -- rows are counted per lesson, so one
@@ -246,6 +247,8 @@ def collect_curation(lessons_dir, ledger_path):
         if fm is None:
             _warn(f"{md}: {_explain_skipped(md)} -- reported with helpful=0 harmful=0")
         helpful, harmful = _counts(fm) if fm is not None else (0, 0)
+        eh, em = fb.get(lesson_id, (0, 0))
+        helpful, harmful = helpful + eh, harmful + em
         injections = row_count_by_id.get(lesson_id, 0)
         # A row that names this lesson counts toward injections, so it must NOT count toward
         # "rows that don't name it": the tally is total well-formed rows minus rows naming it.

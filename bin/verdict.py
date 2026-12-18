@@ -162,7 +162,27 @@ def _ledger_lock():
 
 
 def _record_lens_coverage(requested, covered, missing, verdict):
-    """Append one JSON line to audit/lens-coverage.jsonl."""
+    """Append one JSON line to audit/lens-coverage.jsonl -- or, under SM_TEAM_MODE=1, write one new
+    immutable event audit/events/lens-coverage/<unique-id>.json (no aggregate write; an invalid
+    SM_TEAM_MODE value aborts with exit 2 instead of silently using the legacy ledger)."""
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "secondmate_team_events", pathlib.Path(__file__).resolve().parent / "team-events.py")
+        te = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(te)
+        team = te.team_mode()
+    except Exception as e:
+        sys.stderr.write(f"error: {e}\n")
+        sys.exit(2)
+    if team:
+        try:
+            p = te.write_event("lens-coverage", {"timestamp": time.time(), "requested": requested,
+                                                 "covered": covered, "missing": missing, "verdict": verdict})
+            sys.stderr.write(f"lens-coverage event: {p}\n")
+        except Exception as e:
+            sys.stderr.write(f"warning: ledger write failed: {e}\n")
+        return
     try:
         with _ledger_lock():
             ledger_path = get_ledger_path()

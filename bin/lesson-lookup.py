@@ -4,6 +4,8 @@
 
 Usage: bin/lesson-lookup.py --task "<description>" [--task-id <id>]
        bin/lesson-lookup.py tag --lesson-id <id> --outcome helpful|harmful
+       bin/lesson-lookup.py tag --lesson-id <id> --outcome helpful|harmful --task-id <id> --evidence <ref>   (SM_TEAM_MODE=1)
+       bin/lesson-lookup.py propose --task-id <id> --evidence <ref> --title <t> --text <lesson text>      (SM_TEAM_MODE=1)
        bin/lesson-lookup.py mint --file <draft.md> [--category <cat>]
        bin/lesson-lookup.py selfcheck
 
@@ -33,6 +35,16 @@ frontmatter fields via a surgical, atomic text edit (never a full YAML
 round-trip) so every other line in the file -- tags, evidence, earned-in,
 the body -- is preserved byte-for-byte. This is supervisor judgment recorded
 after the fact, never an automated correlation against any other history.
+
+TEAM MODE (SM_TEAM_MODE=1): `tag` does NOT touch the lesson markdown. It requires --task-id and a
+concrete --evidence reference (>= 8 chars: a path, commit, PR/URL, finding id) and writes one immutable
+event audit/events/lesson-feedback/<unique-id>.json. Lookup and the curator compute effective counts as
+frontmatter counts (the frozen legacy BASELINE) + lesson-feedback events (deduped by event id), so
+lesson guidance stays immutable while tasks run and independent clones never conflict on a counter.
+`propose` records a candidate NEW lesson as an audit/events/lesson-proposal/ event tied to a task and
+evidence; it never installs anything -- a human reviews proposals (`team-events.py read --kind
+lesson-proposal`) and adopts one by authoring a draft and running `mint`. Checker findings alone never
+become rules. SM_TEAM_MODE values other than unset/0/1 are rejected (exit 2).
 
 `mint` validates and installs a brand-new, complete lesson draft (frontmatter
 + body, authored exactly like any shipped lesson) into bin/lessons/. It never
@@ -235,6 +247,8 @@ def select_lessons(lessons, task_text, cap=6):
     "all E4, always" inclusion guarantee holds regardless of their own helpful_count."""
     e4_lessons = []
     non_e4_lessons = []
+    fb = feedback_counts()
+    ldir = _lessons_dir()
 
     for filepath, fm, body in lessons:
         evidence = fm.get('evidence', 'E0')
@@ -242,7 +256,7 @@ def select_lessons(lessons, task_text, cap=6):
             e4_lessons.append((filepath, fm, body))
         else:
             score = score_lesson(body, fm.get('tags', []), task_text)
-            helpful, _harmful = _counts(fm)
+            helpful, _harmful = _effective_counts(fm, _lesson_id(filepath, ldir), fb)
             never_helpful = 1 if helpful == 0 else 0
             non_e4_lessons.append((filepath, fm, body, score, never_helpful))
 
@@ -271,10 +285,12 @@ def build_output(selected_lessons, exact_header):
     (X=helpful_count, Y=helpful_count+harmful_count) -- omitted entirely when there's no data yet, so
     an untagged lesson's line is unchanged from before this feature existed."""
     lines = [exact_header]
+    fb = feedback_counts()
+    ldir = _lessons_dir()
     for filepath, fm, body in selected_lessons:
         body_text = body.strip()
         text = body_text if body_text.startswith('- ') else f'- {body_text}'
-        helpful, harmful = _counts(fm)
+        helpful, harmful = _effective_counts(fm, _lesson_id(filepath, ldir), fb)
         total = helpful + harmful
         if total > 0:
             text = f'{text} (helpful {helpful}/{total})'
@@ -504,6 +520,102 @@ def _atomic_write(path, content):
         raise
 
 
+def _team_events():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("secondmate_team_events",
+                                                  pathlib.Path(__file__).resolve().parent / "team-events.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_MIN_EVIDENCE_LEN = 8
+
+
+def feedback_counts():
+    """{lesson_id: (helpful, harmful)} aggregated from team-mode lesson-feedback events. Event ids are
+    unique per file and deduped; malformed events (or any read failure) are skipped -- this feeds
+    ranking/reporting only and must never break lookup. Independent of SM_TEAM_MODE: mixed history
+    (legacy frontmatter baseline + events) is always combined."""
+    out = {}
+    try:
+        recs, _bad = _team_events().iter_events('lesson-feedback', strict=False)
+    except Exception:
+        return out
+    seen = set()
+    for r in recs:
+        eid = r.get('event_id')
+        if eid in seen:
+            continue
+        seen.add(eid)
+        lid, outcome = r.get('lesson_id'), r.get('outcome')
+        if not (isinstance(lid, str) and _LESSON_ID_RE.match(lid) and outcome in ('helpful', 'harmful')
+                and isinstance(r.get('task_id'), str) and _TASK_ID_RE.match(r['task_id'])
+                and isinstance(r.get('evidence'), str) and len(r['evidence'].strip()) >= _MIN_EVIDENCE_LEN):
+            continue
+        h, m = out.get(lid, (0, 0))
+        out[lid] = (h + 1, m) if outcome == 'helpful' else (h, m + 1)
+    return out
+
+
+def _effective_counts(fm, lesson_id, fb):
+    """Frontmatter baseline + team-mode feedback events for this lesson."""
+    h, m = _counts(fm)
+    eh, em = fb.get(lesson_id, (0, 0))
+    return h + eh, m + em
+
+
+def _arg_after(argv, flag):
+    for i, a in enumerate(argv):
+        if a == flag and i + 1 < len(argv):
+            return argv[i + 1]
+    return None
+
+
+def _team_mode_or_exit():
+    try:
+        return _team_events().team_mode()
+    except Exception as e:
+        sys.stderr.write(f"error: {e}\n")
+        sys.exit(2)
+
+
+def _valid_task_and_evidence(cmd, argv):
+    task = _arg_after(argv, '--task-id')
+    evidence = _arg_after(argv, '--evidence')
+    if not task or not _TASK_ID_RE.match(task):
+        sys.stderr.write(f"{cmd}: team mode requires a valid --task-id\n")
+        return None
+    if not evidence or len(evidence.strip()) < _MIN_EVIDENCE_LEN:
+        sys.stderr.write(f"{cmd}: team mode requires concrete --evidence (a path/commit/PR/finding reference, "
+                         f">= {_MIN_EVIDENCE_LEN} chars)\n")
+        return None
+    return task, evidence.strip()
+
+
+def cmd_propose(argv):
+    """`propose` -- record a candidate NEW lesson as a task-linked, evidence-backed event. Team mode only.
+    Installs nothing; a human adopts via a hand-authored draft + `mint`."""
+    if not _team_mode_or_exit():
+        sys.stderr.write("propose: requires SM_TEAM_MODE=1\n")
+        return 2
+    te = _valid_task_and_evidence('propose', argv)
+    title, text = _arg_after(argv, '--title'), _arg_after(argv, '--text')
+    if te is None or not title or not title.strip() or not text or not text.strip():
+        if te is not None:
+            sys.stderr.write("propose: --title and --text are required\n")
+        return 2
+    try:
+        path = _team_events().write_event('lesson-proposal', {
+            'task_id': te[0], 'evidence': te[1], 'title': title.strip(), 'text': text.strip(),
+            'status': 'proposed'})
+    except Exception as e:
+        sys.stderr.write(f"propose: event write failed: {e}\n")
+        return 1
+    print(f"recorded proposal {path} (human adoption required: author a draft and run `mint`)")
+    return 0
+
+
 def cmd_tag(argv):
     """`tag --lesson-id ID --outcome helpful|harmful` -- supervisor-recorded feedback on one lesson,
     made by direct observation during a specific task (see SKILL.md's own evidence-discipline
@@ -531,6 +643,22 @@ def cmd_tag(argv):
     if path is None:
         sys.stderr.write(f"tag: invalid or out-of-bounds --lesson-id {lesson_id_arg!r}\n")
         return 2
+
+    if _team_mode_or_exit():
+        te = _valid_task_and_evidence('tag', argv)
+        if te is None:
+            return 2
+        if not path.is_file():
+            sys.stderr.write(f"tag: no lesson file found for --lesson-id {lesson_id_arg!r} ({path})\n")
+            return 1
+        try:
+            ev = _team_events().write_event('lesson-feedback', {
+                'lesson_id': lesson_id_arg, 'outcome': outcome, 'task_id': te[0], 'evidence': te[1]})
+        except Exception as e:
+            sys.stderr.write(f"tag: team-mode event write failed (no legacy fallback): {e}\n")
+            return 1
+        print(f"recorded {lesson_id_arg} as {outcome} for task {te[0]} (event {ev})")
+        return 0
 
     # The read-increment-write cycle below is a real lost-update race without a lock: two concurrent
     # `tag` calls against the SAME lesson file (plausible now that a few sub-supervisors can run
@@ -3518,6 +3646,8 @@ if __name__ == '__main__':
         selfcheck()
     elif len(sys.argv) > 1 and sys.argv[1] == 'tag':
         sys.exit(cmd_tag(sys.argv[2:]))
+    elif len(sys.argv) > 1 and sys.argv[1] == 'propose':
+        sys.exit(cmd_propose(sys.argv[2:]))
     elif len(sys.argv) > 1 and sys.argv[1] == 'mint':
         sys.exit(cmd_mint(sys.argv[2:]))
     else:

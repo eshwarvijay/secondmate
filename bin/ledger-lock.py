@@ -23,6 +23,7 @@ import json, os, re, stat, subprocess, sys, tempfile, time
 JSONL = ("audit/lens-coverage.jsonl", "audit/merge-ledger.jsonl", "audit/metrics.jsonl", "decisions.jsonl")
 INDEX = "audit/INDEX.md"
 INDEX_LOCK = INDEX + ".lock"
+EVENTS_PREFIX = "audit/events/"  # team-mode (SM_TEAM_MODE=1) event store: audit/events/<kind>/<unique-id>.json
 NEW_ONLY = (("audit/flow/", ".md"), ("audit/decision/", ".md"), ("audit/reviews/", ".json"))
 NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 ALLOWED_XY = {" M", "M ", "MM", "A ", "AM", "??"}
@@ -142,6 +143,16 @@ def _tolerated(rel):
         return "index"
     if rel == INDEX_LOCK or rel in tuple(j + ".lock" for j in JSONL):
         return "lock"
+    if rel.startswith(EVENTS_PREFIX) and rel.endswith(".json"):
+        # team-mode event records: audit/events/<kind>/<unique-id>.json -- NEW-ONLY immutable files
+        # (each record is its own uniquely named file created via link(2); appends-by-create, never
+        # rewritten). Exactly ONE kind component + ONE id component, each a bare NAME (no nesting,
+        # no '..'), so a rogue nested dir or traversal attempt refuses like any other dirt.
+        mid = rel[len(EVENTS_PREFIX):-len(".json")]
+        parts = mid.split("/")
+        if len(parts) == 2 and all(NAME.match(p) for p in parts) and ".." not in parts:
+            return "new"
+        return None
     for pre, suf in NEW_ONLY:
         if rel.startswith(pre) and rel.endswith(suf):
             name = rel[len(pre):-len(suf)]
@@ -188,7 +199,16 @@ def _entry_ok(repo, top, prefix, rel, xy, kind):
     if kind == "lock":
         return xy == "??"
     if kind == "new":
-        return xy in ("??", "A ", "AM")
+        if xy not in ("??", "A ", "AM"):
+            return False
+        if rel.startswith(EVENTS_PREFIX):  # team-mode event: one valid JSON line, or it is not committable
+            try:
+                with open(os.path.join(top, prefix + rel), "rb") as f:
+                    data = f.read()
+            except OSError:
+                return False
+            return data.count(b"\n") == 1 and _valid_json_lines(data)
+        return True
     if kind == "index":
         return True  # regenerated in place
     try:
@@ -340,6 +360,10 @@ def selfcheck():
         ok = lambda txt: _run("tolerated", input=txt).returncode
         assert ok("audit/metrics.jsonl\naudit/flow/x.md\naudit/INDEX.md\n") == 0 and ok("") == 0
         assert ok("audit/metrics.jsonl\nbin/x.sh\n") == 1 and ok("audit/metrics.jsonl.lock\n") == 1 and ok("audit/flow/../x.md\n") == 1
+        # team-mode event store: new event files are tolerated dirt
+        assert ok("audit/events/metrics/20260101T000000Z-h-abc123.json\n") == 0
+        assert ok("audit/events/metrics/x.json\nbin/x.sh\n") == 1
+        assert ok("audit/events/metrics/sub/x.json\n") == 1 and ok("audit/events/../x.json\n") == 1
 
         # 2. lock timeout: loud, bounded, nonzero, nothing written
         T = os.path.join(root, "t.jsonl")
@@ -397,6 +421,21 @@ def selfcheck():
             _w(d, "audit/flow/a.md", "x"); git(d, "add", "--", "audit/flow/a.md"); git(d, "commit", "-q", "-m", "f")
             _w(d, "audit/flow/a.md", "y")
         case("flow-modified", modflow, True)
+        # 3b. team-mode (SM_TEAM_MODE=1) event store: audit/events/<kind>/<id>.json is NEW-ONLY
+        # dirt (tolerated + committable like flow/decision/reviews, content must be one valid JSON
+        # line), never rewritable. Nesting/traversal/bad names refuse.
+        case("events-new", lambda d: _w(d, "audit/events/metrics/20260101T000000Z-h-abc123.json", '{"n":1}\n'), False)
+        case("events-badjson", lambda d: _w(d, "audit/events/metrics/20260101T000000Z-h-bad.json", "{nope\n"), True)
+        case("events-nested", lambda d: _w(d, "audit/events/metrics/sub/x.json", "{}"), True)
+        case("events-dotdot", lambda d: _w(d, "audit/events/m/../x.json", "{}"), True)
+        case("events-badname", lambda d: _w(d, "audit/events/metrics/bad name.json", "{}"), True)
+        case("events-badext", lambda d: _w(d, "audit/events/metrics/x.txt", "x"), True)
+
+        def modev(d):
+            _w(d, "audit/events/metrics/20260101T000000Z-h-abc123.json", '{"n":1}\n')
+            git(d, "add", "--", "audit/events"); git(d, "commit", "-q", "-m", "e")
+            _w(d, "audit/events/metrics/20260101T000000Z-h-abc123.json", '{"n":9}\n')
+        case("events-rewritten", modev, True)
         d, out = case("exclude", lambda d: _w(d, "state/lock/pid", "1"), True)
         assert _run("dirt", "--repo", d, "--exclude", "state/lock").returncode == 0
         assert _run("dirt", "--repo", d, "--exclude", "state/loc").returncode == 1, "exclude is path-exact, not a string prefix"
