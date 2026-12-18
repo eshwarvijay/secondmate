@@ -31,7 +31,9 @@ MATCHING SEMANTICS (deterministic, documented, no fuzzy matching ever):
   - a pattern ending in "/" ("src/") matches every path under that directory
   - globs: "*" matches any run of chars EXCEPT "/" (gitignore-style, so "src/*" covers src/a.py but
     not src/sub/b.py); "**" matches across "/" ("src/**" covers nested paths); "?" matches one
-    non-"/" char; "[...]" char classes pass through ("[!...]" negates like gitignore)
+    non-"/" char; "[...]" char classes never match "/" (also when negated/ranged); "[!...]"/"[^...]"
+    negates like gitignore; malformed classes (unterminated, empty, "/" or backslash inside, reversed
+    range) are a usage error, never a guessed literal
   - when several rules match one path, the FIRST declared one is reported (rules keep declaration
     order; matching itself is order-independent)
   - a leading "/" is rejected: patterns are already root-anchored by definition
@@ -70,6 +72,46 @@ def _git(worktree, args, what):
     return p.stdout
 
 
+def _charclass(pattern, i):
+    """Parse '[...]' at pattern[i] -> (regex, next_index). Never matches '/'. A negated class ('[!..]'
+    or '[^..]') is regex-wise '(?!/)[^..]'. An unterminated/empty/malformed class raises ValueError
+    (usage error, fail closed) rather than being guessed at as a literal."""
+    j = i + 1
+    neg = False
+    if j < len(pattern) and pattern[j] in "!^":
+        neg = True
+        j += 1
+    items = []
+    first = True
+    while True:
+        if j >= len(pattern):
+            raise ValueError(f"unterminated character class in {pattern!r}")
+        ch = pattern[j]
+        if ch == "]" and not first:
+            j += 1
+            break
+        first = False
+        if ch == "/":
+            raise ValueError(f"'/' inside a character class in {pattern!r}")
+        if ch == "[" and pattern.startswith("[:", j):
+            raise ValueError(f"POSIX class not supported in {pattern!r}")
+        if ch == "\\":
+            raise ValueError(f"backslash in character class in {pattern!r}")
+        if j + 2 < len(pattern) and pattern[j + 1] == "-" and pattern[j + 2] != "]":
+            hi = pattern[j + 2]
+            if hi == "/" or hi in "[\\" or hi < ch:
+                raise ValueError(f"bad range in character class in {pattern!r}")
+            items.append(re.escape(ch) + "-" + re.escape(hi))
+            j += 3
+        else:
+            items.append(re.escape(ch))
+            j += 1
+    if not items:
+        raise ValueError(f"empty character class in {pattern!r}")
+    body = "".join(items)
+    return ("(?!/)[^" + body + "]" if neg else "(?!/)[" + body + "]"), j
+
+
 def _translate(pattern):
     """glob pattern -> compiled regex, with gitignore-style `*`/`?` NOT crossing '/' and `**` crossing."""
     i, out = 0, "^"
@@ -90,16 +132,9 @@ def _translate(pattern):
             out += "[^/]"
             i += 1
         elif c == "[":
-            j = pattern.find("]", i + 1)
-            if j == -1:
-                out += re.escape(c)
-                i += 1
-            else:
-                cls = pattern[i + 1:j]
-                if cls.startswith("!"):
-                    cls = "^" + cls[1:]
-                out += "[" + cls + "]"
-                i = j + 1
+            cls, nxt = _charclass(pattern, i)
+            out += cls
+            i = nxt
         else:
             out += re.escape(c)
             i += 1
@@ -124,7 +159,10 @@ def _compile_rules(patterns):
             prefix = pat[:-1] + "/"
             rules.append((pat, lambda p, _prefix=prefix: p.startswith(_prefix)))
         else:
-            rx = _translate(pat)
+            try:
+                rx = _translate(pat)
+            except (ValueError, re.error) as e:
+                raise SystemExit(f"--allow pattern {pat!r} is malformed: {e}")
             rules.append((pat, lambda p, _rx=rx: _rx.match(p) is not None))
     return rules
 
@@ -172,7 +210,7 @@ def _changed_paths(worktree, base):
     # follows as the NEXT bare NUL-field, distinguishable from a fresh record only by parsing
     # sequentially after the XY that introduced it. NUL separation is what makes paths with
     # spaces/newlines/special chars unambiguous.
-    out = _git(worktree, ["status", "--porcelain", "-z"], "reading working-tree status")
+    out = _git(worktree, ["status", "--porcelain", "-z", "--untracked-files=all"], "reading working-tree status")
     fields = out.split("\0")
     i = 0
     while i < len(fields):
@@ -265,6 +303,17 @@ def _selfcheck():
             pass
         else:
             raise AssertionError(f"pattern {bad!r} should have been rejected")
+    for bad in ("[", "a[b", "[]", "[!]", "[a/b]", "[z-a]", "[a-/]", "[[:alpha:]]"):
+        try:
+            _compile_rules([bad])
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"malformed pattern {bad!r} should have been rejected")
+    sl = _compile_rules(["a[!x]b", "c[0-9]d", "e[^x]f", "g[+--]h"])
+    for path in ("a/b", "c/d", "e/f"):
+        assert _matching_rule(path, sl) is None, f"char class must not match '/': {path}"
+    assert _matching_rule("aqb", sl) and _matching_rule("c5d", sl) and _matching_rule("axb", sl) is None
     print("ok")
 
 
@@ -288,7 +337,13 @@ def main(argv):
     if not patterns:
         print("need at least one --allow pattern (or $SM_ALLOWED_PATHS, newline-separated)", file=sys.stderr)
         return 2
-    return report(args.worktree, args.base, patterns, as_json=args.json)
+    try:
+        return report(args.worktree, args.base, patterns, as_json=args.json)
+    except SystemExit as e:   # bad --allow pattern: usage error (2), never a match/pass
+        if isinstance(e.code, str):
+            print(e.code, file=sys.stderr)
+            return 2
+        raise
 
 
 if __name__ == "__main__":

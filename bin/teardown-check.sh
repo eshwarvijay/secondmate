@@ -152,14 +152,23 @@ _check_herdr() {
 }
 
 _check_claim() {
-  # $1=task_id -- prints exactly one of: present | clean | unknown: <reason>. Delegates ledger-path
+  # $1=task_id $2=repo (the status query runs FROM the repo so the default git-common-dir ledger is the
+  # target repo's, never the caller's CWD; an explicit SM_CLAIM_LEDGER/SM_LOOP_STATE is untouched) -- prints exactly one of: present | clean | unknown: <reason>. Delegates ledger-path
   # resolution entirely to claim-ledger.py itself (no path guessing here). Same pipe-free fix as
   # _check_worktree above (was previously `producer | grep -qF`, the identical SIGPIPE-under-pipefail
   # race) AND the same round-5 fix for a genuine producer failure: a nonzero exit from
   # `claim-ledger.py status` itself (e.g. python3 missing, the script crashing) must report
   # "unknown", never be silently treated as "no matching claim" (clean).
-  local out rc=0
-  out="$(python3 "$SCRIPT_DIR/claim-ledger.py" status 2>/dev/null)" || rc=$?
+  local out rc=0 errf
+  [ -d "$2" ] || { echo "unknown: repo $2 is not a directory -- cannot query claim ledger"; return; }
+  errf="$(mktemp)" || { echo "unknown: cannot create temp file for claim query"; return; }
+  out="$(cd "$2" 2>/dev/null && python3 "$SCRIPT_DIR/claim-ledger.py" status 2>"$errf")" || rc=$?
+  if grep -q "WARNING" "$errf" 2>/dev/null; then
+    rm -f "$errf"
+    echo "unknown: claim ledger path unresolved (not a git repo / CWD fallback) -- cannot confirm claim state"
+    return
+  fi
+  rm -f "$errf"
   if [ "$rc" -ne 0 ]; then
     echo "unknown: claim-ledger.py status failed (rc=$rc) -- cannot confirm claim state"
     return
@@ -414,7 +423,7 @@ herdr_state="$(_check_herdr "$task_id")"
 [ "$herdr_state" = "present" ] && dirty=1
 case "$herdr_state" in unknown*) any_unknown=1;; esac
 
-claim_state="$(_check_claim "$task_id")"
+claim_state="$(_check_claim "$task_id" "$repo")"
 [ "$claim_state" = "present" ] && dirty=1
 case "$claim_state" in unknown*) any_unknown=1;; esac
 
