@@ -56,8 +56,11 @@ Migration is deliberately non-destructive:
 
 - Commit/preserve existing history through the normal approved PR process first.
 - Freeze legacy aggregates and the tracked index; do not delete their history.
-- Remove any `@audit/INDEX.md` import from project instructions. Use the query tool
-  or an explicitly generated local view when needed.
+- Default instructions may retain the bounded `@audit/INDEX.md` import for legacy
+  compatibility. In team mode it is only a frozen historical baseline, never
+  current approval or ownership evidence. A deliberate project migration may
+  remove that import and use event queries or an explicitly generated ignored
+  local view instead. Never auto-import that generated local view.
 - Confirm `.secondmate/` and lock/temp files are ignored. `.gitignore` does **not**
   untrack a file; do not claim otherwise or issue bulk removal commands.
 - Turn on team mode in **all** writers together. A forgotten legacy session can
