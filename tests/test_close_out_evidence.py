@@ -1,0 +1,310 @@
+"""CLI tests for close-out.sh TEAM mode (SM_TEAM_MODE=1): real temp git clones, mock git/herdr failures."""
+import json, os, pathlib, re, subprocess, sys, textwrap
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "bin" / "close-out.sh"
+LEDGER_CLI = ROOT / "bin" / "claim-ledger.py"
+REAL_GIT = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
+
+
+def sh(*argv, cwd=None, env=None, check=True):
+    p = subprocess.run(list(map(str, argv)), cwd=cwd, env=env, capture_output=True, text=True)
+    if check and p.returncode:
+        raise AssertionError(f"{argv}: {p.stdout}{p.stderr}")
+    return p
+
+
+class Env:
+    def __init__(self, tmp, name="t1"):
+        self.tmp, self.name = tmp, name
+        self.bin = tmp / "mockbin"; self.bin.mkdir()
+        self.herdr_log = tmp / "herdr.log"
+        self.env = dict(os.environ, SM_CLAIM_LEDGER=str(tmp / "claims.jsonl"), SM_TEAM_MODE="1",
+                        PATH=f"{self.bin}:{os.environ['PATH']}", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t", MOCK_HERDR_LOG=str(self.herdr_log))
+        for k in ("MOCK_GIT_FAIL", "SM_TEAM_BACKEND"):
+            self.env.pop(k, None)
+        # git wrapper: MOCK_GIT_FAIL=<subcommand> makes that subcommand exit 128
+        w = self.bin / "git"
+        w.write_text(textwrap.dedent(f"""\
+            #!/bin/bash
+            args=("$@"); i=0
+            while [ "${{args[$i]}}" = "-C" ]; do i=$((i+2)); done
+            if [ -n "${{MOCK_GIT_FAIL:-}}" ] && [ "${{args[$i]}}" = "$MOCK_GIT_FAIL" ]; then echo "mock git failure" >&2; exit 128; fi
+            exec {REAL_GIT} "$@"
+            """)); w.chmod(0o755)
+        self.origin = tmp / "origin.git"
+        sh("git", "init", "-q", "--bare", "-b", "main", self.origin, env=self.env)
+        self.repo = tmp / "repo"
+        sh("git", "clone", "-q", self.origin, self.repo, env=self.env)
+        self.git("checkout", "-q", "-b", "main")
+        (self.repo / "f").write_text("1"); self.git("add", "f"); self.git("commit", "-qm", "one")
+        self.git("push", "-q", "origin", "main")
+        self.branch = f"sm/{name}"
+        self.wt = tmp / f"wt-{name}"
+
+    def git(self, *a, cwd=None, check=True):
+        return sh("git", *a, cwd=cwd or self.repo, env=self.env, check=check)
+
+    def make_task(self, merged=True, wt=None, claim=True):
+        self.git("checkout", "-q", "-b", self.branch)
+        (self.repo / f"{self.name}.txt").write_text("x"); self.git("add", "."); self.git("commit", "-qm", "task")
+        self.git("checkout", "-q", "main")
+        if merged:
+            self.git("merge", "-q", "--ff-only", self.branch); self.git("push", "-q", "origin", "main")
+        self.wt = wt or self.wt
+        self.git("worktree", "add", "-q", self.wt, self.branch)
+        self.token = None
+        if claim:
+            out = sh(sys.executable, LEDGER_CLI, "claim", "--task-id", self.name, "--owner", "o", cwd=self.repo, env=self.env).stdout
+            self.token = re.search(r"token=(\w+)", out).group(1)
+
+    def herdr(self, body):
+        h = self.bin / "herdr"
+        h.write_text("#!/bin/bash\necho \"$@\" >> \"$MOCK_HERDR_LOG\"\n" + body + "\n"); h.chmod(0o755)
+
+    def close(self, backend="git", token=None, extra=(), **env):
+        args = [SCRIPT, "--repo", self.repo, "--task-id", self.name, "--owner", "o", "--token", token or self.token or "x",
+                "--base", "origin/main", *extra]
+        if backend:
+            args += ["--backend", backend]
+        return sh("bash", *args, env={**self.env, **env}, check=False)
+
+    def branch_exists(self):
+        return self.git("show-ref", "--verify", "--quiet", f"refs/heads/{self.branch}", check=False).returncode == 0
+
+    def claim_open(self):
+        return f"[{self.name}]" in sh(sys.executable, LEDGER_CLI, "status", cwd=self.repo, env=self.env).stdout
+
+    def kept(self):
+        assert self.branch_exists() and self.wt.exists() and self.claim_open()
+
+
+@pytest.fixture
+def e(tmp_path):
+    return Env(tmp_path)
+
+
+def test_backend_required_and_help(e):
+    e.make_task()
+    p = e.close(backend=None)
+    assert p.returncode == 2 and "--backend" in p.stderr
+    e.kept()
+    assert "--backend git|herdr" in sh("bash", SCRIPT, "--help").stdout
+
+
+def test_git_backend_success_and_idempotent(e):
+    e.make_task()
+    p = e.close()
+    assert p.returncode == 0, p.stderr
+    assert "close-out complete" in p.stdout
+    assert not e.branch_exists() and not e.wt.exists() and not e.claim_open()
+    assert not e.herdr_log.exists()  # headless: no Herdr query at all
+    p2 = e.close()
+    assert p2.returncode == 0 and "not present" in p2.stdout
+
+
+def test_stale_fetch_is_unknown_no_deletes(e):
+    e.make_task()
+    e.git("remote", "set-url", "origin", str(e.tmp / "gone.git"))
+    p = e.close()
+    assert p.returncode == 3 and "UNKNOWN" in p.stderr and "fetch" in p.stderr
+    e.kept()
+
+
+def test_unmerged_refused(e):
+    e.make_task(merged=False)
+    p = e.close()
+    assert p.returncode == 1 and "not an ancestor" in p.stderr
+    e.kept()
+
+
+def test_foreign_unregistered_worktree_refused(e, tmp_path):
+    e.make_task()
+    other = tmp_path / "other"; other.mkdir()
+    p = e.close(extra=["--worktree", other])
+    assert p.returncode == 1 and "not a registered worktree" in p.stderr
+    e.kept()
+    # registered but for a different branch
+    e.git("worktree", "add", "-q", "-b", "sm/other", tmp_path / "wt-other")
+    p = e.close(extra=["--worktree", tmp_path / "wt-other"])
+    assert p.returncode == 1 and "not sm/t1" in p.stderr
+    e.kept()
+    # primary checkout is never removable
+    p = e.close(extra=["--worktree", e.repo])
+    assert p.returncode == 1
+    e.kept()
+
+
+def test_dirty_worktree_kept(e):
+    e.make_task()
+    (e.wt / "scratch").write_text("wip")
+    p = e.close()
+    assert p.returncode == 1 and "dirty" in p.stderr
+    e.kept(); assert (e.wt / "scratch").exists()
+
+
+def test_in_progress_merge_kept(e):
+    e.make_task()
+    gd = e.git("rev-parse", "--absolute-git-dir", cwd=e.wt).stdout.strip()
+    (pathlib.Path(gd) / "MERGE_HEAD").write_text(e.git("rev-parse", "HEAD").stdout)
+    p = e.close()
+    assert p.returncode == 1 and "unfinished git operation" in p.stderr
+    e.kept()
+
+
+@pytest.mark.parametrize("sub", ["status", "worktree", "show-ref", "merge-base"])
+def test_unknown_git_query_kept(e, sub):
+    e.make_task()
+    p = e.close(MOCK_GIT_FAIL=sub)
+    assert p.returncode == 3, p.stderr
+    assert "UNKNOWN" in p.stderr
+    e.kept()
+
+
+def test_unknown_claim_query_kept(e):
+    e.make_task()
+    # corrupt ledger => status prints a WARNING => never read as absent
+    with open(e.tmp / "claims.jsonl", "a") as f:
+        f.write("{garbage\n")
+    p = e.close()
+    assert p.returncode == 3 and "claim status" in p.stderr
+    assert e.branch_exists() and e.wt.exists()
+    # unreadable ledger (a directory) => status errors
+    (e.tmp / "ldir").mkdir()
+    p = e.close(SM_CLAIM_LEDGER=str(e.tmp / "ldir"))
+    assert p.returncode == 3
+    assert e.branch_exists() and e.wt.exists()
+
+
+def test_wrong_token_not_false_absent(e):
+    e.make_task()
+    p = e.close(token="wrong")
+    assert p.returncode == 1 and "token does not match" in p.stderr
+    e.kept()  # nothing removed before the claim was proven releasable
+
+
+def test_task_id_exactness_no_substring(e):
+    # a claim for "t1-extra" must not be confused with "t1"
+    sh(sys.executable, LEDGER_CLI, "claim", "--task-id", "t1-extra", "--owner", "o", cwd=e.repo, env=e.env)
+    e.make_task(claim=False)
+    p = e.close(token="x")
+    assert p.returncode == 0, p.stderr
+    assert "not open" in p.stdout
+    assert "[t1-extra]" in sh(sys.executable, LEDGER_CLI, "status", cwd=e.repo, env=e.env).stdout
+
+
+def test_apostrophe_path_is_data(tmp_path):
+    e = Env(tmp_path)
+    e.make_task(wt=tmp_path / "it's \"a\" $(touch pwned) wt")
+    p = e.close()
+    assert p.returncode == 0, p.stderr
+    assert not e.wt.exists() and not (tmp_path / "pwned").exists() and not pathlib.Path("pwned").exists()
+
+
+def test_herdr_unavailable_no_git_fallback(e):
+    e.make_task()
+    e.herdr("echo 'server down' >&2; exit 1")
+    p = e.close(backend="herdr")
+    assert p.returncode == 3 and "herdr" in p.stderr
+    e.kept()
+
+
+@pytest.mark.parametrize("body", ["echo 'not json'", "echo '{\"id\":\"x\",\"error\":{\"code\":1}}'",
+                                  "echo '{\"id\":\"x\",\"result\":{\"workspaces\":\"nope\",\"panes\":[]}}'"])
+def test_herdr_malformed_no_git_fallback(e, body):
+    e.make_task()
+    e.herdr(body)
+    p = e.close(backend="herdr")
+    assert p.returncode == 3, p.stderr
+    e.kept()
+
+
+def herdr_ok_body(wt, ws="wS1", panes=""):
+    return ('case "$1 $2" in\n'
+            f'"workspace list") echo \'{{"id":"a","result":{{"workspaces":[{{"workspace_id":"{ws}","worktree":{{"checkout_path":"{wt}"}}}}]}}}}\';;\n'
+            f'"pane list") echo \'{{"id":"b","result":{{"panes":[{panes}]}}}}\';;\n'
+            '"worktree remove") ' + 'eval "$MOCK_REMOVE";;\n'
+            'esac')
+
+
+def test_herdr_backend_removes_via_workspace(e):
+    e.make_task()
+    # mock remove actually removes through real git (what herdr would do), without --force
+    e.herdr(herdr_ok_body(os.path.realpath(e.wt)))
+    p = e.close(backend="herdr", MOCK_REMOVE=f"{REAL_GIT} -C '{e.repo}' worktree remove '{e.wt}'; echo '{{\"id\":\"c\",\"result\":{{}}}}'")
+    assert p.returncode == 0, p.stderr
+    assert "--workspace wS1" in e.herdr_log.read_text() and "--force" not in e.herdr_log.read_text()
+    assert not e.branch_exists() and not e.claim_open()
+
+
+def test_herdr_foreign_pane_refused(e):
+    e.make_task()
+    real = os.path.realpath(e.wt)
+    e.herdr(herdr_ok_body(real, panes=f'{{"pane_id":"z:p1","workspace_id":"zzz","cwd":"{real}"}}'))
+    p = e.close(backend="herdr")
+    assert p.returncode == 1 and "pane" in p.stderr
+    e.kept()
+
+
+def test_worktree_removal_failure_keeps_branch_and_claim(e):
+    e.make_task()
+    e.herdr(herdr_ok_body(os.path.realpath(e.wt)))
+    p = e.close(backend="herdr", MOCK_REMOVE="echo boom >&2; exit 1")
+    assert p.returncode == 4 and "PARTIAL FAILURE" in p.stderr
+    e.kept()
+    # same through git backend: wrapper fails `worktree remove` only after preflight (list succeeds)
+    # a locked worktree is refused in preflight
+    e.git("worktree", "lock", e.wt)
+    p = e.close()
+    assert p.returncode == 1 and "locked" in p.stderr
+    e.kept()
+
+
+def test_branch_delete_failure_keeps_claim(e):
+    e.make_task()
+    # hook-free way to make `git branch -d` fail: a git wrapper failing only that subcommand after worktree removal
+    p = e.close(MOCK_GIT_FAIL="branch")
+    assert p.returncode == 4 and "PARTIAL" in p.stderr and "branch -d" in p.stderr
+    assert e.branch_exists() and e.claim_open() and not e.wt.exists()
+    p = e.close()  # retry after the transient failure completes the closeout
+    assert p.returncode == 0, p.stderr
+    assert not e.branch_exists() and not e.claim_open()
+
+
+def test_branch_absent_but_worktree_persists_not_lost(e):
+    e.make_task()
+    e.git("worktree", "remove", e.wt)
+    e.git("worktree", "add", "-q", "--detach", e.wt)
+    p = e.close(extra=["--worktree", e.wt])  # branch exists; detached wt is not for this branch
+    assert p.returncode == 1 and "not sm/t1" in p.stderr
+    assert e.claim_open()
+    # branch gone, wt registered for it by name (unborn): never silently dropped
+    e.git("worktree", "remove", "--force", e.wt)
+    e.git("worktree", "add", "-q", "--orphan", "-b", "sm/t1b", tmp_wt := e.tmp / "orph")
+    p = e.close(extra=["--branch", "sm/t1b", "--worktree", tmp_wt])
+    assert p.returncode == 1 and "persists" in p.stderr and tmp_wt.exists()
+    assert e.claim_open()
+
+
+def test_branch_absent_all_known_is_idempotent_closeout(e):
+    e.make_task()
+    assert e.close().returncode == 0
+    e2 = e.close()
+    assert e2.returncode == 0 and "not present" in e2.stdout and "not open" in e2.stdout
+
+
+def test_legacy_mode_unchanged_without_team_env(e):
+    e.make_task()
+    env = {k: v for k, v in e.env.items() if k != "SM_TEAM_MODE"}
+    e.herdr("echo '{\"id\":\"a\",\"result\":{\"workspaces\":[]}}'")
+    p = sh("bash", SCRIPT, "--repo", e.repo, "--task-id", e.name, "--owner", "o", "--token", e.token,
+           "--base", "origin/main", env=env, check=False)
+    assert p.returncode == 0 and "close-out complete" in p.stdout
+
+
+def test_selfcheck_is_hermetic():
+    env = dict(os.environ, PATH="/usr/bin:/bin:/opt/homebrew/bin")
+    p = sh("bash", SCRIPT, "--selfcheck", env=env, check=False)
+    assert p.returncode == 0 and p.stdout.strip() == "ok", p.stdout + p.stderr
