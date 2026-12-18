@@ -123,6 +123,27 @@ def _unknown(message):
     raise SystemExit(3)
 
 
+def _git_common_dir():
+    """Validated absolute git-common-dir of the CWD repo, or None. Never trusts rc alone: older git
+    (< 2.31) may exit 0 while echoing an unknown `--path-format=absolute` option back literally and then
+    printing the relative dir -- so stdout must be exactly one line (no echoed option), and the resolved
+    result must be an EXISTING directory. On echo/malformed/non-directory output retry plain once."""
+    def query(argv):
+        out = subprocess.run(argv, capture_output=True, text=True)
+        if out.returncode != 0:
+            return None
+        lines = out.stdout.splitlines()
+        if len(lines) != 1 or not lines[0].strip():
+            return None  # empty, multi-line (echoed option + path) or otherwise malformed
+        d = pathlib.Path(lines[0])
+        if not d.is_absolute():
+            d = pathlib.Path.cwd() / d
+        d = d.resolve()
+        return d if d.is_dir() else None
+    return (query(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"])
+            or query(["git", "rev-parse", "--git-common-dir"]))
+
+
 def _default_ledger_path():
     """Resolve the ledger path when SM_CLAIM_LEDGER and SM_LOOP_STATE are both unset. Anchoring to plain
     CWD would defeat the entire point of this script: every herdr-launched sub-agent-supervisor runs with
@@ -136,15 +157,8 @@ def _default_ledger_path():
     if os.environ.get("SM_LOOP_STATE"):
         return pathlib.Path(os.environ["SM_LOOP_STATE"]) / "claims.jsonl"
     try:
-        out = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                             capture_output=True, text=True)
-        if out.returncode != 0:  # git < 2.31 lacks --path-format: retry plain (resolved against cwd below)
-            out = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True)
-        if out.returncode == 0 and out.stdout.strip():
-            common_dir = pathlib.Path(out.stdout.strip())
-            if not common_dir.is_absolute():
-                common_dir = pathlib.Path.cwd() / common_dir
-            common_dir = common_dir.resolve()
+        common_dir = _git_common_dir()
+        if common_dir is not None:
             # Only take common_dir's PARENT when its own basename is literally '.git' -- the normal
             # case: a primary checkout's or linked worktree's shared .git directory, whose PARENT is
             # the one location every worktree of that repo agrees on. In every other case, anchor AT
@@ -214,6 +228,27 @@ def _parse_scope(raw):
     return scope, operation
 
 
+def _hidden_by_broken_ancestor():
+    """Return the offending path if the (lstat-missing) ledger is absent only because an ancestor component
+    is a dangling/looping symlink -- history could hide behind it, so absence must not be believed. A VALID
+    ordinary ancestor symlink (e.g. /tmp -> /private/tmp) and cleanly missing directories return None.
+    ENOTDIR / other lstat errors propagate as OSError (caller treats as UNKNOWN)."""
+    import stat
+    cur = os.path.join(os.getcwd(), str(LEDGER)) if not os.path.isabs(str(LEDGER)) else str(LEDGER)
+    while True:
+        try:
+            mode = os.lstat(cur).st_mode
+        except FileNotFoundError:
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur:
+                return None
+            cur = parent
+            continue
+        if stat.S_ISLNK(mode) and not os.path.exists(cur):
+            return cur
+        return None  # first existing, resolvable ancestor: everything below it is cleanly absent
+
+
 def _recs():
     # tolerant parse: skip malformed/incomplete lines but COUNT them (same discipline as hold.py), so
     # `status` warns instead of a partial write silently hiding an open claim.
@@ -226,6 +261,12 @@ def _recs():
         try:
             mode = LEDGER.lstat().st_mode
         except FileNotFoundError:
+            try:
+                broken = _hidden_by_broken_ancestor()
+            except OSError as e:
+                _unknown(f"cannot inspect ancestors of {LEDGER}: {e}")
+            if broken is not None:
+                _unknown(f"{LEDGER} sits under a broken symlink ({broken}); history may be hidden")
             return recs
         except OSError as e:
             _unknown(f"cannot inspect {LEDGER}: {e}")
@@ -296,12 +337,21 @@ def open_claims(recs=None):
     for r in recs:
         current = open_by_task.get(r["task_id"])
         if strict:
-            if not _valid_task_id(r["task_id"]) or not r["owner"]:
+            if not _valid_task_id(r["task_id"]) or not r["owner"].strip():
                 _unknown("contains an invalid task/owner")
             if r["ev"] == "claimed" and current is not None:
                 _unknown(f"contains conflicting claims for {r['task_id']}")
             if r["ev"] == "stolen" and not (isinstance(r.get("reason"), str) and r["reason"].strip()):
                 _unknown("contains a steal without a human reason")
+            if r["ev"] == "stolen":
+                # provenance must match the fold: previous_owner is the EXACT current owner when a claim is
+                # open, and absent when none is. Missing/wrong/spurious predecessor is contradictory.
+                if current is not None:
+                    if r.get("previous_owner") != current["owner"]:
+                        _unknown(f"contains a steal of {r['task_id']} whose previous_owner does not match "
+                                 f"the actual current owner")
+                elif "previous_owner" in r:
+                    _unknown(f"contains a steal of {r['task_id']} naming a previous_owner but no claim was open")
             if r["ev"] == "released" and (current is None or current["owner"] != r["owner"]):
                 _unknown(f"contains a contradictory release for {r['task_id']}")
         if r["ev"] in ("claimed", "stolen"):
@@ -813,8 +863,10 @@ def main(argv):
         if not _valid_task_id(args.task_id):
             sys.exit(f"invalid --task-id {args.task_id!r}: must match [A-Za-z0-9_-] and be 1-128 chars "
                       f"(no path separators, no null bytes, no empty string)")
-        if args.cmd != "token" and not args.owner:
-            sys.exit("--owner must be non-empty")
+        # before ANY lock/mkdir/write; strict history rejects blank owners, so never write one.
+        # Valid owners are stored/compared exactly as given (no strip/normalization).
+        if args.cmd != "token" and not args.owner.strip():
+            sys.exit("--owner must be non-blank")
 
     scope = operation = None
     if args.cmd in ("claim", "steal", "conflicts") and getattr(args, "scope", None) is not None:

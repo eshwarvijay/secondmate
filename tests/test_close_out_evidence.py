@@ -397,3 +397,49 @@ def test_claim_released_only_after_removal(e):
     p = e.close(MOCK_GIT_FAIL="worktree")
     assert p.returncode in (3, 4)
     e.kept()
+
+
+@pytest.mark.parametrize("pane", [
+    '{"pane_id":"p","workspace_id":"w1","cwd":"relative/dir"}',
+    '{"pane_id":"p","workspace_id":"w1","cwd":"."}',
+    '{"pane_id":"p","workspace_id":"w1","cwd":""}',
+    '{"pane_id":"p","workspace_id":"w1","cwd":"/x","foreground_cwd":"rel"}',
+    '{"pane_id":"p","workspace_id":"w1","cwd":"/x","foreground_cwd":""}',   # "" refused: null is the absent form
+    '{"pane_id":"p","workspace_id":"w1","cwd":"/x","foreground_cwd":[]}',
+])
+def test_herdr_relative_or_empty_pane_paths_are_unknown_not_nonownership(e, pane):
+    e.make_task()
+    e.herdr(herdr_ok_body(os.path.realpath(e.wt), panes=pane))
+    # even when the caller's CWD would make the relative path resolve inside the worktree
+    p = sh("bash", SCRIPT, "--repo", e.repo, "--task-id", e.name, "--owner", "o", "--token", e.token,
+           "--base", "origin/main", "--backend", "herdr", cwd=e.wt, env=e.env, check=False)
+    assert p.returncode == 3 and "UNKNOWN" in p.stderr and "pane" in p.stderr, p.stderr
+    e.kept()
+
+
+def test_herdr_absolute_cwd_and_null_foreground_still_ok(e):
+    e.make_task()
+    pane = '{"pane_id":"p","workspace_id":"w1","cwd":"/elsewhere","foreground_cwd":null}'
+    e.herdr(herdr_ok_body(os.path.realpath(e.wt), panes=pane))
+    p = e.close(backend="herdr", MOCK_REMOVE=f"{REAL_GIT} -C '{e.repo}' worktree remove '{e.wt}'; echo '{{\"id\":\"c\",\"result\":{{}}}}'")
+    assert p.returncode == 0, p.stderr
+
+
+@pytest.mark.parametrize("mode", ["typo", "true", "2", " 1"])
+def test_direct_evidence_cli_invalid_mode_no_git_or_cleanup(e, mode):
+    e.make_task()
+    gitlog = e.tmp / "git.log"
+    w = e.bin / "git"
+    w.write_text(f"#!/bin/bash\necho \"$@\" >> '{gitlog}'\nexec {REAL_GIT} \"$@\"\n"); w.chmod(0o755)
+    e.herdr("echo hi")
+    head_before = sh(REAL_GIT, "-C", e.repo, "rev-parse", "refs/remotes/origin/main", check=False).stdout  # bypasses the logging wrapper
+    p = sh(sys.executable, ROOT / "bin" / "close-out-evidence.py", "--repo", e.repo, "--task-id", e.name,
+           "--owner", "o", "--token", e.token, "--base", "origin/main", "--backend", "git",
+           env=dict(e.env, SM_TEAM_MODE=mode), check=False)
+    assert p.returncode == 2 and "SM_TEAM_MODE" in p.stderr
+    gitlog_text = gitlog.read_text() if gitlog.exists() else ""
+    assert gitlog_text == ""  # no git of any kind (fetch/branch/worktree) before validation
+    assert e.herdr_log.exists() is False
+    e.kept()
+    gitlog.unlink(missing_ok=True)
+    assert sh(REAL_GIT, "-C", e.repo, "rev-parse", "refs/remotes/origin/main", check=False).stdout == head_before

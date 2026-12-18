@@ -129,11 +129,15 @@ def herdr_owner(wt):
     owner = owners[0] if owners else None
     for p in panes["panes"]:
         cwd = p.get("cwd")
-        if not isinstance(cwd, str) or not cwd:
-            unknown.append(f"herdr pane {p.get('pane_id', '?')}: cwd missing/malformed"); return False, None
+        # cwd must be a nonempty ABSOLUTE path: a relative one would be resolved against THIS process's
+        # CWD and could be misread as clean nonownership. Malformed => UNKNOWN, never a fallback.
+        if not isinstance(cwd, str) or not cwd or not os.path.isabs(cwd):
+            unknown.append(f"herdr pane {p.get('pane_id', '?')}: cwd missing/not an absolute path"); return False, None
+        # foreground_cwd: null (no foreground process) or a nonempty absolute string. The Herdr schema is
+        # not known to use "" for "none" (null is the documented absent form), so "" is refused as malformed.
         fg = p.get("foreground_cwd")
-        if fg is not None and not isinstance(fg, str):
-            unknown.append(f"herdr pane {p.get('pane_id', '?')}: foreground_cwd malformed"); return False, None
+        if fg is not None and (not isinstance(fg, str) or not fg or not os.path.isabs(fg)):
+            unknown.append(f"herdr pane {p.get('pane_id', '?')}: foreground_cwd must be null or a nonempty absolute path"); return False, None
         for c in (cwd, fg):
             if c and inside(c, wt) and p["workspace_id"] != owner:
                 refuse.append(f"herdr pane {p.get('pane_id', '?')} (workspace {p['workspace_id']}) is inside {wt} but not owned by its workspace")
@@ -146,6 +150,11 @@ def claim_cli(repo, *a):
 
 
 def main():
+    # Validate the team mode FIRST: the claim CLI children also reject it, but only after this process
+    # would already have fetched refs. Invalid => exit 2 before any git/herdr/claim invocation.
+    mode = os.environ.get("SM_TEAM_MODE", "")
+    if mode not in ("", "0", "1"):
+        print(f"invalid SM_TEAM_MODE={mode!r}; want 0 or 1", file=sys.stderr); sys.exit(2)
     ap = argparse.ArgumentParser()
     for n in ("repo", "task-id", "owner", "token", "branch", "base", "worktree", "backend"):
         ap.add_argument("--" + n)
