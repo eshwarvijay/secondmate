@@ -32,7 +32,8 @@ aggregate history (still read, never rewritten) with the new event records.
 Opt-in: SM_TEAM_MODE=1 switches the bookkeeping WRITERS (log-round.sh, hold.py, audit-log.py's
 index, verdict.py lens coverage, lesson-lookup.py tag/propose) onto this store; unset/""/0 keeps
 legacy behavior; any other value is a hard error (exit 2), never a silent legacy fallback. This
-tool's write/read are mode-neutral (writers decide whether to route here). A failed team-mode write
+tool's write/read are mode-neutral (writers decide whether to route here) but REFUSE an invalid
+SM_TEAM_MODE value (exit 2 / TeamEventError) before touching the filesystem. A failed team-mode write
 fails the command; it never falls back to an aggregate legacy write.
 
 Layout (defaults; SM_TEAM_EVENTS_DIR overrides the root, SM_AUDIT_DIR relocates the audit dir):
@@ -136,6 +137,37 @@ def _check_relative_components(parts):
             raise TeamEventError(f"refusing: {cur} exists but is not a directory")
 
 
+def path_state(path):
+    """-> "present" if lstat(path) succeeds, "absent" if the path is CLEANLY missing. Raises
+    TeamEventError when the path is missing only because an ANCESTOR is a broken/looping symlink, a
+    non-directory (ENOTDIR) or uninspectable -- that is a blind spot, never "empty history". Valid
+    ancestor symlinks (e.g. macOS /tmp -> /private/tmp) are fine; only the nearest existing ancestor
+    is examined (stat follows the whole chain, so it must resolve to a directory)."""
+    p = pathlib.Path(path)
+    try:
+        os.lstat(str(p))
+        return "present"
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise TeamEventError(f"cannot inspect {p}: {e}")
+    for anc in p.parents:
+        try:
+            os.lstat(str(anc))
+        except FileNotFoundError:
+            continue  # also missing: keep climbing to the nearest existing ancestor
+        except OSError as e:
+            raise TeamEventError(f"cannot inspect {anc} (ancestor of {p}): {e}")
+        try:
+            st = os.stat(str(anc))  # follows symlinks: a broken/looping one raises
+        except OSError as e:
+            raise TeamEventError(f"refusing: ancestor {anc} of {p} is a broken symlink or unreadable: {e}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise TeamEventError(f"refusing: ancestor {anc} of {p} is not a directory")
+        break
+    return "absent"
+
+
 def kind_dir(kind, create=False):
     """-> pathlib.Path of audit/events/<kind>/ (created if `create`). Refuses symlinked components
     on the default relative path (walked from the CWD); for an explicitly configured absolute root
@@ -146,6 +178,7 @@ def kind_dir(kind, create=False):
     kd = root / kind
     if not root.is_absolute():
         _check_relative_components(root.parts + (kind,))
+    path_state(kd)  # a missing kd under a broken/non-directory ancestor refuses (never "absent")
     if create:
         try:
             kd.mkdir(parents=True, exist_ok=True)
@@ -162,6 +195,7 @@ def kind_dir(kind, create=False):
             try:
                 rst = os.lstat(str(root))
             except FileNotFoundError:
+                path_state(root)  # raises if an ancestor of root is a broken symlink
                 return None
             except OSError as e:
                 raise TeamEventError(f"cannot inspect {root}: {e}")
@@ -187,6 +221,7 @@ def write_event(kind, record):
     link(2) from a same-directory temp, so (a) the final name appears atomically and complete, and
     (b) an already-existing name can never be overwritten. Never falls back to any legacy write."""
     _validate_kind(kind)
+    team_mode()  # invalid SM_TEAM_MODE refuses BEFORE any mkdir/temp/write, for every caller
     if not isinstance(record, dict):
         raise TeamEventError("event record must be a JSON object")
     d = kind_dir(kind, create=True)
@@ -268,25 +303,43 @@ def iter_events(kind, strict=True):
 
 
 def read_legacy_jsonl(path, strict=False):
-    """-> (records, bad_count) from a legacy aggregate JSONL. Missing file = the normal fresh
-    state -> ([], 0). Corrupt lines: warn+count (non-strict) or raise TeamEventError (strict)."""
+    """-> (records, bad_count) from a legacy aggregate JSONL. A CLEANLY missing file (ordinary
+    missing directories included) = the normal fresh state -> ([], 0). Strict (fail closed) raises
+    TeamEventError on: invalid UTF-8 / corrupt lines, a broken symlink (file or any ancestor),
+    ENOTDIR, unreadable or non-regular file. Non-strict warns+counts (and excludes) instead."""
     p = pathlib.Path(path)
     bad = 0
     records = []
+
+    def _blind(msg):
+        if strict:
+            raise TeamEventError(msg)
+        sys.stderr.write(f"team-events: WARNING: {msg} -- excluded\n")
+        return [], 1
+
     try:
-        text = p.read_text(encoding="utf-8", errors="replace")
+        st = os.stat(str(p))
+        if not stat.S_ISREG(st.st_mode):
+            return _blind(f"legacy ledger {p} is not a regular file")
+        data = p.read_bytes()
     except FileNotFoundError:
+        try:
+            state = path_state(p)  # raises on broken ancestor symlink / ENOTDIR ancestor
+        except TeamEventError as e:
+            return _blind(str(e))
+        if state == "present":
+            return _blind(f"legacy ledger {p} is a broken symlink")
         return [], 0
     except OSError as e:
-        raise TeamEventError(f"cannot read legacy ledger {p}: {e}")
-    for lineno, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
+        return _blind(f"cannot read legacy ledger {p}: {e}")
+    for lineno, raw in enumerate(data.splitlines(), 1):
+        if not raw.strip():
             continue
         try:
-            rec = json.loads(line)
+            rec = json.loads(raw.decode("utf-8"))   # strict UTF-8 per line; never errors=replace
             if not isinstance(rec, dict):
                 raise ValueError("not a JSON object")
-        except ValueError as e:
+        except ValueError as e:   # includes UnicodeDecodeError
             if strict:
                 raise TeamEventError(f"corrupt legacy line {p}:{lineno}: {e}")
             bad += 1
@@ -315,6 +368,11 @@ def combined(kind, legacy_path=None, strict=True):
 
 # ---------------------------------------------------------------- CLI
 def cmd_write(args):
+    try:
+        team_mode()   # validate BEFORE reading stdin or touching the filesystem
+    except TeamEventError as e:
+        print(f"team-events: {e}", file=sys.stderr)
+        return 2
     line = sys.stdin.read()
     try:
         rec = json.loads(line)
@@ -331,6 +389,11 @@ def cmd_write(args):
 
 
 def cmd_read(args):
+    try:
+        team_mode()
+    except TeamEventError as e:
+        print(f"team-events: {e}", file=sys.stderr)
+        return 2
     try:
         strict = not args.lenient
         if args.events_only:
@@ -365,8 +428,9 @@ def _run_cli(argv, input=""):
 def selfcheck():
     import shutil
     tmp = tempfile.mkdtemp(prefix="team-events-selfcheck-")
-    orig = {k: os.environ.get(k) for k in ("SM_TEAM_EVENTS_DIR", "SM_AUDIT_DIR")}
+    orig = {k: os.environ.get(k) for k in ("SM_TEAM_EVENTS_DIR", "SM_AUDIT_DIR", "SM_TEAM_MODE")}
     try:
+        os.environ["SM_TEAM_MODE"] = "0"   # hermetic: the selfcheck sets its OWN valid mode
         root = os.path.join(tmp, "audit", "events")
         os.environ["SM_TEAM_EVENTS_DIR"] = root
 

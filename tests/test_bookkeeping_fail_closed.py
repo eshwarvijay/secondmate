@@ -126,3 +126,142 @@ def test_verdict_team_event_failure_never_passes(tmp_path):
     text = "ok\n```json\n" + json.dumps(envelope) + "\n```\n"
     r = run("verdict.py", ["--lenses", "a/x"], tmp_path, env, inp=text)
     assert r.returncode != 0 and "pass" not in r.stdout and "event write failed" in r.stderr
+
+
+# ---------------------------------------------------------------- round 2: encoding / mode / ancestors
+def _load_te(name="te_r2"):
+    spec = importlib.util.spec_from_file_location(name, BIN / "team-events.py")
+    te = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(te)
+    return te
+
+
+def _approved_ledger_with_corrupt_byte(tmp):
+    """An otherwise-VALID hold + approving answer whose harmless 'note' field holds invalid UTF-8
+    (with errors=replace this parses as a fully valid approval; it is NOT merely invalid JSON)."""
+    ans = {"ev": "answer", "id": "d", "ts": "2026-01-02T00:00:00", "approved": ["t"], "rejected": ["u"],
+           "note": "XXBADXX"}
+    data = (json.dumps(_hold()) + "\n").encode() + (json.dumps(ans) + "\n").encode().replace(b"XXBADXX", b"a\xffb")
+    (tmp / "decisions.jsonl").write_bytes(data)
+    with pytest.raises(UnicodeDecodeError):
+        data.decode("utf-8")
+    json.loads(data.splitlines()[1].decode("utf-8", errors="replace"))   # valid JSON once replaced
+
+
+def test_team_refuses_invalid_utf8_inside_valid_record_but_legacy_tolerates(tmp_path):
+    _approved_ledger_with_corrupt_byte(tmp_path)
+    r = check(tmp_path, env_for(tmp_path, SM_TEAM_MODE="1"))
+    assert r.returncode != 0 and "UTF-8" in r.stderr
+    assert run("hold.py", ["open"], tmp_path, env_for(tmp_path, SM_TEAM_MODE="1")).returncode != 0
+    # legacy tolerant mode preserved: replacement char, record still parses, approval honored
+    assert check(tmp_path, env_for(tmp_path)).returncode == 0
+
+
+@pytest.mark.parametrize("cmd", [["write", "--kind", "metrics"], ["read", "--kind", "metrics"],
+                                 ["read", "--kind", "metrics", "--events-only", "--lenient"]])
+def test_team_events_cli_rejects_invalid_mode_before_touching_fs(tmp_path, cmd):
+    work = tmp_path / "w"
+    work.mkdir()
+    env = env_for(work, SM_TEAM_MODE="typo", SM_TEAM_EVENTS_DIR=str(work / "sub" / "events"))
+    r = run("team-events.py", cmd, work, env, inp='{"a": 1}')
+    assert r.returncode == 2 and "invalid SM_TEAM_MODE" in r.stderr and r.stdout == ""
+    assert list(work.iterdir()) == []
+
+
+def test_write_event_api_rejects_invalid_mode(tmp_path, monkeypatch):
+    te = _load_te()
+    monkeypatch.setenv("SM_TEAM_EVENTS_DIR", str(tmp_path / "events"))
+    monkeypatch.setenv("SM_TEAM_MODE", "typo")
+    with pytest.raises(te.TeamEventError):
+        te.write_event("metrics", {"a": 1})
+    assert not (tmp_path / "events").exists()
+    monkeypatch.setenv("SM_TEAM_MODE", "1")
+    assert te.write_event("metrics", {"a": 1}).exists()
+
+
+def test_verdict_invalid_mode_without_lenses_never_passes(tmp_path):
+    envelope = {"verdict": "pass", "findings": []}
+    text = "ok\n```json\n" + json.dumps(envelope) + "\n```\n"
+    r = run("verdict.py", [], tmp_path, env_for(tmp_path, SM_TEAM_MODE="typo"), inp=text)
+    assert r.returncode != 0 and "pass" not in r.stdout and "invalid SM_TEAM_MODE" in r.stderr
+    assert run("verdict.py", [], tmp_path, env_for(tmp_path), inp=text).stdout.strip() == "pass"
+
+
+def test_selfchecks_are_hermetic_against_ambient_invalid_mode(tmp_path):
+    env = env_for(tmp_path, SM_TEAM_MODE="typo")
+    for script in ("team-events.py", "verdict.py", "hold.py"):
+        r = run(script, ["selfcheck"], ROOT, env)   # verdict selfcheck needs a git cwd
+        assert r.returncode == 0, (script, r.stderr[-500:])
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_read_legacy_jsonl_blind_spots(tmp_path, strict, capsys):
+    te = _load_te()
+    good = json.dumps({"ev": "x"}) + "\n"
+    (tmp_path / "bad.jsonl").write_bytes(good.encode() + b'{"a": "x\xff"}\n')
+    os.symlink(str(tmp_path / "nowhere"), str(tmp_path / "broken.jsonl"))
+    (tmp_path / "f").write_text("")
+    os.symlink(str(tmp_path / "gone"), str(tmp_path / "brokendir"))
+    paths = [tmp_path / "bad.jsonl", tmp_path / "broken.jsonl", tmp_path / "f" / "x.jsonl",
+             tmp_path / "brokendir" / "x.jsonl"]
+    for p in paths:
+        if strict:
+            with pytest.raises(te.TeamEventError):
+                te.read_legacy_jsonl(p, strict=True)
+        else:
+            recs, bad = te.read_legacy_jsonl(p, strict=False)
+            assert bad >= 1 and all(r.get("a") is None for r in recs)
+    # clean absence (even under missing ordinary dirs) stays empty
+    assert te.read_legacy_jsonl(tmp_path / "no" / "such" / "x.jsonl", strict=strict) == ([], 0)
+
+
+def test_valid_ancestor_symlink_is_not_a_blind_spot(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    os.symlink(str(real), str(tmp_path / "link"))
+    te = _load_te()
+    assert te.path_state(tmp_path / "link" / "a" / "b") == "absent"
+    # CLI: events root and ledger under a valid ancestor symlink: clean absence, approval honored
+    _ledger(real, _hold(), {"ev": "answer", "id": "d", "approved": ["t"], "rejected": ["u"]})
+    env = env_for(tmp_path, SM_TEAM_MODE="1", SM_HOLD_LEDGER=str(tmp_path / "link" / "decisions.jsonl"),
+                  SM_TEAM_EVENTS_DIR=str(tmp_path / "link" / "sub" / "events"))
+    assert check(tmp_path, env).returncode == 0
+
+
+def test_events_root_under_broken_ancestor_refuses_cli(tmp_path):
+    os.symlink(str(tmp_path / "gone"), str(tmp_path / "broken"))
+    _ledger(tmp_path, _hold(), {"ev": "answer", "id": "d", "approved": ["t"], "rejected": ["u"]})
+    env = env_for(tmp_path, SM_TEAM_MODE="1", SM_TEAM_EVENTS_DIR=str(tmp_path / "broken" / "events"))
+    assert check(tmp_path, env_for(tmp_path, SM_TEAM_MODE="1")).returncode == 0   # control
+    r = check(tmp_path, env)
+    assert r.returncode != 0 and "broken symlink" in r.stderr
+    assert run("hold.py", ["open"], tmp_path, env).returncode != 0
+    r = run("team-events.py", ["read", "--kind", "hold", "--events-only"], tmp_path, env)
+    assert r.returncode == 1 and r.stdout == ""
+    r = run("team-events.py", ["write", "--kind", "hold"], tmp_path, env, inp="{}")
+    assert r.returncode == 1
+    assert os.path.islink(str(tmp_path / "broken")) and not (tmp_path / "gone").exists()
+
+
+@pytest.mark.parametrize("team", ["1", None])
+def test_hold_ledger_under_broken_ancestor_refuses_cli(tmp_path, team):
+    os.symlink(str(tmp_path / "gone"), str(tmp_path / "broken"))
+    env = env_for(tmp_path, SM_HOLD_LEDGER=str(tmp_path / "broken" / "decisions.jsonl"),
+                  **({"SM_TEAM_MODE": team} if team else {}))
+    assert run("hold.py", ["open"], tmp_path, env).returncode != 0
+    assert check(tmp_path, env).returncode != 0
+
+
+def test_events_root_under_broken_ancestor_mocked_api(tmp_path, monkeypatch):
+    te = _load_te()
+    os.symlink(str(tmp_path / "gone"), str(tmp_path / "broken"))
+    monkeypatch.setenv("SM_TEAM_EVENTS_DIR", str(tmp_path / "broken" / "events"))
+    with pytest.raises(te.TeamEventError):
+        te.iter_events("hold", strict=True)
+    recs, bad = te.iter_events("hold", strict=False)
+    assert recs == [] and bad == 1
+    with pytest.raises(te.TeamEventError):
+        te.write_event("hold", {"a": 1})
+    # ordinary missing directories remain clean absence
+    monkeypatch.setenv("SM_TEAM_EVENTS_DIR", str(tmp_path / "m1" / "m2" / "events"))
+    assert te.iter_events("hold", strict=True) == ([], 0)

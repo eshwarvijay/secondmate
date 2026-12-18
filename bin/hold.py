@@ -198,6 +198,11 @@ def _ledger_state():
         try:
             os.lstat(str(LEDGER))
         except FileNotFoundError:
+            # clean absence only: a broken-symlink/non-directory ANCESTOR is a blind spot, not "empty"
+            try:
+                _team_events().path_state(LEDGER)
+            except Exception as e:
+                sys.exit(f"hold: cannot inspect {LEDGER} -- refusing (fail closed): {e}")
             return "absent"
         except OSError as e:
             sys.exit(f"hold: cannot inspect {LEDGER} -- refusing (fail closed): {e}")
@@ -247,9 +252,18 @@ def _recs():
     team = _team()
     if _ledger_state() == "file":
         try:
-            text = LEDGER.read_text(errors="replace")   # finding #5: tolerate invalid UTF-8
+            raw = LEDGER.read_bytes()
         except OSError as e:
             sys.exit(f"hold: cannot read {LEDGER} -- refusing (fail closed): {e}")
+        if team:
+            # TEAM: strict UTF-8 -- replacement chars inside an otherwise-valid record must never
+            # let corrupt history parse as a valid approval.
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeError as e:
+                sys.exit(f"hold: {LEDGER} is not valid UTF-8 -- refusing (fail closed): {e}")
+        else:
+            text = raw.decode("utf-8", errors="replace")   # finding #5: legacy tolerates invalid UTF-8
         for line in text.splitlines():
             if not line.strip():
                 continue
@@ -580,6 +594,8 @@ def _selfcheck_live():
     # not a parallel reimplementation of that logic.
     global LEDGER
     orig_ledger = LEDGER
+    orig_mode = os.environ.get("SM_TEAM_MODE")
+    os.environ["SM_TEAM_MODE"] = "0"   # hermetic: the selfcheck sets its OWN valid (legacy) mode
     tmpdir = tempfile.mkdtemp(prefix="hold-selfcheck-")
     LEDGER = pathlib.Path(tmpdir) / "decisions.jsonl"
     def mk(argv):
@@ -902,6 +918,10 @@ def _selfcheck_live():
         assert len({r["id"] for r in par_recs}) == 8, "hold ids must be distinct"
     finally:
         LEDGER = orig_ledger
+        if orig_mode is None:
+            os.environ.pop("SM_TEAM_MODE", None)
+        else:
+            os.environ["SM_TEAM_MODE"] = orig_mode
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 

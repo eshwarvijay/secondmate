@@ -430,6 +430,7 @@ def selfcheck():
     orig_env = os.environ.get("SM_AUDIT_DIR")
     tmpdir = tempfile.mkdtemp(prefix="audit-log-selfcheck-")
     os.environ["SM_AUDIT_DIR"] = os.path.join(tmpdir, "audit")
+    os.environ["SM_TEAM_MODE"] = "0"   # hermetic: the selfcheck sets its OWN valid (legacy) mode
     try:
         # add + list roundtrip
         bf = os.path.join(tmpdir, "body1.txt")
