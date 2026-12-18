@@ -2,6 +2,10 @@
 
 secondmate is a maker-checker plugin: your agent writes code, a different model reviews it. This page gets you running.
 
+For colleagues working in independent clones, also follow [the opt-in team workflow](team-workflow.md).
+The repository owner must deploy candidate CI and configure the required MERGE queue first;
+installing this plugin alone does not enable shared integration enforcement.
+
 ## Install or update
 
 Install (from README.md quick start):
@@ -35,7 +39,7 @@ The launcher refuses to run without your own config. Profile ARNs are specific t
 4. A checker in the same model family as the maker is refused (R1).
 5. A critical run needs a frontier checker (R2).
 6. Passing `--model` or `--provider` after `--` to `launch-checker.sh` is refused unless you pass `--allow-model-override --reason TEXT`, which is logged.
-7. Hold delta-equivalence is OFF unless you set `SM_HOLD_DELTA_EQUIVALENCE=1`.
+7. Legacy hold delta-equivalence is OFF unless you set `SM_HOLD_DELTA_EQUIVALENCE=1`. Team mode ignores that flag and keeps human approval bound to the exact reviewed SHA.
 
 ## Where to ask
 

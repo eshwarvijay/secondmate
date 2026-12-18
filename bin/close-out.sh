@@ -15,7 +15,15 @@
 #
 #   close-out.sh --repo PATH --task-id ID --owner OWNER --token TOKEN
 #                [--branch NAME] [--base REF] [--worktree PATH]
-#                [--selfcheck]
+#                [--backend git|herdr] [--selfcheck] [--help]
+#
+# TEAM mode (SM_TEAM_MODE=1, opt-in): delegates to close-out-evidence.py, which is
+# fail-closed on UNKNOWN evidence. --backend is REQUIRED there: `git` = headless
+# (no Herdr query at all); `herdr` = structured Herdr workspace/pane ownership
+# query (unavailable/malformed => UNKNOWN, never a git fallback). --base must be
+# <remote>/<branch> and is freshly fetched (fetch failure => UNKNOWN). Exit codes:
+# 0 done, 1 REFUSE, 2 usage, 3 UNKNOWN (nothing changed), 4 PARTIAL failure.
+# Without SM_TEAM_MODE the legacy behavior below applies (--backend ignored).
 # Exit 0 = everything torn down (or nothing left to tear down); exit 1 = REFUSE
 # with every failing condition listed (mirrors verify-gate.sh reporting).
 
@@ -32,6 +40,7 @@ branch=""
 base="origin/main"
 worktree=""
 selfcheck=0
+backend=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -42,10 +51,18 @@ while [ $# -gt 0 ]; do
         --branch) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; branch="$2"; shift 2;;
         --base) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; base="$2"; shift 2;;
         --worktree) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; worktree="$2"; shift 2;;
+        --backend) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; backend="$2"; shift 2;;
+        --help|-h) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d;s/^# \{0,1\}//'; exit 0;;
         --selfcheck) selfcheck=1; shift;;
         *) echo "unknown arg: $1" >&2; exit 2;;
     esac
 done
+
+# Reject an invalid team mode before ANY other work (selfcheck or destructive legacy path).
+case "${SM_TEAM_MODE:-}" in
+    ""|0|1) ;;
+    *) echo "invalid SM_TEAM_MODE='${SM_TEAM_MODE}'; want 0 or 1" >&2; exit 2;;
+esac
 
 failures=""
 refuse() { failures="${failures}  - $1\n"; }
@@ -54,6 +71,14 @@ refuse() { failures="${failures}  - $1\n"; }
 if [ "$selfcheck" = "1" ]; then
     TMP=$(mktemp -d "${TMPDIR:-/tmp}/close-out-selfcheck.XXXXXX")
     trap 'rm -rf "$TMP"' EXIT
+    # hermetic: mock herdr (empty workspace list), temp claim ledger; never touch live Herdr
+    mkdir "$TMP/mockbin" && cat > "$TMP/mockbin/herdr" <<'MOCK'
+#!/bin/sh
+echo '{"id":"mock","result":{"type":"workspace_list","workspaces":[]}}'
+MOCK
+    chmod +x "$TMP/mockbin/herdr"
+    export PATH="$TMP/mockbin:$PATH" SM_CLAIM_LEDGER="$TMP/claims.jsonl"
+    unset SM_TEAM_MODE
     cd "$TMP"
     git init -q base && cd base && git config user.email t@t && git config user.name t && git config receive.denyCurrentBranch ignore
     echo one > f && git add f && git commit -qm one
@@ -70,19 +95,19 @@ if [ "$selfcheck" = "1" ]; then
     CTOK=$(python3 "$CL" token --task-id ok-task 2>/dev/null)
     [ -n "$CTOK" ] || { echo "SELFTEST FAIL: token subcommand returned nothing"; exit 1; }
     # wrong token: branch+worktree torn down, claim release REFUSED
-    out=$(bash "$SCRIPT_PATH" --repo "$TMP/repo" --task-id ok-task --owner t --token wrong 2>&1) || true
+    out=$(bash "$SCRIPT_PATH" --base "origin/$DB" --repo "$TMP/repo" --task-id ok-task --owner t --token wrong 2>&1) || true
     echo "$out" | grep -q "branch sm/ok-task deleted" || { echo "SELFTEST FAIL: merged branch not deleted"; echo "$out"; exit 1; }
     [ ! -d "$TMP/sm-ok-task" ] || { echo "SELFTEST FAIL: worktree dir still exists"; exit 1; }
     echo "$out" | grep -q "claim ok-task release failed" || { echo "SELFTEST FAIL: wrong token accepted"; echo "$out"; exit 1; }
     # right token: claim released, exit 0
-    out=$(bash "$SCRIPT_PATH" --repo "$TMP/repo" --task-id ok-task --owner t --token "$CTOK" 2>&1) || { echo "SELFTEST FAIL: clean close-out nonzero"; echo "$out"; exit 1; }
+    out=$(bash "$SCRIPT_PATH" --base "origin/$DB" --repo "$TMP/repo" --task-id ok-task --owner t --token "$CTOK" 2>&1) || { echo "SELFTEST FAIL: clean close-out nonzero"; echo "$out"; exit 1; }
     echo "$out" | grep -q "claim ok-task released" || { echo "SELFTEST FAIL: right token not released"; echo "$out"; exit 1; }
     # unmerged branch -> REFUSE, branch/worktree/claim all survive
     git checkout -qb sm/wip-task && echo three > h && git add h && git commit -qm three
     git checkout -q "$DB"
     git worktree add -q ../sm-wip-task sm/wip-task
     set +e
-    out=$(bash "$SCRIPT_PATH" --repo "$TMP/repo" --task-id wip-task --owner t --token t 2>&1); rc=$?
+    out=$(bash "$SCRIPT_PATH" --base "origin/$DB" --repo "$TMP/repo" --task-id wip-task --owner t --token t 2>&1); rc=$?
     set -e
     [ "$rc" -ne 0 ] || { echo "SELFTEST FAIL: unmerged branch was not refused"; exit 1; }
     echo "$out" | grep -q "REFUSE" || { echo "SELFTEST FAIL: no REFUSE on unmerged"; exit 1; }
@@ -91,10 +116,30 @@ if [ "$selfcheck" = "1" ]; then
     [ -d "$TMP/sm-wip-task" ] || { echo "SELFTEST FAIL: unmerged worktree destroyed"; exit 1; }
     # dirty worktree -> REFUSE destruction, branch handling still reported
     echo dirty >> "$TMP/sm-wip-task/h" || true
-    out=$(bash "$SCRIPT_PATH" --repo "$TMP/repo" --task-id wip-task --owner t --token t 2>&1) || true
+    out=$(bash "$SCRIPT_PATH" --base "origin/$DB" --repo "$TMP/repo" --task-id wip-task --owner t --token t 2>&1) || true
     echo "$out" | grep -q "dirty" || { echo "SELFTEST FAIL: dirty worktree removed or unreported"; exit 1; }
+    # TEAM mode: backend required; stale (unreachable) remote => UNKNOWN (3), nothing deleted
+    set +e
+    out=$(SM_TEAM_MODE=1 bash "$SCRIPT_PATH" --base "origin/$DB" --repo "$TMP/repo" --task-id wip-task --owner t --token t 2>&1); rc=$?
+    [ "$rc" -eq 2 ] || { echo "SELFTEST FAIL: team mode without --backend not rejected"; exit 1; }
+    git remote set-url origin "$TMP/nonexistent"
+    out=$(SM_TEAM_MODE=1 bash "$SCRIPT_PATH" --base "origin/$DB" --repo "$TMP/repo" --task-id wip-task --owner t --token t --backend git 2>&1); rc=$?
+    set -e
+    [ "$rc" -eq 3 ] || { echo "SELFTEST FAIL: stale fetch not UNKNOWN"; echo "$out"; exit 1; }
+    git show-ref --verify --quiet refs/heads/sm/wip-task || { echo "SELFTEST FAIL: branch destroyed on UNKNOWN"; exit 1; }
     echo "ok"
     exit 0
+fi
+
+# --- TEAM mode: fail-closed evidence engine (opt-in) ------------------------
+if [ "${SM_TEAM_MODE:-}" = "1" ]; then
+    [ -n "$backend" ] || { echo "TEAM mode requires --backend git|herdr" >&2; exit 2; }
+    case "$backend" in git|herdr) ;; *) echo "invalid --backend: $backend" >&2; exit 2;; esac
+    [ -n "$repo" ] && [ -n "$task_id" ] && [ -n "$owner" ] && [ -n "$token" ] || { echo "--repo --task-id --owner --token are required" >&2; exit 2; }
+    set -- --repo "$repo" --task-id "$task_id" --owner "$owner" --token "$token" --base "$base" --backend "$backend"
+    [ -z "$branch" ] || set -- "$@" --branch "$branch"
+    [ -z "$worktree" ] || set -- "$@" --worktree "$worktree"
+    exec python3 "$(dirname "$SCRIPT_PATH")/close-out-evidence.py" "$@"
 fi
 
 # --- arg validation ----------------------------------------------------------
@@ -134,12 +179,12 @@ if [ -n "$wt_path" ] && [ -d "$wt_path" ]; then
     if [ -n "$(git -C "$wt_path" status --porcelain 2>/dev/null)" ]; then
         refuse "worktree ${wt_path} is dirty -- refusing removal (bank or discard the diff first)"
     elif [ "$merged" = "1" ]; then
-        ws_id=$(herdr workspace list 2>/dev/null | python3 -c "
-import sys, json
+        ws_id=$(herdr workspace list 2>/dev/null | WT_PATH="$wt_path" python3 -c "
+import sys, json, os
 try:
     o = json.load(sys.stdin)
     for w in o.get('result', {}).get('workspaces', []):
-        if (w.get('worktree') or {}).get('checkout_path') == '$wt_path':
+        if (w.get('worktree') or {}).get('checkout_path') == os.environ['WT_PATH']:
             print(w.get('workspace_id')); break
 except Exception:
     pass" 2>/dev/null || true)
@@ -187,7 +232,7 @@ elif python3 "$SCRIPT_DIR/claim-ledger.py" release --task-id "$task_id" --owner 
     echo "claim ${task_id} released"
 else
     # already-released or wrong token: distinguish instead of failing blind
-    if python3 "$SCRIPT_DIR/claim-ledger.py" status 2>/dev/null | grep -q "^\[${task_id}\]"; then
+    if python3 "$SCRIPT_DIR/claim-ledger.py" status 2>/dev/null | grep -qF "[${task_id}] owner="; then
         refuse "claim ${task_id} release failed (token mismatch? steal only with a human reason)"
     else
         echo "claim ${task_id}: not open (already released or never claimed)"

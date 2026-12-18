@@ -8,6 +8,8 @@
   ledger-lock.py retry-count --repo R --task T   prior "audit: ledgers right before T merge" commits (last 500)
   ledger-lock.py tolerated                       paths on stdin (one per line): exit 0 iff EVERY one is a committable
                                                  tolerated ledger path (empty input = 0); used by merge-sequencer --via-pr
+  ledger-lock.py verify-new-delta --repo R --base B --head H
+                                                 Git-object proof of new immutable bookkeeping additions
   ledger-lock.py selfcheck                       (also --selfcheck)
 
 Lock convention: writers take an exclusive flock on "<ledger>.lock" (audit/INDEX.md, audit/flow|decision|
@@ -15,7 +17,7 @@ reviews/* share "audit/INDEX.md.lock"). Acquisition is a bounded poll (SM_LEDGER
 default 30) -- never blocks forever. `commit` takes the same locks, so it can never see (or commit) a torn
 line. Nothing here ever stashes, resets, checks out or rewrites ledger content.
 
-Exit codes: append 0/1 | dirt 0 ledger-only-or-clean, 1 has OTHER entries | commit 0 done-or-nothing,
+Exit codes: verify-new-delta 0 allowed, 1 refused, 3 unknown | append 0/1/2 (2 = team refused) | dirt 0 ledger-only-or-clean, 1 has OTHER entries | commit 0 done-or-nothing,
 1 refused (OTHER entries present, nothing touched), 3 lock/git failure | retry-count 0.
 """
 import json, os, re, stat, subprocess, sys, tempfile, time
@@ -23,10 +25,18 @@ import json, os, re, stat, subprocess, sys, tempfile, time
 JSONL = ("audit/lens-coverage.jsonl", "audit/merge-ledger.jsonl", "audit/metrics.jsonl", "decisions.jsonl")
 INDEX = "audit/INDEX.md"
 INDEX_LOCK = INDEX + ".lock"
+EVENTS_PREFIX = "audit/events/"  # team-mode (SM_TEAM_MODE=1) event store: audit/events/<kind>/<unique-id>.json
 NEW_ONLY = (("audit/flow/", ".md"), ("audit/decision/", ".md"), ("audit/reviews/", ".json"))
 NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 ALLOWED_XY = {" M", "M ", "MM", "A ", "AM", "??"}
 SUBJECT = "audit: ledgers right before {} merge"
+
+
+def _team_mode():
+    value = os.environ.get("SM_TEAM_MODE", "")
+    if value not in ("", "0", "1"):
+        raise ValueError(f"invalid SM_TEAM_MODE={value!r}; want 0 or 1")
+    return value == "1"
 
 
 def lock_timeout():
@@ -137,11 +147,15 @@ def _regular(top, path_from_top):
 def _tolerated(rel):
     """-> 'jsonl' | 'index' | 'new' | 'lock' | None for an R-relative path (exact case)."""
     if rel in JSONL:
-        return "jsonl"
+        return None if _team_mode() else "jsonl"
     if rel == INDEX:
-        return "index"
+        return None if _team_mode() else "index"
     if rel == INDEX_LOCK or rel in tuple(j + ".lock" for j in JSONL):
         return "lock"
+    if rel.startswith(EVENTS_PREFIX):
+        # Same grammar as downstream attestation: never classify a path lookalike as an event.
+        return "new" if re.fullmatch(
+            r"audit/events/[a-z0-9][a-z0-9-]{0,31}/[A-Za-z0-9][A-Za-z0-9_-]*\.json", rel) else None
     for pre, suf in NEW_ONLY:
         if rel.startswith(pre) and rel.endswith(suf):
             name = rel[len(pre):-len(suf)]
@@ -182,13 +196,33 @@ def classify(repo, excludes=()):
     return ledgers, others
 
 
+def _event_blob_ok(rel, data):
+    try:
+        record = json.loads(data.decode("utf-8"))
+        kind, filename = rel[len(EVENTS_PREFIX):].split("/")
+        return (data.count(b"\n") == 1 and data.endswith(b"\n")
+                and isinstance(record, dict) and record.get("event_kind") == kind
+                and record.get("event_id") == filename[:-5])
+    except (ValueError, UnicodeError):
+        return False
+
+
 def _entry_ok(repo, top, prefix, rel, xy, kind):
     if not _regular(top, prefix + rel):
         return False
     if kind == "lock":
         return xy == "??"
     if kind == "new":
-        return xy in ("??", "A ", "AM")
+        if xy not in ("??", "A ", "AM"):
+            return False
+        if rel.startswith(EVENTS_PREFIX):  # team-mode event: one valid JSON line, or it is not committable
+            try:
+                with open(os.path.join(top, prefix + rel), "rb") as f:
+                    data = f.read()
+            except OSError:
+                return False
+            return not (os.stat(os.path.join(top, prefix + rel)).st_mode & 0o111) and _event_blob_ok(rel, data)
+        return True
     if kind == "index":
         return True  # regenerated in place
     try:
@@ -275,7 +309,44 @@ def cmd_tolerated(a):
     return 0 if all(_tolerated(p) in ("jsonl", "index", "new") for p in paths) else 1
 
 
+def cmd_verify_new_delta(a):
+    """Object-backed NEW-ONLY exemption, not a path-name-only approval for arbitrary mutations."""
+    def checked(*args):
+        result = git(a.repo, *args)
+        if result.returncode:
+            raise ValueError("git query failed: " + " ".join(args))
+        return result.stdout
+    try:
+        base = checked("rev-parse", "--verify", "--end-of-options", a.base + "^{tree}").decode().strip()
+        head = checked("rev-parse", "--verify", "--end-of-options", a.head + "^{tree}").decode().strip()
+        for raw in checked("diff", "--no-renames", "--name-only", "-z", base, head, "--").split(b"\0"):
+            if not raw:
+                continue
+            path = raw.decode("utf-8", "strict")
+            if _tolerated(path) != "new":
+                print("REFUSE: not new-only bookkeeping: " + path, file=sys.stderr)
+                return 1
+            # Literal pathspecs and NUL output prevent wildcards/newlines from selecting other paths.
+            old = checked("ls-tree", "-z", base, "--", ":(literal)" + path)
+            new = checked("ls-tree", "-z", head, "--", ":(literal)" + path)
+            if old or not new or new.count(b"\0") != 1:
+                return 1
+            meta, actual = new[:-1].split(b"\t", 1)
+            mode, kind, oid = meta.split()
+            if actual != raw or (mode, kind) != (b"100644", b"blob"):
+                return 1
+            if path.startswith(EVENTS_PREFIX) and not _event_blob_ok(path, checked("cat-file", "blob", oid.decode())):
+                return 1
+        return 0
+    except (ValueError, OSError, UnicodeError) as e:
+        print(f"UNKNOWN: cannot verify bookkeeping delta: {e}", file=sys.stderr)
+        return 3
+
+
 def cmd_append(a):
+    if _team_mode():
+        print("REFUSE: team mode writes new immutable events, never aggregate appends", file=sys.stderr)
+        return 2
     line = sys.stdin.buffer.read().decode("utf-8")
     if line.endswith("\n"):
         line = line[:-1]
@@ -340,6 +411,10 @@ def selfcheck():
         ok = lambda txt: _run("tolerated", input=txt).returncode
         assert ok("audit/metrics.jsonl\naudit/flow/x.md\naudit/INDEX.md\n") == 0 and ok("") == 0
         assert ok("audit/metrics.jsonl\nbin/x.sh\n") == 1 and ok("audit/metrics.jsonl.lock\n") == 1 and ok("audit/flow/../x.md\n") == 1
+        # team-mode event store: new event files are tolerated dirt
+        assert ok("audit/events/metrics/20260101T000000Z-h-abc123.json\n") == 0
+        assert ok("audit/events/metrics/x.json\nbin/x.sh\n") == 1
+        assert ok("audit/events/metrics/sub/x.json\n") == 1 and ok("audit/events/../x.json\n") == 1
 
         # 2. lock timeout: loud, bounded, nonzero, nothing written
         T = os.path.join(root, "t.jsonl")
@@ -397,6 +472,21 @@ def selfcheck():
             _w(d, "audit/flow/a.md", "x"); git(d, "add", "--", "audit/flow/a.md"); git(d, "commit", "-q", "-m", "f")
             _w(d, "audit/flow/a.md", "y")
         case("flow-modified", modflow, True)
+        # 3b. team-mode (SM_TEAM_MODE=1) event store: audit/events/<kind>/<id>.json is NEW-ONLY
+        # dirt (tolerated + committable like flow/decision/reviews, content must be one valid JSON
+        # line), never rewritable. Nesting/traversal/bad names refuse.
+        case("events-new", lambda d: _w(d, "audit/events/metrics/20260101T000000Z-h-abc123.json", '{"event_kind":"metrics","event_id":"20260101T000000Z-h-abc123","n":1}\n'), False)
+        case("events-badjson", lambda d: _w(d, "audit/events/metrics/20260101T000000Z-h-bad.json", "{nope\n"), True)
+        case("events-nested", lambda d: _w(d, "audit/events/metrics/sub/x.json", "{}"), True)
+        case("events-dotdot", lambda d: _w(d, "audit/events/m/../x.json", "{}"), True)
+        case("events-badname", lambda d: _w(d, "audit/events/metrics/bad name.json", "{}"), True)
+        case("events-badext", lambda d: _w(d, "audit/events/metrics/x.txt", "x"), True)
+
+        def modev(d):
+            _w(d, "audit/events/metrics/20260101T000000Z-h-abc123.json", '{"n":1}\n')
+            git(d, "add", "--", "audit/events"); git(d, "commit", "-q", "-m", "e")
+            _w(d, "audit/events/metrics/20260101T000000Z-h-abc123.json", '{"n":9}\n')
+        case("events-rewritten", modev, True)
         d, out = case("exclude", lambda d: _w(d, "state/lock/pid", "1"), True)
         assert _run("dirt", "--repo", d, "--exclude", "state/lock").returncode == 0
         assert _run("dirt", "--repo", d, "--exclude", "state/loc").returncode == 1, "exclude is path-exact, not a string prefix"
@@ -485,7 +575,13 @@ def selfcheck():
 
 def main(argv):
     import argparse
+    try:
+        _team_mode()
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
     if argv and argv[0] in ("selfcheck", "--selfcheck"):
+        os.environ["SM_TEAM_MODE"] = "0"  # diagnostic fixtures exercise the frozen legacy contract
         selfcheck()
         return 0
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -498,8 +594,10 @@ def main(argv):
             s.add_argument("--message", required=True)
     s = sub.add_parser("retry-count"); s.add_argument("--repo", required=True); s.add_argument("--task", required=True)
     sub.add_parser("tolerated")
+    s = sub.add_parser("verify-new-delta")
+    s.add_argument("--repo", required=True); s.add_argument("--base", required=True); s.add_argument("--head", required=True)
     a = p.parse_args(argv)
-    return {"append": cmd_append, "dirt": cmd_dirt, "commit": cmd_commit, "retry-count": cmd_retry_count, "tolerated": cmd_tolerated}[a.cmd](a)
+    return {"append": cmd_append, "verify-new-delta": cmd_verify_new_delta, "dirt": cmd_dirt, "commit": cmd_commit, "retry-count": cmd_retry_count, "tolerated": cmd_tolerated}[a.cmd](a)
 
 
 if __name__ == "__main__":

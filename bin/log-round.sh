@@ -151,6 +151,14 @@ recs = [json.loads(x) for x in lines]
 assert sorted(r["task"] for r in recs) == sorted(f"par-{i}" for i in range(1, 13)), [r["task"] for r in recs]
 EOF
 
+  # team mode: one new event file per call (no aggregate write), invalid mode value refused
+  TD="$t/team/events"
+  for i in 1 2 3; do SM_TEAM_MODE=1 SM_TEAM_EVENTS_DIR="$TD" SM_METRICS_LEDGER="$t/team-agg.jsonl" "$0" --task "tm-$i" --round 1 --maker pi --verdict pass 2>/dev/null; done
+  [ "$(ls "$TD/metrics" | wc -l | tr -d ' ')" = 3 ] || { echo "FAIL: team mode should create 3 event files"; fails=1; }
+  [ ! -e "$t/team-agg.jsonl" ] || { echo "FAIL: team mode wrote the aggregate ledger"; fails=1; }
+  rc=0; SM_TEAM_MODE=true SM_METRICS_LEDGER="$t/bad-agg.jsonl" "$0" --task x --round 1 --maker pi --verdict pass >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 2 ] && [ ! -e "$t/bad-agg.jsonl" ] || { echo "FAIL: invalid SM_TEAM_MODE must be refused, not legacy-routed"; fails=1; }
+
   rm -rf "$t"; [ "$fails" = 0 ] && echo ok; exit "$fails"
 fi
 
@@ -179,12 +187,17 @@ case "$verdict" in pass|fail|error|refused) ;; *) echo "invalid --verdict: $verd
 if [ -n "$cost" ]; then _is_finite_number "$cost" || { echo "invalid --cost: $cost (want a finite number)" >&2; exit 2; }; fi
 if [ -n "$duration" ]; then _is_finite_number "$duration" || { echo "invalid --duration: $duration (want a finite number)" >&2; exit 2; }; fi
 
-mkdir -p "$(dirname "$LEDGER")"
+# SM_TEAM_MODE=1: write ONE new immutable event audit/events/metrics/<unique-id>.json via
+# team-events.py (path on stderr) instead of appending to the aggregate $LEDGER. Unset/""/0 = legacy;
+# any other value is a hard error (never silently legacy). A failed team write fails this command.
+team_mode="$("$SCRIPT_DIR/team-events.py" mode)" || { echo "log-round: invalid SM_TEAM_MODE=${SM_TEAM_MODE:-}" >&2; exit 2; }
+if [ "$team_mode" = 1 ]; then sink=("$SCRIPT_DIR/team-events.py" write --kind metrics)
+else mkdir -p "$(dirname "$LEDGER")"; sink=("$SCRIPT_DIR/ledger-lock.py" append --path "$LEDGER"); fi
 # tags and lesson_ids are both variable-length lists appended after a single fixed-position count
 # prefix ("${#tags[@]}") so the Python side can split the one flat trailing argv list back into two
 # lists without an ambiguous delimiter -- simpler and safer than a sentinel string, which could
 # collide with a real tag/lesson-id value.
-python3 - "$task" "$round" "$maker" "$verdict" "$cost" "$duration" "${#tags[@]}" "${tags[@]:-}" "${lesson_ids[@]:-}" <<'EOF' | "$SCRIPT_DIR/ledger-lock.py" append --path "$LEDGER"
+python3 - "$task" "$round" "$maker" "$verdict" "$cost" "$duration" "${#tags[@]}" "${tags[@]:-}" "${lesson_ids[@]:-}" <<'EOF' | "${sink[@]}"
 import json, sys, time
 task, round_, maker, verdict, cost, duration, n_tags, *rest = sys.argv[1:]
 n_tags = int(n_tags)
