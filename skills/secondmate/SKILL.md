@@ -199,11 +199,13 @@ Ponytail escalation: `full` for loop rounds 1 and 2, `ultra` from round 3 on. Ro
 maker round count (first run = 1, every fix round +1).
 
 Fix-only rule for checkers and supervisors: the checker fails a round ONLY on CONFIRMED defects —
-executed, with a concrete triggering input, in the changed code — in four classes: correctness
-against the contract, security or access or injection, data loss, regression of an existing test.
-SUSPECTED items, speculative edge cases, style and doc nits and pre-existing problems are NON-BLOCKING
-notes. The supervisor adjudicates each finding itself and sends only the confirmed, necessary items to
-the maker, as the fix brief. Non-blocking notes go into the decision entry only, never into a maker brief.
+executed, with a concrete triggering input (or concrete test-reality proof), in the changed code — in five
+classes: correctness against the contract, security or access or injection, data loss, regression of an
+existing test, or (when a QA lens is active) a vacuous, mock-only, wrong-expectation, or missing test for
+changed behavior. SUSPECTED items, speculative edge cases, style and doc nits and pre-existing problems are
+NON-BLOCKING notes. The supervisor adjudicates each finding itself and sends only the confirmed, necessary
+items to the maker, as the fix brief. Non-blocking notes go into the decision entry only, never into a maker
+brief.
 
 Escalation after failures: after the 2nd failing round, the next maker run (round 3) runs at ponytail
 `ultra` and its fix brief is narrowed to the listed confirmed defects only. After the 3rd failing round,
@@ -377,10 +379,12 @@ prompt line from the boilerplate.
 4. **Check** — after the maker commits, trim bulky logs then run the cross-model checker:
    - **Strict rule: when `HERDR_ENV=1`, the checker MUST run in a visible herdr pane — headless is prohibited.** Use the "Checker pane" recipe under "Visible orchestration in herdr" below, not the plain invocation shown in this step. The plain `launch-checker.sh` call below is ONLY for when `HERDR_ENV` is not `1`, or `${CLAUDE_PLUGIN_ROOT}/bin/herdr-pane.sh check` fails.
    - `${CLAUDE_PLUGIN_ROOT}/bin/prune-output.sh` on big command output before feeding it in.
-   - `${CLAUDE_PLUGIN_ROOT}/bin/launch-checker.sh --addendum-text "TASK/SPEC/HAMMER/INVARIANTS ..." --diff-base <base-ref> --repo <wt> --tier "$tier" --maker-model "$maker_model" --live-text "<what changed this round + what to focus on>" -- -p "review the change described in the LIVE block"`
+   - `${CLAUDE_PLUGIN_ROOT}/bin/launch-checker.sh --addendum-text "TASK/SPEC/HAMMER/INVARIANTS ..." [--raw-spec <file> | --raw-spec-text "<verbatim ticket/AC>"] --diff-base <base-ref> --repo <wt> --tier "$tier" --maker-model "$maker_model" --live-text "<what changed this round + what to focus on>" -- -p "review the change described in the LIVE block"`
      — edit-locked (`--exclude-tools edit,write`), verdict-envelope injected automatically. **Layered, freshest LAST:** (1) static
-     eval-tuned discipline, (2) optional lenses, (3) envelope, (4) your **standing** per-task addendum (TASK/SPEC/HAMMER/INVARIANTS —
-     stable across the task's rounds), (5) the **LIVE** layer for THIS round. The addendum is the *standard*; the live layer rides *on top* as fresh, current context.
+     eval-tuned discipline, (2) optional lenses, (3) envelope, (4) optional **verbatim raw spec/AC** (`--raw-spec` / `--raw-spec-text`
+     — pass the original ticket, Jira AC, or user prompt unedited whenever one exists so the supervisor is never a single point of
+     spec misinterpretation), (5) your **standing** per-task addendum (TASK/SPEC/HAMMER/INVARIANTS —
+     stable across the task's rounds), (6) the **LIVE** layer for THIS round. The addendum is the *standard*; the live layer rides *on top* as fresh, current context.
    - **Keep the checker alive, not stale — regenerate the LIVE layer every round.** `--diff-base <ref>` auto-injects the real
      `git diff <ref>..HEAD` (pruned) so the checker always sees exactly what changed NOW — never a pasted, stale diff. After each round,
      save the checker's output to `$SM_LAST_VERDICT` (default `$SM_LOOP_STATE/last-verdict.md`); `launch-checker.sh` auto-injects it the
@@ -391,7 +395,7 @@ prompt line from the boilerplate.
      `reverse-engineer` (unfamiliar/obfuscated/third-party code), `research` (novel/uncertain design, possible
      hallucinated APIs). Read that role's router `${CLAUDE_PLUGIN_ROOT}/bin/lenses/<role>/ROUTER.md` to select
      the specific sub-lenses the diff can reach, then inject them:
-     `launch-checker.sh --lens redteam/injection --lens qa/coverage -- -p "..."`. Do NOT dump a whole role;
+     `launch-checker.sh --lens redteam/injection --lens qa/coverage --lens qa/test-reality -- -p "..."`. Whenever a change adds or edits code or tests, include `qa/test-reality` alongside `qa/coverage` (and add `qa/integration-seams` when changes span module, API, CLI, or storage boundaries). Do NOT dump a whole role;
      load only the sub-lenses that apply — focused context is the point.
    - **No harness? The cross-model check stays intact via a fallback.** If `launch-checker.sh` exits with
      `SM_NO_CHECKER_HARNESS` (or `/secondmate-doctor` reports no checker harness), spawn the checker as a Claude
@@ -435,8 +439,9 @@ prompt line from the boilerplate.
      `${CLAUDE_PLUGIN_ROOT}/bin/review-attestation.py create --task <id> --jira-key <KEY> --base-sha <base-sha> --checked-sha <checked-sha> --checker-harness pi --checker-provider amazon-bedrock --checker-model <model-or-profile-arn> --round-output 1:<round-1-output> [--round-output N:<round-N-output> ...] [--test "<actual test command>"] [--flow <flow-path>] [--decision <decision-path>]`.
      It captures every round's verdict, concrete findings, diagnostics, lens coverage, final checked SHA and
      test commands, but deliberately does NOT commit raw model transcripts. The output defaults to
-     `audit/reviews/<jira-key>--<task-id>.json`; commit it with the flow/decision audit files. Run
-     `review-attestation.py validate <file>` before commit. A final non-pass cannot produce an attestation.
+     `audit/reviews/<jira-key>--<task-id>.json`; commit it with the flow/decision audit files. `create` enforces
+     non-empty, known `lens_coverage` on the final passing round by default (pass `--allow-empty-lenses` only for
+     legitimate no-lens runs). Run `review-attestation.py validate --strict-lenses <file>` before commit. A final non-pass cannot produce an attestation.
      `.secondmate/` remains local-only: it includes transient locks, absolute paths, and large raw planning
      transcripts. **Current merge-sequencer invariant:** it requires the merged branch to resolve exactly to
      `checked_sha`; therefore generate this attestation in the primary checkout as part of the existing post-
@@ -843,7 +848,7 @@ back to the headless path). Every split uses `--no-focus` so the captain's focus
   # reconstruction does not preserve shell quoting for multi-token/multi-command strings
   cat > /tmp/checker-<task-id>-r<N>.sh << SCRIPT_EOF
 ${CLAUDE_PLUGIN_ROOT}/bin/launch-checker.sh \
-  --lens qa/coverage --addendum-text '...' \
+  --lens qa/coverage,qa/test-reality --addendum-text '...' \
   --diff-base <base-ref> --repo <wt> --tier "$tier" --maker-model "$maker_model" \
   --live-text '<what changed this round>' \
   -- -p 'Review the change.' ; echo ___SM_R<N>_DONE_\$?
@@ -851,7 +856,7 @@ SCRIPT_EOF
   herdr pane run "$ck" bash /tmp/checker-<task-id>-r<N>.sh
   herdr pane wait-output "$ck" --regex "___SM_R<N>_DONE_[0-9]+" --timeout 600000
   herdr pane read "$ck" --source recent-unwrapped --lines 400 > /tmp/sm-checker.out
-  ${CLAUDE_PLUGIN_ROOT}/bin/verdict.py --lenses qa/coverage /tmp/sm-checker.out
+  ${CLAUDE_PLUGIN_ROOT}/bin/verdict.py --lenses qa/coverage,qa/test-reality /tmp/sm-checker.out
   ```
 - **Watch + integrate from your pane** — `herdr agent get/read sm-<task-id>`, `herdr pane read "$ck"`; then the
   usual verify-gate + hold. You can't answer another pane's live prompt, so run any gated command yourself
