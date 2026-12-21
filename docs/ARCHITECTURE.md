@@ -157,7 +157,9 @@ actually progresses — a same-process tracking aid local to its own run, distin
    its way past a real failure.
 
 4. **Check.** The diff is trimmed with `prune-output.sh` (model-free head/tail truncation), then
-   `launch-checker.sh` runs the cross-model, edit-locked checker with the verdict-envelope contract injected;
+   `launch-checker.sh` runs the cross-model, edit-locked checker with the verdict-envelope contract injected
+   (and optional `--raw-spec` / `--raw-spec-text` carrying the verbatim original ticket/AC before the supervisor's
+   standing addendum, so the supervisor is never a single point of spec misinterpretation);
    its model comes from `bin/models.py resolve --tier <tier> --role checker` (tier-aware, fail closed — no
    hard-coded default).
    `launch-checker.sh` invokes `pi` with `--mode json` (after caller args, so caller's `--mode text` cannot override)
@@ -816,7 +818,7 @@ dead, and it never auto-releases or auto-tears-down anything on its own.
 | `bin/run-round.sh` | timeout + idle watchdog + audit (used by planners + maker + checker) |
 | `bin/loop-guard.sh` | stuck-loop abort + round/spawn caps |
 | `bin/models.py` + `bin/models.example.json` | tier-aware maker/checker model resolution from `SM_MODELS_CONFIG` (no hard-coded defaults): `resolve` per role and tier (flag > `SM_*_MODEL` env > tier config), `ponytail-level` per loop round, `show` round disclosure line; R1 family-diversity and R2 frontier-checker rules, fail closed |
-| `bin/launch-checker.sh` + `bin/checker-envelope.md` | edit-locked cross-model checker + verdict contract; exports `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` so any claude-based checker session (harness or fallback) runs with Claude Code per-project auto-memory off — deterministic context every round, never per-cwd accumulated `MEMORY.md` state (pi-based checkers unaffected); pi's `--model`/`--provider` after `--` are refused (exit 2) unless `--allow-model-override --reason TEXT` is given, which appends one `passthrough-model-override` JSON line to `SM_MODEL_OVERRIDE_LOG` (default `${SM_LOOP_STATE:-.secondmate}/model-overrides.jsonl`) |
+| `bin/launch-checker.sh` + `bin/checker-envelope.md` | edit-locked cross-model checker + verdict contract; optional `--raw-spec FILE` / `--raw-spec-text TEXT` injects the verbatim original requirement/AC before the supervisor's standing addendum; exports `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` so any claude-based checker session (harness or fallback) runs with Claude Code per-project auto-memory off — deterministic context every round, never per-cwd accumulated `MEMORY.md` state (pi-based checkers unaffected); pi's `--model`/`--provider` after `--` are refused (exit 2) unless `--allow-model-override --reason TEXT` is given, which appends one `passthrough-model-override` JSON line to `SM_MODEL_OVERRIDE_LOG` (default `${SM_LOOP_STATE:-.secondmate}/model-overrides.jsonl`) |
 | `bin/checker-progress.py` | filter pi's --mode json output: progress to stderr, final text to stdout |
 | `bin/verdict.py` | deterministic pass/fail/error branching; with `--lenses` cross-checks lens coverage; enforces findings validation for `fail` verdicts (must have file:line or `[NOLOC]`); writes a `git-common-dir`-anchored `audit/lens-coverage.jsonl` ledger shared across every worktree of the repo (override via `SM_LENS_COVERAGE_LEDGER`) |
 | `bin/verify-gate.sh` | pre-integration ground-truth gate |

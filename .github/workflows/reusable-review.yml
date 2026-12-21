@@ -134,7 +134,7 @@ on:
       lenses:
         required: false
         type: string
-        default: qa/coverage
+        default: qa/coverage,qa/test-reality
       sensitive-paths:
         description: Space-separated git pathspecs that always force a full review.
         required: false

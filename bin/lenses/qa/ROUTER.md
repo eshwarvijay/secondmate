@@ -15,3 +15,4 @@ launch-checker.sh --lens qa/test-reality --lens qa/coverage -- -p "<review + dif
 | [coverage](coverage.md) | which behavior paths are untested | any new/changed behavior |
 | [risk-flagging](risk-flagging.md) | high-blast-radius changes with thin tests | auth, migrations, money, public API, PII, destructive ops |
 | [behavioral-contracts](behavioral-contracts.md) | would a silent regression be caught? | transforms, parsers, formatters, LLM/agent steps, eval oracles |
+| [integration-seams](integration-seams.md) | do both sides of every boundary agree? | changes spanning >1 module, API/UI/CLI/storage seams, or mocked collaborators |

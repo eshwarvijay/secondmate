@@ -40,7 +40,14 @@ paths="$(git -C "$GITHUB_WORKSPACE" diff --name-only "$REVIEW_BASE_SHA"...HEAD)"
 if grep -Eqi '(^|/)(auth|authorization|role|permission)' <<<"$paths"; then mandatory+=(redteam/access-control); fi
 if grep -Eqi '(^\.github/|^infra/|^terraform/|secret|credential|package-lock\.json|pnpm-lock|yarn\.lock|Gemfile\.lock)' <<<"$paths"; then mandatory+=(redteam/secrets-supply-chain); fi
 if grep -Eqi '(^|/)(prompt|agent|llm)' <<<"$paths"; then mandatory+=(redteam/llm redteam/injection); fi
-mandatory_csv="$(IFS=,; echo "${mandatory[*]}")"
+if grep -Eqi '(^|/)(test|tests|__tests__|spec)/|(_test\.|\.test\.|\.spec\.|test_[^/]+\.)|\.(py|ts|tsx|js|jsx|go|rs|java|kt|rb|sh)$' <<<"$paths"; then
+  if [[ ",${REVIEW_LENSES// /}," == *",qa/test-reality,"* ]]; then
+    mandatory+=(qa/test-reality)
+  else
+    echo "warning: diff touches code or tests but qa/test-reality is not in REVIEW_LENSES; add qa/test-reality to lenses for test-reality enforcement" >&2
+  fi
+fi
+mandatory_csv="$(IFS=,; echo "${mandatory[*]+"${mandatory[*]}"}")"
 
 run_supervisor() {
   local model="$1" context_file="$2" request="$3"
