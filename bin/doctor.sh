@@ -1340,7 +1340,7 @@ _funes_has_gcs() {
 
 _detect_funes_companions() {
   _funes_memory_enabled || return 0
-  local funes_ver="${SM_FUNES_VERSION:-1.16.0}"
+  local funes_ver="${SM_FUNES_VERSION:-1.17.0}"
   local th_ver="${SM_TRUFFLEHOG_VERSION:-3.101.0}"
   local install_dir="${SM_FUNES_INSTALL_DIR:-$HOME/.local/bin}"
 

@@ -236,13 +236,16 @@ def test_shipped_trufflehog_pins_have_four_platforms():
 
 
 def test_shipped_funes_pins_have_three_unix_platforms():
-    pins = (BIN / "pins" / "funes-1.16.0.sha256").read_text(encoding="utf-8").splitlines()
-    assert len(pins) == 3
-    for asset in ("funes-arm64-apple-darwin", "funes-x86_64-linux", "funes-aarch64-linux"):
-        matching = [l for l in pins if l.endswith(f"  {asset}")]
-        assert len(matching) == 1, asset
-        digest = matching[0].split("  ", 1)[0]
-        assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest), digest
+    pin_files = sorted((BIN / "pins").glob("funes-*.sha256"))
+    assert (BIN / "pins" / "funes-1.17.0.sha256") in pin_files
+    for pf in pin_files:
+        pins = pf.read_text(encoding="utf-8").splitlines()
+        assert len(pins) == 3, pf.name
+        for asset in ("funes-arm64-apple-darwin", "funes-x86_64-linux", "funes-aarch64-linux"):
+            matching = [l for l in pins if l.endswith(f"  {asset}")]
+            assert len(matching) == 1, (pf.name, asset)
+            digest = matching[0].split("  ", 1)[0]
+            assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest), (pf.name, asset, digest)
 
 
 def test_sync_memory_opt_in_gate_and_happy_error_paths(tmp_path):
