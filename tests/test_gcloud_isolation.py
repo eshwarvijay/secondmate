@@ -277,7 +277,10 @@ def test_cleanup_does_not_follow_symlink(tmp_path):
 def test_cleanup_revalidates_after_revoke_and_keeps_a_swapped_dir(tmp_path):
     t = tmp_path.resolve(); tmp = t / "tmp"; tmp.mkdir()
     cfg = tmp / "secondmate-gcloud-6-1-abcdef"; cfg.mkdir(); cfg.chmod(0o700)
-    # the fake `auth revoke` replaces the dir with a different real (canonical, ours, 0700) dir holding a file
-    swap = f'if [ "$1 $2" = "auth revoke" ]; then rm -rf "{cfg}"; mkdir -m 700 "{cfg}"; echo x > "{cfg}/foreign"; fi\n'
+    # Keep the original inode alive: remove+mkdir may reuse it immediately on
+    # Linux, which would not actually exercise the changed-identity guard.
+    old_cfg = tmp / "before-revoke"
+    swap = f'if [ "$1 $2" = "auth revoke" ]; then mv -- "{cfg}" "{old_cfg}"; mkdir -m 700 "{cfg}"; echo x > "{cfg}/foreign"; fi\n'
     r = run_script(step(CLEAN)["run"], {**shim(tmp_path, swap), "SM_TOOLS_DIR": str(ROOT), "RUNNER_TEMP": str(tmp), "CLOUDSDK_CONFIG": str(cfg)}, t)
     assert r.returncode == 0 and (cfg / "foreign").exists() and "::warning::" in r.stdout and "not deleting" in r.stdout
+    assert old_cfg.is_dir() and cfg.stat().st_ino != old_cfg.stat().st_ino

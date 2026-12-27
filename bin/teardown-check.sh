@@ -3,15 +3,19 @@
 # teardown (SKILL.md step 9) is complete. Checks 4 independent things a leaked task-id could still
 # occupy: the git worktree, the git branch sm/<id>, a herdr pane/agent, and an open claim-ledger.py entry.
 #
-#   teardown-check.sh --task-id ID [--repo PATH]
+#   teardown-check.sh --task-id ID [--repo PATH] [--agent NAME]... [--no-herdr]
+#     --agent NAME  also check this EXACT herdr agent name (repeatable; e.g. a named checker agent)
+#     --no-herdr    operator declares a headless task: herdr is reported "skipped", not unknown
+#   Exit: 0 = every checked state CONFIRMED clean (skipped is explicit) | 1 = something present |
+#         3 = nothing found present but some state is UNKNOWN -- NOT a successful cleanup.
 #   teardown-check.sh --selfcheck
 #
-# Advisory only: a nonzero exit signals "something is still around", never a hard failure the caller
+# Advisory only: a nonzero exit signals present OR UNKNOWN state, never a hard failure the caller
 # must treat as fatal -- the supervisor (a prose-synthesizing loop, not a `set -e` shell script) decides
 # what to do with the signal. Degrades gracefully when herdr/HERDR_ENV isn't available (this repo also
 # runs fully headless via new-worktree.sh): that case is reported as its own "unknown" condition, never
-# a false "clean" -- but "unknown" alone (nothing else present) still allows a clean exit 0, or every
-# headless-only task would report "incomplete" forever.
+# a false "clean". Unknown evidence never yields a success exit (3); headless tasks pass --no-herdr to
+# say so explicitly instead of being waved through.
 #
 # --task-id charset/length discipline mirrors claim-ledger.py's _TASK_ID_RE ([A-Za-z0-9_-], 1-128 chars)
 # -- bash can't import that Python regex, so it's re-derived here as a `case` pattern, same pattern
@@ -29,7 +33,13 @@
 # pi-scope-guard's /scope-guard-marker gap, sync-worktree-skills' ancestor-dangling-symlink gap).
 set -euo pipefail
 
+case "${SM_TEAM_MODE:-}" in
+  ""|0|1) ;;
+  *) echo "invalid SM_TEAM_MODE: want 0 or 1 (no queries made)" >&2; exit 2;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EXTRA_AGENTS=() NO_HERDR=0
 
 _check_worktree() {
   # $1=repo $2=task_id -- prints exactly one of: present | clean | unknown: <reason>. Captures the
@@ -80,7 +90,15 @@ _check_worktree() {
 
 _check_branch() {
   # $1=repo $2=task_id -- does the local branch sm/<task_id> still exist (even with its worktree already removed)?
-  git -C "$1" rev-parse --verify -q "refs/heads/sm/$2" >/dev/null 2>&1
+  # prints present | clean | unknown: <reason>. `rev-parse --verify -q` exits 1 ONLY for a missing ref;
+  # any other nonzero (128: not a repo/corrupt) is unknown, never a false clean.
+  local rc=0
+  git -C "$1" rev-parse --verify -q "refs/heads/sm/$2" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) echo "present";;
+    1) echo "clean";;
+    *) echo "unknown: git rev-parse refs/heads/sm/$2 failed (rc=$rc) -- cannot confirm branch state";;
+  esac
 }
 
 _herdr_agent_state() {
@@ -117,39 +135,58 @@ except Exception:
 _check_herdr() {
   # $1=task_id -- prints exactly one of: clean | present | unknown: <reason>. "clean" only when BOTH
   # possible maker agent names are CONFIRMED absent (never merely "the call didn't return success").
+  [ "$NO_HERDR" = 1 ] && { echo "skipped: operator declared --no-herdr (headless task; nothing checked)"; return; }
   command -v herdr >/dev/null 2>&1 || { echo "unknown: herdr not found in PATH"; return; }
   [ "${HERDR_ENV:-}" = "1" ] || { echo "unknown: HERDR_ENV is not 1 (headless run -- cannot check)"; return; }
 
-  local s1 s2
-  s1="$(_herdr_agent_state "sm-$1")"
-  s2="$(_herdr_agent_state "sm-pi-$1")"
-
-  if [ "$s1" = "present" ] || [ "$s2" = "present" ]; then
-    echo "present"
-  elif [ "$s1" = "absent" ] && [ "$s2" = "absent" ]; then
-    echo "clean"
-  elif [ "$s1" != "absent" ]; then
-    echo "$s1"
-  else
-    echo "$s2"
-  fi
+  # Agents checked: sm-<id>, sm-pi-<id> plus any EXPLICIT extra names (--agent NAME, exact `herdr agent
+  # get` lookup -- e.g. a named checker agent). No substring/prefix/listing heuristics, so an unrelated
+  # agent/pane can never be matched (or touched: this script is read-only).
+  local name st any_present=0 first_unknown=""
+  for name in "sm-$1" "sm-pi-$1" "${EXTRA_AGENTS[@]+"${EXTRA_AGENTS[@]}"}"; do
+    st="$(_herdr_agent_state "$name")"
+    case "$st" in
+      present) any_present=1;;
+      absent) ;;
+      *) [ -n "$first_unknown" ] || first_unknown="$st";;
+    esac
+  done
+  if [ "$any_present" = 1 ]; then echo "present"
+  elif [ -n "$first_unknown" ]; then echo "$first_unknown"
+  else echo "clean"; fi
 }
 
 _check_claim() {
-  # $1=task_id -- prints exactly one of: present | clean | unknown: <reason>. Delegates ledger-path
+  # $1=task_id $2=repo (the status query runs FROM the repo so the default git-common-dir ledger is the
+  # target repo's, never the caller's CWD; an explicit SM_CLAIM_LEDGER/SM_LOOP_STATE is untouched) -- prints exactly one of: present | clean | unknown: <reason>. Delegates ledger-path
   # resolution entirely to claim-ledger.py itself (no path guessing here). Same pipe-free fix as
   # _check_worktree above (was previously `producer | grep -qF`, the identical SIGPIPE-under-pipefail
   # race) AND the same round-5 fix for a genuine producer failure: a nonzero exit from
   # `claim-ledger.py status` itself (e.g. python3 missing, the script crashing) must report
   # "unknown", never be silently treated as "no matching claim" (clean).
-  local out rc=0
-  out="$(python3 "$SCRIPT_DIR/claim-ledger.py" status 2>/dev/null)" || rc=$?
+  local out rc=0 errf
+  [ -d "$2" ] || { echo "unknown: repo $2 is not a directory -- cannot query claim ledger"; return; }
+  errf="$(mktemp)" || { echo "unknown: cannot create temp file for claim query"; return; }
+  out="$(cd "$2" 2>/dev/null && python3 "$SCRIPT_DIR/claim-ledger.py" status 2>"$errf")" || rc=$?
+  if grep -q "WARNING" "$errf" 2>/dev/null; then
+    rm -f "$errf"
+    echo "unknown: claim ledger path unresolved (not a git repo / CWD fallback) -- cannot confirm claim state"
+    return
+  fi
+  rm -f "$errf"
   if [ "$rc" -ne 0 ]; then
     echo "unknown: claim-ledger.py status failed (rc=$rc) -- cannot confirm claim state"
     return
   fi
+  # Match the claim's own status line ("[<id>] owner=..."), anchored at line start -- a "[id]" that
+  # merely appears inside another claim's owner/scope text is not a claim for this task. A ledger with
+  # malformed lines (WARNING) cannot prove absence -> unknown.
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in "[$1] "*) echo "present"; return;; esac
+  done <<< "$out"
   case "$out" in
-    *"[$1]"*) echo "present";;
+    *WARNING:*malformed*) echo "unknown: claim ledger has malformed line(s) -- cannot prove no claim for $1";;
     *) echo "clean";;
   esac
 }
@@ -161,19 +198,19 @@ if [ "${1:-}" = "--selfcheck" ]; then
   echo x > "$t/proj/f"; git -C "$t/proj" add -A; git -C "$t/proj" commit -qm init
 
   # ---- Test 1: fully clean (no worktree, no branch, no claim, herdr unset) -> exit 0, "clean" reported ----
-  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims.jsonl" HERDR_ENV="" "$0" --task-id fully-clean --repo "$t/proj" 2>&1)" || rc=$?
+  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims.jsonl" HERDR_ENV="" "$0" --no-herdr --task-id fully-clean --repo "$t/proj" 2>&1)" || rc=$?
   [ "$rc" = 0 ] || { echo "FAIL: fully-clean expected exit 0, got $rc: $out"; fails=1; }
   echo "$out" | grep -qi "clean" || { echo "FAIL: expected a clean report: $out"; fails=1; }
 
   # ---- Test 2: leftover worktree + branch -> exit nonzero, worktree flagged present ----
   git -C "$t/proj" worktree add -q -b sm/leftover-wt "$t/wt-leftover" main
-  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims.jsonl" HERDR_ENV="" "$0" --task-id leftover-wt --repo "$t/proj" 2>&1)" || rc=$?
+  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims.jsonl" HERDR_ENV="" "$0" --no-herdr --task-id leftover-wt --repo "$t/proj" 2>&1)" || rc=$?
   [ "$rc" != 0 ] || { echo "FAIL: leftover worktree should report nonzero: $out"; fails=1; }
   echo "$out" | grep -qi "worktree.*present" || { echo "FAIL: expected worktree flagged present: $out"; fails=1; }
   git -C "$t/proj" worktree remove --force "$t/wt-leftover"
 
   # ---- Test 3: leftover branch only (worktree already removed) -> exit nonzero, branch present, worktree clean ----
-  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims.jsonl" HERDR_ENV="" "$0" --task-id leftover-wt --repo "$t/proj" 2>&1)" || rc=$?
+  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims.jsonl" HERDR_ENV="" "$0" --no-herdr --task-id leftover-wt --repo "$t/proj" 2>&1)" || rc=$?
   [ "$rc" != 0 ] || { echo "FAIL: leftover branch (worktree already removed) should still report nonzero: $out"; fails=1; }
   echo "$out" | grep -qi "branch.*present" || { echo "FAIL: expected branch flagged present: $out"; fails=1; }
   echo "$out" | grep -qi "worktree.*clean" || { echo "FAIL: expected worktree flagged clean once removed: $out"; fails=1; }
@@ -181,7 +218,7 @@ if [ "${1:-}" = "--selfcheck" ]; then
 
   # ---- Test 4: leftover claim-ledger entry -> exit nonzero, claim flagged present ----
   SM_CLAIM_LEDGER="$t/claims.jsonl" python3 "$SCRIPT_DIR/claim-ledger.py" claim --task-id claimed-task --owner tester >/dev/null
-  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims.jsonl" HERDR_ENV="" "$0" --task-id claimed-task --repo "$t/proj" 2>&1)" || rc=$?
+  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims.jsonl" HERDR_ENV="" "$0" --no-herdr --task-id claimed-task --repo "$t/proj" 2>&1)" || rc=$?
   [ "$rc" != 0 ] || { echo "FAIL: leftover claim should report nonzero: $out"; fails=1; }
   echo "$out" | grep -qi "claim.*present" || { echo "FAIL: expected claim flagged present: $out"; fails=1; }
 
@@ -196,7 +233,7 @@ if [ "${1:-}" = "--selfcheck" ]; then
   ln -s "$(command -v python3)" "$fake_bin/python3"
   rc=0; out="$(PATH="$fake_bin:/usr/bin:/bin" SM_CLAIM_LEDGER="$t/claims-empty.jsonl" HERDR_ENV=1 "$0" --task-id no-herdr-bin --repo "$t/proj" 2>&1)" || rc=$?
   echo "$out" | grep -qi "unknown" || { echo "FAIL: expected an 'unknown' herdr report when herdr isn't installed: $out"; fails=1; }
-  [ "$rc" = 0 ] || { echo "FAIL: an 'unknown' herdr check alone (nothing else present) must not force a nonzero exit: $rc: $out"; fails=1; }
+  [ "$rc" = 3 ] || { echo "FAIL: an 'unknown' herdr check alone (nothing else present) must exit 3 (unverified), never 0: $rc: $out"; fails=1; }
 
   # ---- Test 6: HERDR_ENV=1, herdr installed and reports the agent still exists -> present, nonzero ----
   # The fixture's "not this one" branch emits the REAL confirmed-absent shape verified directly against
@@ -269,7 +306,7 @@ fi
 exec "\$real_git" "\$@"
 GITEOF
   chmod +x "$fake_git_dir/git"
-  rc=0; out="$(PATH="$fake_git_dir:$PATH" SM_CLAIM_LEDGER="$t/claims-race-wt.jsonl" HERDR_ENV="" "$0" --task-id race-target --repo "$t/proj" 2>&1)" || rc=$?
+  rc=0; out="$(PATH="$fake_git_dir:$PATH" SM_CLAIM_LEDGER="$t/claims-race-wt.jsonl" HERDR_ENV="" "$0" --no-herdr --task-id race-target --repo "$t/proj" 2>&1)" || rc=$?
   [ "$rc" != 0 ] || { echo "FAIL: a genuinely present worktree (large-output SIGPIPE-race fixture) must report nonzero, not a false clean: $out"; fails=1; }
   echo "$out" | grep -qi "worktree.*present" || { echo "FAIL: expected worktree flagged present despite the large-output SIGPIPE race: $out"; fails=1; }
 
@@ -284,7 +321,7 @@ with open(path, 'w') as f:
         f.write(json.dumps({"ev": "claimed", "task_id": "zzz-filler-%05d" % i, "owner": "tester",
                              "token": secrets.token_hex(16), "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}) + "\n")
 EOF
-  rc=0; out="$(SM_CLAIM_LEDGER="$claim_race_ledger" HERDR_ENV="" "$0" --task-id aaa-race-target --repo "$t/proj" 2>&1)" || rc=$?
+  rc=0; out="$(SM_CLAIM_LEDGER="$claim_race_ledger" HERDR_ENV="" "$0" --no-herdr --task-id aaa-race-target --repo "$t/proj" 2>&1)" || rc=$?
   [ "$rc" != 0 ] || { echo "FAIL: a genuinely present claim (large-output SIGPIPE-race fixture) must report nonzero, not a false clean: $out"; fails=1; }
   echo "$out" | grep -qi "claim.*present" || { echo "FAIL: expected claim flagged present despite the large-output SIGPIPE race: $out"; fails=1; }
 
@@ -304,10 +341,10 @@ fi
 exec "\$real_git" "\$@"
 GITFAILEOF
   chmod +x "$fake_git_dir2/git"
-  rc=0; out="$(PATH="$fake_git_dir2:$PATH" SM_CLAIM_LEDGER="$t/claims-empty5.jsonl" HERDR_ENV="" "$0" --task-id git-fails --repo "$t/proj" 2>&1)" || rc=$?
+  rc=0; out="$(PATH="$fake_git_dir2:$PATH" SM_CLAIM_LEDGER="$t/claims-empty5.jsonl" HERDR_ENV="" "$0" --no-herdr --task-id git-fails --repo "$t/proj" 2>&1)" || rc=$?
   echo "$out" | grep -qi "\[worktree\].*unknown" || { echo "FAIL: a genuine git worktree-list failure must report [worktree] unknown: $out"; fails=1; }
   echo "$out" | grep -qi "\[worktree\].*clean" && { echo "FAIL: a genuine git worktree-list failure must NEVER report [worktree] clean (false clean): $out"; fails=1; }
-  [ "$rc" = 0 ] || { echo "FAIL: an 'unknown' worktree check alone (nothing else present) must not force a nonzero exit: $rc: $out"; fails=1; }
+  [ "$rc" = 3 ] || { echo "FAIL: an 'unknown' worktree check alone must exit 3 (unverified), never 0: $rc: $out"; fails=1; }
 
   # ---- Test 12: claim-ledger.py's own call fails for an UNRELATED reason (round 5) -- python3
   # crashing/missing is NOT "no matching claim" -- must report [claim] unknown, must NEVER report
@@ -325,10 +362,10 @@ fi
 exec "\$real_python" "\$@"
 PYFAILEOF
   chmod +x "$fake_bin5/python3"
-  rc=0; out="$(PATH="$fake_bin5:$PATH" SM_CLAIM_LEDGER="$t/claims-empty6.jsonl" HERDR_ENV="" "$0" --task-id claim-py-fails --repo "$t/proj" 2>&1)" || rc=$?
+  rc=0; out="$(PATH="$fake_bin5:$PATH" SM_CLAIM_LEDGER="$t/claims-empty6.jsonl" HERDR_ENV="" "$0" --no-herdr --task-id claim-py-fails --repo "$t/proj" 2>&1)" || rc=$?
   echo "$out" | grep -qi "\[claim\].*unknown" || { echo "FAIL: a genuine claim-ledger.py status failure must report [claim] unknown: $out"; fails=1; }
   echo "$out" | grep -qi "\[claim\].*clean" && { echo "FAIL: a genuine claim-ledger.py status failure must NEVER report [claim] clean (false clean): $out"; fails=1; }
-  [ "$rc" = 0 ] || { echo "FAIL: an 'unknown' claim check alone (nothing else present) must not force a nonzero exit: $rc: $out"; fails=1; }
+  [ "$rc" = 3 ] || { echo "FAIL: an 'unknown' claim check alone must exit 3 (unverified), never 0: $rc: $out"; fails=1; }
 
   # ---- Test 13: _check_worktree's exact-branch-match fix (round 6) -- an UNRELATED worktree whose
   # branch name has the target task-id as a proper PREFIX (sm/foo-bar vs task-id foo) must NOT be
@@ -338,12 +375,12 @@ PYFAILEOF
   # exact fixture. Also confirms the exact-match case (the target's OWN worktree, e.g. sm/foo itself)
   # still correctly reports present -- the fix must not just start under-matching instead. ----
   git -C "$t/proj" worktree add -q -b sm/prefix-collision-bar "$t/wt-prefix-collision-bar" main
-  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims-empty7.jsonl" HERDR_ENV="" "$0" --task-id prefix-collision --repo "$t/proj" 2>&1)" || rc=$?
+  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims-empty7.jsonl" HERDR_ENV="" "$0" --no-herdr --task-id prefix-collision --repo "$t/proj" 2>&1)" || rc=$?
   [ "$rc" = 0 ] || { echo "FAIL: an unrelated worktree whose branch has the task-id as a proper prefix must not falsely report present: $rc: $out"; fails=1; }
   echo "$out" | grep -qi "\[worktree\].*clean" || { echo "FAIL: expected [worktree] clean for the prefix-collision fixture (task-id 'prefix-collision' vs only 'sm/prefix-collision-bar' present): $out"; fails=1; }
 
   git -C "$t/proj" worktree add -q -b sm/prefix-collision "$t/wt-prefix-collision-exact" main
-  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims-empty8.jsonl" HERDR_ENV="" "$0" --task-id prefix-collision --repo "$t/proj" 2>&1)" || rc=$?
+  rc=0; out="$(SM_CLAIM_LEDGER="$t/claims-empty8.jsonl" HERDR_ENV="" "$0" --no-herdr --task-id prefix-collision --repo "$t/proj" 2>&1)" || rc=$?
   [ "$rc" != 0 ] || { echo "FAIL: the task-id's OWN exact-match worktree must still report present (and nonzero) once it also exists: $rc: $out"; fails=1; }
   echo "$out" | grep -qi "\[worktree\].*present" || { echo "FAIL: expected [worktree] present once the exact-match worktree (sm/prefix-collision) also exists: $out"; fails=1; }
 
@@ -354,6 +391,10 @@ task_id="" repo="."
 while [ $# -gt 0 ]; do case "$1" in
   --task-id) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; task_id="$2"; shift 2;;
   --repo) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; repo="$2"; shift 2;;
+  --agent) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }
+    case "$2" in ""|*[!A-Za-z0-9_.-]*|-*) echo "invalid --agent name: $2" >&2; exit 2;; esac
+    EXTRA_AGENTS+=("$2"); shift 2;;
+  --no-herdr) NO_HERDR=1; shift;;
   *) echo "unknown arg: $1" >&2; exit 2;;
 esac; done
 
@@ -369,23 +410,24 @@ dirty=0
 any_unknown=0
 
 # worktree, herdr, and claim can each report a real "unknown" (the check itself couldn't be
-# performed) alongside present/clean; only "present" ever sets dirty, matching _herdr_agent_state's
-# own established convention -- "unknown" is reported honestly but never forces a false "incomplete"
-# on its own (a headless run with no herdr, or a transiently-unreadable producer, must not
-# permanently block an otherwise-clean teardown from reporting success). _check_branch stays a plain
+# performed) alongside present/clean; only "present" sets dirty, while UNKNOWN sets
+# any_unknown and prevents success (exit 3). Explicit --no-herdr skips that check for
+# intentionally headless tasks; an unreadable producer is never waved through. _check_branch stays a plain
 # boolean -- it's a single unpiped `git rev-parse --verify`, not one of the two producer|grep-shaped
 # checks this round's fix targets.
 wt_state="$(_check_worktree "$repo" "$task_id")"
 [ "$wt_state" = "present" ] && dirty=1
 case "$wt_state" in unknown*) any_unknown=1;; esac
 
-if _check_branch "$repo" "$task_id"; then br_state="present"; dirty=1; else br_state="clean"; fi
+br_state="$(_check_branch "$repo" "$task_id")"
+[ "$br_state" = "present" ] && dirty=1
+case "$br_state" in unknown*) any_unknown=1;; esac
 
 herdr_state="$(_check_herdr "$task_id")"
 [ "$herdr_state" = "present" ] && dirty=1
 case "$herdr_state" in unknown*) any_unknown=1;; esac
 
-claim_state="$(_check_claim "$task_id")"
+claim_state="$(_check_claim "$task_id" "$repo")"
 [ "$claim_state" = "present" ] && dirty=1
 case "$claim_state" in unknown*) any_unknown=1;; esac
 
@@ -398,8 +440,8 @@ if [ "$dirty" = 1 ]; then
   echo "TEARDOWN: incomplete (see above) -- advisory only; decide whether to clean up manually"
   exit 1
 elif [ "$any_unknown" = 1 ]; then
-  echo "TEARDOWN: clean, but some state(s) could not be verified (see above) -- advisory only"
-  exit 0
+  echo "TEARDOWN: UNVERIFIED -- nothing found present, but some state(s) could not be checked (see above); NOT a confirmed cleanup"
+  exit 3
 else
   echo "TEARDOWN: clean"
   exit 0

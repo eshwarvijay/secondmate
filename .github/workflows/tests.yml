@@ -12,7 +12,8 @@ permissions:
 
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    # Keep this image compatible with the exact Python build below; latest may advance.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

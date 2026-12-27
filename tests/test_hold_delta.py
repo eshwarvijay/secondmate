@@ -163,6 +163,28 @@ def test_unanswered_hold_is_refused_even_with_flag(tmp_path):
     assert "not answered" in p.stderr, f"stderr should say the hold is unanswered: {p.stderr}"
 
 
+def test_team_mode_keeps_exact_sha_even_with_legacy_delta_flag(tmp_path):
+    repo, held = make_repo(tmp_path)
+    env = make_env(tmp_path, delta=True)
+    hid = hold_and_answer(env, repo, held)
+    env.update(SM_TEAM_MODE="1", SM_TEAM_EVENTS_DIR=str(tmp_path / "events"))
+    assert check(env, repo, hid, held).returncode == 0
+    before = pathlib.Path(env["SM_HOLD_LEDGER"]).read_bytes()
+    git(repo, "merge", "--no-edit", "main")
+    for audit_change in (False, True):
+        if audit_change:
+            (repo / "audit").mkdir()
+            (repo / "audit" / "note.md").write_text("new unauthorised audit content\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "audit: changed after approval")
+        tip = git(repo, "rev-parse", "HEAD")
+        result = check(env, repo, hid, tip)
+        assert result.returncode != 0, result.stderr
+        assert "not bound to sha" in result.stderr
+        assert pathlib.Path(env["SM_HOLD_LEDGER"]).read_bytes() == before
+        assert not (tmp_path / "events").exists()
+
+
 def test_check_merge_is_read_only_when_refusing(tmp_path):
     repo, held = make_repo(tmp_path)
     env = make_env(tmp_path, delta=True)

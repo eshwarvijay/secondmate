@@ -69,6 +69,67 @@ Everything from "Plan Committee" through "Lesson feedback" below is written as i
 sub-agent-supervisor executing inside its own dispatched context** — "you"/"the supervisor" in that prose
 means the sub-supervisor, not the top-level dispatcher.
 
+## Team mode — separate clones share GitHub, not laptop locks
+
+Use this mode only after the repository owner has deployed candidate CI and required a
+GitHub merge queue on the integration branch (see `docs/team-workflow.md`). All participants
+must upgrade together, then export `SM_TEAM_MODE=1 SM_MERGE_VIA_PR=1 SM_MERGE_QUEUE=1`
+for the supervisor and its child processes. Do not silently fall back to legacy writes or
+direct pushes when a team-mode operation fails.
+
+- **Shared ownership precedes local dispatch.** Assign the Jira/GitHub issue to an owner,
+  declare the intended file/module scope and dependencies, and link the draft PR. Check other
+  open PRs for overlapping scope before spawning. A failed shared-system query is UNKNOWN,
+  not an empty result; ask the owner before proceeding if overlap cannot be established.
+  Local `claim-ledger.py` claims and progress remain useful within one clone only. They do
+  not reserve work against other colleagues. Never auto-stop an overlapping task.
+- Give each run a unique task ID (ticket + owner/run suffix), including for flow, decision,
+  and attestation filenames. Give the maker an explicit allowed-path scope. Compare ALL
+  changed paths, including additions, deletions, renames and untracked files, with that
+  scope before review/gate. An unexpected path requires an explicit scope decision and
+  appropriate review; it is not permission for opportunistic cleanup.
+- A maker's `DONE` or an idle pane is not completion evidence. Confirm a real committed
+  reviewed SHA, no dirty/untracked maker files, no in-progress Git operation, and a nonempty
+  task diff. Git errors are refusals/UNKNOWN, never a clean-tree result. Run the gate again
+  immediately before integration; do not infer it from earlier prose.
+- Queue the approved task through `merge-sequencer.sh --via-pr --hold-id <id> --allow <pattern>`
+  (repeat `--allow`, or use newline `SM_ALLOWED_PATHS`; explicit flags override env).
+  Both gate and sequencer require declared scope in team mode; the gate compares authored
+  changes from the common ancestor, excluding unrelated upstream-only additions. Approval
+  stays bound to the reviewed task SHA (legacy `SM_HOLD_DELTA_EQUIVALENCE` is ignored
+  in team mode); required tests independently validate the combined
+  queue candidate. Being behind main alone is not a conflict. Real resolution edits require
+  review of those edits. A queued/pending/timed-out operation is NOT `SM_DONE_MERGED`:
+  retain its branch/worktree/claim and report the existing PR for inspection/resumption.
+  Observed MERGED is necessary, not sufficient: fresh fetched ancestry, safe synchronization/cleanup
+  and durable SUCCESS evidence must also succeed. Expected-head deletion leases protect concurrent
+  remote changes, never force-update refs. Failed SUCCESS recording exits 9; report remote merge
+  with unresolved local completion. Team `--audit-followup` is refused: review/approve that PR
+  separately. Never bypass protection or auto-answer holds.
+- Team writers create unique immutable event records instead of editing shared aggregate
+  JSONL files, generated tracked indexes, or plugin lesson counters. Historical aggregates
+  are frozen inputs; generate a local `.secondmate/` index. Local runtime state is not a
+  shared service. Keep durable review attestations and human approval SHA bindings intact.
+- Cleanup distinguishes PRESENT, ABSENT, and UNKNOWN/error for Git, Herdr, agents/panes,
+  and claims. Unknown is unresolved, never "nothing left". Only act on exact recorded task
+  ownership/pane IDs; never use substring task matches to kill resources. Do not declare
+  closeout complete until its required evidence is available. Team closeout requires explicit
+  `--backend git` or `herdr`; failed/malformed Herdr ownership never permits fallback.
+  For intentionally headless tasks, explicitly use `teardown-check.sh --no-herdr`;
+  otherwise an unreachable Herdr query remains UNKNOWN (exit 3), not cleanup success.
+  `claim-ledger.py status --json` supplies strict full owner evidence without tokens.
+  Corrupt/conflicting/unreadable history, invalid UTF-8 and broken ancestor symlinks are UNKNOWN.
+  Valid ordinary ancestor symlinks (such as macOS `/tmp`) remain supported.
+- Lesson feedback needs this task's specific evidence. Recurring confirmed audit findings
+  may be proposed with independent corroboration and a concrete prevention rule, but
+  checker complaints are not automatically lessons. Discard false positives, infrastructure
+  noise and one-off preferences. A human reviews/adopts proposals; counts alone never mint
+  or promote a rule.
+
+The existing single-clone SOP below remains the legacy default. In team mode the explicit
+rules above and team-mode tool behavior replace its aggregate-write/direct-merge assumptions.
+The ten-sub-supervisor cap is per dispatcher, not a tested ten-laptop capacity guarantee.
+
 ## Plan Committee (pre-triage, unconditionally for every task)
 
 Before triaging, run the planning committee to gather independent perspectives from multiple models.
@@ -374,7 +435,10 @@ prompt line from the boilerplate.
      **Note:** `loop-guard.sh` is a pure read-only signal generator; it never kills or restarts anything.
      The ACTOR is the supervisor, who interprets the exit code and takes action accordingly.
 
-4. **Check** — after the maker commits, trim bulky logs then run the cross-model checker:
+4. **Check** — first corroborate the maker's completion from Git, not its DONE message:
+   committed HEAD must be the intended reviewed SHA, the worktree must be clean, and
+   unexpected paths must be resolved against the agreed scope. Only then trim bulky logs
+   and run the cross-model checker:
    - **Strict rule: when `HERDR_ENV=1`, the checker MUST run in a visible herdr pane — headless is prohibited.** Use the "Checker pane" recipe under "Visible orchestration in herdr" below, not the plain invocation shown in this step. The plain `launch-checker.sh` call below is ONLY for when `HERDR_ENV` is not `1`, or `${CLAUDE_PLUGIN_ROOT}/bin/herdr-pane.sh check` fails.
    - `${CLAUDE_PLUGIN_ROOT}/bin/prune-output.sh` on big command output before feeding it in.
    - `${CLAUDE_PLUGIN_ROOT}/bin/launch-checker.sh --addendum-text "TASK/SPEC/HAMMER/INVARIANTS ..." --diff-base <base-ref> --repo <wt> --tier "$tier" --maker-model "$maker_model" --live-text "<what changed this round + what to focus on>" -- -p "review the change described in the LIVE block"`
@@ -476,8 +540,9 @@ prompt line from the boilerplate.
 
    Then run `${CLAUDE_PLUGIN_ROOT}/bin/teardown-check.sh --task-id <task-id> --repo <repo>` as an advisory
    confirmation — it reports whether a worktree, branch, herdr pane/agent, or claim-ledger entry for this
-   task-id is still around (exit 0 = clean, nonzero = something is still present, per its own report). It
-   never blocks or fails anything by itself; a nonzero report just means look again before moving on.
+   task-id is still around. Distinguish confirmed ABSENT from PRESENT and UNKNOWN/error;
+   nonzero is unresolved cleanup, not a successful teardown. In team mode, stop closeout on
+   either PRESENT or UNKNOWN and report the evidence rather than guessing or killing panes.
 
    **IMPORTANT:** `caffeinate-guard.sh stop` is SESSION-SCOPED, not per-task. Call it ONCE yourself, directly,
    only after you have confirmed EVERY task/worktree in that batch has been torn down. Never call `stop` inside
@@ -489,10 +554,11 @@ prompt line from the boilerplate.
    - `flow` — which maker path was chosen and why, planner model list if committee ran, round count, outcome.
    - `decision` — what the maker decided, what the checker found, every gate auto-approved or escalated and why.
    This writes the entry verbatim to its own file under `audit/flow/`/`audit/decision/` and regenerates the
-   bounded `audit/INDEX.md` — never hand-edit `audit/INDEX.md`, and there is no `audit/flow.md`/`audit/decision.md`
+   bounded `audit/INDEX.md` in legacy mode (a local `.secondmate/` index in team mode;
+   the tracked index stays frozen) — never hand-edit the index, and there is no `audit/flow.md`/`audit/decision.md`
    monolith to append to anymore. Commit separately in the primary repo — this does not touch the worktree and
-   cannot stale the checked SHA. Only the generated, size-capped `audit/INDEX.md` is `@`-imported in
-   `CLAUDE.md` and auto-loaded into every session — never the per-task files themselves. Skip for trivial
+   cannot stale the checked SHA. Query history through `audit-log.py list|search|show`;
+   do not import generated indexes or bulk per-task files into every session. Skip for trivial
    one-shot edits.
 
 11. **Lesson feedback** — in the SAME commit as step 10's `bin/audit-log.py add` update
@@ -502,7 +568,9 @@ prompt line from the boilerplate.
    actually shown across the task's rounds, then for each one:
    `${CLAUDE_PLUGIN_ROOT}/bin/lesson-lookup.py tag --lesson-id <id> --outcome helpful|harmful`.
    Tag a lesson only when you have direct, specific evidence FROM THIS TASK that the mistake it
-   describes recurred anyway or was concretely avoided because of it — leaving a lesson untagged is
+   describes recurred anyway or was concretely avoided because of it. In team mode attach
+   the task ID and concrete audit evidence to the feedback event; do not modify the plugin's
+   Markdown counters. Leaving a lesson untagged is
    always fine, tagging on a hunch is not, since an ungrounded tag corrupts the signal every future
    task's lesson lookup relies on. This is your own observation of this one task, never an automated
    correlation against `audit/metrics.jsonl`, `verdict.py` output, or any other history — no such
@@ -577,8 +645,10 @@ unpolluted one). **Name the Agent-tool call `sm-<task-id>`** — never leave `na
    commits. Any rebase, force-push, conflict resolved by hand, edit to the task's own files, or shallow clone
    refuses and a NEW hold is required. The checker may still run on the new tip — this rule never skips it; it
    only lets the owner's earlier approval of the task's own diff stand.
-6. Release its claim on every terminal path (`bin/claim-ledger.py release --task-id <task-id> --owner
-   sm-<task-id> --token <token>`).
+6. Release its claim after confirmed merged closeout or an explicitly abandoned/refused task
+   (`bin/claim-ledger.py release --task-id <task-id> --owner sm-<task-id> --token <token>`).
+   Keep ownership for a queued/pending task or preserved unmerged work; a local timeout
+   does not cancel the remote queue and is not evidence of abandonment.
 7. Emit exactly one completion tag, on its own line, as its literal final output: `SM_DONE_MERGED:<sha>`,
    `SM_STUCK_NEED_HUMAN:<reason>`, or `SM_REFUSED:<reason>`.
 

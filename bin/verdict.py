@@ -161,8 +161,48 @@ def _ledger_lock():
             fcntl.flock(lf, fcntl.LOCK_UN)
 
 
+class LensEventError(Exception):
+    pass
+
+
+def _load_team_events():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "secondmate_team_events", pathlib.Path(__file__).resolve().parent / "team-events.py")
+    te = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(te)
+    return te
+
+
+def _validate_mode():
+    """Invalid SM_TEAM_MODE aborts (exit 2) up front, whether or not lens coverage is recorded."""
+    try:
+        return _load_team_events().team_mode()
+    except Exception as e:
+        sys.stderr.write(f"error: {e}\n")
+        sys.exit(2)
+
+
 def _record_lens_coverage(requested, covered, missing, verdict):
-    """Append one JSON line to audit/lens-coverage.jsonl."""
+    """Append one JSON line to audit/lens-coverage.jsonl -- or, under SM_TEAM_MODE=1, write one new
+    immutable event audit/events/lens-coverage/<unique-id>.json (no aggregate write; an invalid
+    SM_TEAM_MODE value aborts with exit 2 instead of silently using the legacy ledger)."""
+    try:
+        te = _load_team_events()
+        team = te.team_mode()
+    except Exception as e:
+        sys.stderr.write(f"error: {e}\n")
+        sys.exit(2)
+    if team:
+        try:
+            p = te.write_event("lens-coverage", {"timestamp": time.time(), "requested": requested,
+                                                 "covered": covered, "missing": missing, "verdict": verdict})
+            sys.stderr.write(f"lens-coverage event: {p}\n")
+        except Exception as e:
+            # team-mode event failure is FATAL: never let the caller see a passing verdict with the
+            # coverage evidence lost
+            raise LensEventError(f"team-mode lens-coverage event write failed: {e}")
+        return
     try:
         with _ledger_lock():
             ledger_path = get_ledger_path()
@@ -278,6 +318,7 @@ def main(argv):
     
     if argv and argv[0] == "selfcheck":
         # Run selfcheck tests
+        sys.modules["os"].environ["SM_TEAM_MODE"] = "0"  # hermetic: selfcheck sets its OWN valid mode (children inherit)
         def rv(text):
             return read_verdict_with_envelope(text)[:2]  # just (word, code)
         
@@ -568,6 +609,7 @@ def main(argv):
         return
     
     # Normal operation
+    _validate_mode()  # before reading input or deciding anything
     text = open(args.file).read() if args.file else sys.stdin.read()
     verdict_word, exit_code, envelope = read_verdict_with_envelope(text)
     
@@ -579,7 +621,11 @@ def main(argv):
     if args.lenses is not None:  # Flag was present (even if empty)
         missing, covered = check_lens_coverage(requested_lenses, envelope)
         # Record to ledger regardless of outcome
-        _record_lens_coverage(requested_lenses, covered, missing, verdict_word)
+        try:
+            _record_lens_coverage(requested_lenses, covered, missing, verdict_word)
+        except LensEventError as e:
+            sys.stderr.write(f"error: {e}\n")
+            sys.exit(EXIT["error"])
         # If any lens missing, result must be ambiguous (exit 2)
         if missing:
             verdict_word = "ambiguous"

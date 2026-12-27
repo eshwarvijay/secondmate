@@ -1,12 +1,17 @@
 # secondmate — project instructions
 
-## Audit trail (auto-loaded each session)
+## Audit trail (bounded baseline, full history on demand)
 
 @audit/INDEX.md
 
-That index is generated and bounded (most recent entries only) — never hand-edit it. Full history is
-one file per task under `audit/flow/` and `audit/decision/`; look it up on demand with
-`bin/audit-log.py list|search|show`, never by loading it in bulk.
+The legacy index above is generated and bounded; never hand-edit it. Legacy mode
+continues updating it. Team mode freezes that tracked baseline and generates a local
+ignored `.secondmate/` view instead; do not auto-import that generated team view.
+The frozen baseline is not current team approval/ownership evidence. Use
+`bin/audit-log.py list|search|show` on demand for task history, never load it in bulk.
+Per-task history under `audit/flow/` and `audit/decision/` remains durable; team
+aggregate events live under `audit/events/`. See `docs/team-workflow.md` for migration
+and shared task ownership.
 
 ## Docs must stay in sync with code
 
