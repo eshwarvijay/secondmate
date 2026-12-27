@@ -13,7 +13,7 @@ def test_checker_prompt_fail_rule():
     assert "FAIL RULE" in text
     assert "ONLY on a CONFIRMED defect" in text
     assert "## NON-BLOCKING" in text
-    for word in ("correctness", "security", "data loss", "regression"):
+    for word in ("correctness", "security", "data loss", "regression", "vacuous", "wrong-expectation"):
         assert word in text, word
 
 
