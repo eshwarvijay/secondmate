@@ -41,6 +41,34 @@ The launcher refuses to run without your own config. Profile ARNs are specific t
 6. Passing `--model` or `--provider` after `--` to `launch-checker.sh` is refused unless you pass `--allow-model-override --reason TEXT`, which is logged.
 7. Legacy hold delta-equivalence is OFF unless you set `SM_HOLD_DELTA_EQUIVALENCE=1`. Team mode ignores that flag and keeps human approval bound to the exact reviewed SHA.
 
+## Optional: Shared per-repo team memory (`SM_FUNES_MEMORY=1`)
+
+Existing Secondmate setups running on legacy `decisions.jsonl` and `audit/` files are **100% undisrupted** unless you opt in by setting `SM_FUNES_MEMORY=1`.
+
+1. Enable the flag and let doctor install the SHA-256-pinned `eshwarvijay/funes` (GCS-enabled fork) and `trufflehog` binaries:
+   ```sh
+   export SM_FUNES_MEMORY=1
+   bin/doctor.sh --heal
+   ```
+   *(Ensure `~/.local/bin` is on your `PATH`.)*
+2. Authenticate to Google Cloud once:
+   ```sh
+   gcloud auth application-default login
+   ```
+   Ensure your account has `roles/storage.objectUser` on your repo's GCS bucket/prefix (with Object Versioning + Soft Delete enabled).
+3. Keep your multi-repo laptop bound to `local` (default) and map each repo to its own GCS folder in `~/.funes/config.toml`:
+   ```sh
+   funes config set-repo my-org/my-repo gs://<your-team-bucket>/my-repo
+   ```
+4. Convert versioned `audit/` records, index locally, and push only the current repo's traces to GCS:
+   ```sh
+   SM_FUNES_MEMORY=1 bin/sync-memory.sh
+   ```
+5. Query both raw colleague transcripts and curated Secondmate `audit/` records for the current repo:
+   ```sh
+   funes recall "why did we build this converter" --current-repo
+   ```
+
 ## Where to ask
 
 Open an issue on the repo.
