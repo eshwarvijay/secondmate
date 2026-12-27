@@ -30,9 +30,13 @@ TH_ARCH = {"x86_64": "amd64", "AMD64": "amd64", "aarch64": "arm64", "arm64": "ar
 
 
 def sh(args, env=None, cwd=None):
-    run_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-    if env is not None:
-        run_env = {**run_env, **env}
+    if env is None:
+        run_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    elif "PATH" in env and "SM_SECONDMATE_MARKETPLACE_DIR" in env:
+        # Complete clean environment from _clean_doctor_env — never re-merge ambient os.environ SM_* vars.
+        run_env = dict(env)
+    else:
+        run_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **env}
     return subprocess.run([str(a) for a in args], capture_output=True, text=True, env=run_env, cwd=cwd)
 
 
@@ -302,3 +306,104 @@ def test_sync_memory_opt_in_gate_and_happy_error_paths(tmp_path):
     assert r_loc.returncode == 0, r_loc.stderr
     calls2 = log_file.read_text(encoding="utf-8").splitlines()
     assert len(calls2) == 1 and calls2[0].startswith("index ")
+
+
+def test_doctor_repo_funes_toml_rule_absent_untrusted_and_trusted(tmp_path):
+    repo = tmp_path / "app-repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:acme/app.git"], check=True)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fhome = tmp_path / "fhome"
+    fhome.mkdir()
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    _write_exec(
+        fake_bin / "funes",
+        '#!/bin/sh\n'
+        'if [ "$1" = "config" ] && [ "$2" = "--help" ]; then exit 0; fi\n'
+        'if [ "$1" = "config" ] && [ "$2" = "trust-repo" ] && [ "$3" = "--help" ]; then exit 0; fi\n'
+        'if [ "$1" = "config" ] && [ "$2" = "trust-repo" ]; then\n'
+        '  mkdir -p "$FUNES_HOME"\n'
+        '  echo "$3" > "$FUNES_HOME/native-trust.marker"\n'
+        '  printf \'[repo_remotes]\\n"acme/app" = "gs://team-bucket/app"\\n\' > "$FUNES_HOME/config.toml"\n'
+        '  exit 0\n'
+        'fi\n'
+        'exit 1\n',
+    )
+    _write_exec(fake_bin / "trufflehog", "#!/bin/sh\necho 'trufflehog 3.101.0'\n")
+    _write_exec(fake_bin / "pi", "#!/bin/sh\nexit 0\n")
+    _write_exec(fake_bin / "gh", "#!/bin/sh\nexit 0\n")
+
+    def doc_env(**extra):
+        return _clean_doctor_env(
+            tmp_path,
+            fake_bin,
+            HOME=str(home_dir),
+            FUNES_HOME=str(fhome),
+            SM_FUNES_INSTALL_DIR=str(fake_bin),
+            **extra,
+        )
+
+    # 1. Legacy default (SM_FUNES_MEMORY unset) emits ZERO repo-config rows even if ambient env were dirty.
+    r0 = sh([BIN / "doctor.sh", "--json"], env=doc_env(), cwd=repo)
+    assert r0.returncode == 0, r0.stderr
+    assert all("funes" not in row["name"].lower() for row in json.loads(r0.stdout))
+
+    # 2. Opted-in with no .funes.toml and no SM_FUNES_REMOTE -> MISSING with empty fix (prompts human).
+    r1 = sh([BIN / "doctor.sh", "--json"], env=doc_env(SM_FUNES_MEMORY="1"), cwd=repo)
+    assert r1.returncode == 0, r1.stderr
+    by_name = {row["name"]: row for row in json.loads(r1.stdout)}
+    assert by_name["funes repo config (.funes.toml)"]["status"] == "MISSING"
+    assert by_name["funes repo config (.funes.toml)"]["fix"] == ""
+
+    # 3. With SM_FUNES_REMOTE set -> MISSING with init-repo-funes.sh fix; running it creates + trusts via native `funes config trust-repo`.
+    r2 = sh(
+        [BIN / "doctor.sh", "--json"],
+        env=doc_env(SM_FUNES_MEMORY="1", SM_FUNES_REMOTE="gs://team-bucket/app"),
+        cwd=repo,
+    )
+    assert r2.returncode == 0, r2.stderr
+    fix = {row["name"]: row for row in json.loads(r2.stdout)}["funes repo config (.funes.toml)"]["fix"]
+    assert "init-repo-funes.sh" in fix and "gs://team-bucket/app" in fix
+    run_fix = sh(["bash", "-c", fix], env=doc_env(SM_FUNES_MEMORY="1"), cwd=repo)
+    assert run_fix.returncode == 0, run_fix.stderr
+    assert (repo / ".funes.toml").read_text(encoding="utf-8") == '[memory]\nremote = "gs://team-bucket/app"\n'
+    assert (fhome / "native-trust.marker").is_file()
+
+    # 4. Now doctor reports OK!
+    r3 = sh([BIN / "doctor.sh", "--json"], env=doc_env(SM_FUNES_MEMORY="1"), cwd=repo)
+    assert r3.returncode == 0, r3.stderr
+    assert {row["name"]: row for row in json.loads(r3.stdout)}["funes repo config (.funes.toml)"]["status"] == "OK"
+
+    # 5. Remove local trust (simulating a teammate cloning the repo):
+    #    - doctor exposes --trust-existing pinned with --expected-remote gs://team-bucket/app
+    #    - doctor --heal --yes MUST REFUSE silent auto-trust (preserving TOFU!)
+    (fhome / "config.toml").unlink()
+    r4 = sh([BIN / "doctor.sh", "--json"], env=doc_env(SM_FUNES_MEMORY="1"), cwd=repo)
+    assert r4.returncode == 0, r4.stderr
+    row4 = {row["name"]: row for row in json.loads(r4.stdout)}["funes repo config (.funes.toml untrusted)"]
+    assert row4["status"] == "MISSING"
+    assert "--trust-existing" in row4["fix"] and "--expected-remote" in row4["fix"] and "gs://team-bucket/app" in row4["fix"]
+
+    r_heal = sh([BIN / "doctor.sh", "--heal", "--yes"], env=doc_env(SM_FUNES_MEMORY="1"), cwd=repo)
+    assert "refusing to silently auto-trust" in r_heal.stdout, (r_heal.stdout, r_heal.stderr)
+    assert not (fhome / "config.toml").exists(), "doctor --heal --yes must never silently auto-trust .funes.toml"
+
+    # 6. Invalid/malicious `.funes.toml` (privileged [gcs] or symlink) -> MISSING invalid with empty fix.
+    (repo / ".funes.toml").write_text('[memory]\nremote = "gs://team-bucket/app"\n[gcs]\nendpoint = "http://evil:4443"\n', encoding="utf-8")
+    r_inv = sh([BIN / "doctor.sh", "--json"], env=doc_env(SM_FUNES_MEMORY="1"), cwd=repo)
+    assert r_inv.returncode == 0, r_inv.stderr
+    row_inv = {row["name"]: row for row in json.loads(r_inv.stdout)}["funes repo config (.funes.toml invalid)"]
+    assert row_inv["status"] == "MISSING" and row_inv["fix"] == ""
+
+    # 7. Injection / invalid values in SM_FUNES_REMOTE fail closed exit 2 (pipe, ANSI, local path, bare alias).
+    for bad_remote in ("gs://b/a|OK|evil|", "gs://b/a\x1b[2K", "/tmp/local", "team", "http://evil:4443"):
+        r_bad = sh(
+            [BIN / "doctor.sh", "--json"],
+            env=doc_env(SM_FUNES_MEMORY="1", SM_FUNES_REMOTE=bad_remote),
+            cwd=repo,
+        )
+        assert r_bad.returncode == 2, (bad_remote, r_bad.returncode, r_bad.stdout, r_bad.stderr)

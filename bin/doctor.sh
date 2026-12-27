@@ -1354,6 +1354,14 @@ _detect_funes_companions() {
     *$'\n'*|*$'\r'*|*"|"*)
       echo "doctor: invalid SM_FUNES_INSTALL_DIR (contains newline or pipe)" >&2; exit 2 ;;
   esac
+  if [ -n "${SM_FUNES_REMOTE:-}" ]; then
+    case "${SM_FUNES_REMOTE}" in
+      *$'\n'*|*$'\r'*|*"|"*)
+        echo "doctor: invalid SM_FUNES_REMOTE (contains newline or pipe)" >&2; exit 2 ;;
+    esac
+    "$script_dir/init-repo-funes.sh" --validate-remote "${SM_FUNES_REMOTE}" >/dev/null \
+      || { echo "doctor: invalid SM_FUNES_REMOTE='${SM_FUNES_REMOTE}'" >&2; exit 2; }
+  fi
 
   local funes_fix th_fix
   funes_fix="$(printf '%q ' "$script_dir/install-funes.sh" --version "$funes_ver" --pins-dir "$script_dir/pins" --install-dir "$install_dir")"
@@ -1371,6 +1379,49 @@ _detect_funes_companions() {
   else
     add MISSING "trufflehog (funes push secret gate)" companion "$th_fix"
   fi
+
+  _detect_funes_repo_config
+}
+
+_detect_funes_repo_config() {
+  _funes_memory_enabled || return 0
+  have git || return 0
+  local repo_root
+  repo_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  [ -n "$repo_root" ] || return 0
+  case "$repo_root" in *$'\n'*|*$'\r'*|*"|"*) return 0 ;; esac
+
+  local status
+  status="$("$script_dir/init-repo-funes.sh" --repo "$repo_root" --check 2>/dev/null || echo "INVALID:check failed")"
+  case "$status" in
+    TRUSTED:*)
+      add OK "funes repo config (.funes.toml)" companion ""
+      ;;
+    UNTRUSTED:*)
+      local declared_remote="${status#UNTRUSTED:}"
+      local trust_fix
+      trust_fix="$(printf '%q ' "$script_dir/init-repo-funes.sh" --repo "$repo_root" --trust-existing --expected-remote "$declared_remote")"
+      trust_fix="${trust_fix% }"
+      add MISSING "funes repo config (.funes.toml untrusted)" companion "$trust_fix"
+      ;;
+    NO_ORIGIN:*)
+      add MISSING "funes repo config (.funes.toml needs git origin)" companion ""
+      ;;
+    ABSENT)
+      local remote="${SM_FUNES_REMOTE:-}"
+      if [ -n "$remote" ]; then
+        local init_fix
+        init_fix="$(printf '%q ' "$script_dir/init-repo-funes.sh" --repo "$repo_root" --remote "$remote" --trust)"
+        init_fix="${init_fix% }"
+        add MISSING "funes repo config (.funes.toml)" companion "$init_fix"
+      else
+        add MISSING "funes repo config (.funes.toml)" companion ""
+      fi
+      ;;
+    *)
+      add MISSING "funes repo config (.funes.toml invalid)" companion ""
+      ;;
+  esac
 }
 
 _warn_funes_path_shadowing() {
@@ -1505,10 +1556,17 @@ heal() {
     [ "$name" = "pi Bedrock override: deepseek-r1" ] && continue
     [ -z "$fix" ] && { echo "SKIP  $name — no known auto-fix; provide its source (see README) and set the matching SM_* var"; continue; }
     if [ "$yes" = 1 ]; then
+      if [ "$name" = "funes repo config (.funes.toml untrusted)" ]; then
+        echo "SKIP  $name — refusing to silently auto-trust .funes.toml under --yes (TOFU). Inspect .funes.toml and run: $fix"
+        continue
+      fi
       echo ">> healing $name: $fix"
       if ! bash -c "$fix"; then
         echo "   (failed — do it manually: $fix)"
-        case "$name" in "funes (GCS-enabled memory CLI)"|"trufflehog (funes push secret gate)") heal_failed=1 ;; esac
+        case "$name" in
+          "funes (GCS-enabled memory CLI)"|"trufflehog (funes push secret gate)"|"funes repo config (.funes.toml)"|"funes repo config (.funes.toml untrusted)")
+            heal_failed=1 ;;
+        esac
       fi
     else
       printf 'Fix %s via: %s\n  proceed? [y/N] ' "$name" "$fix"; read -r ans
@@ -1516,7 +1574,10 @@ heal() {
         y|Y)
           if ! bash -c "$fix"; then
             echo "   (failed — do it manually: $fix)"
-            case "$name" in "funes (GCS-enabled memory CLI)"|"trufflehog (funes push secret gate)") heal_failed=1 ;; esac
+            case "$name" in
+          "funes (GCS-enabled memory CLI)"|"trufflehog (funes push secret gate)"|"funes repo config (.funes.toml)"|"funes repo config (.funes.toml untrusted)")
+            heal_failed=1 ;;
+        esac
           fi ;;
         *) echo "   skipped" ;;
       esac

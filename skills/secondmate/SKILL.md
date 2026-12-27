@@ -17,6 +17,10 @@ description: >
 adhd) and reports what's missing; the human only approves each action. The `/loop-task` command ships
 with this plugin. Cross-model checking
 additionally needs a second model family + credentials, which only the human can supply.
+When opting a repository into shared team memory (`SM_FUNES_MEMORY=1`), `/secondmate-doctor` also ensures
+the target repo has a declarative `<repo-root>/.funes.toml` (`[memory] remote = "gs://..." | "hf://..."`) via
+`bin/init-repo-funes.sh` and trusts it locally — keeping `funes` and `secondmate` generic and public while
+each repo declares its own memory remote. Legacy setups (`SM_FUNES_MEMORY` unset or `0`) are untouched.
 
 Scripts live in `${CLAUDE_PLUGIN_ROOT}/bin/` (a `${CLAUDE_PLUGIN_ROOT}/bin/reason.sh` etc.).
 If `$CLAUDE_PLUGIN_ROOT` is unset in your shell, resolve it once: it is this plugin's install dir
