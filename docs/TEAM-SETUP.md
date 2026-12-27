@@ -56,10 +56,15 @@ Existing Secondmate setups running on legacy `decisions.jsonl` and `audit/` file
    gcloud auth application-default login
    ```
    Ensure your account has `roles/storage.objectUser` on your repo's GCS bucket/prefix (with Object Versioning + Soft Delete enabled).
-3. Keep your multi-repo laptop bound to `local` (default) and map each repo to its own GCS folder in `~/.funes/config.toml`:
+3. Declare the shared remote once in that target repository's own `.funes.toml` (keeping `funes` and `secondmate` 100% generic/public) and trust it locally:
    ```sh
-   funes config set-repo my-org/my-repo gs://<your-team-bucket>/my-repo
+   # Repo owner (once per repo — then commit .funes.toml to that repo):
+   bin/init-repo-funes.sh --repo . --remote gs://<your-team-bucket>/<repo-name> --trust
+
+   # Every teammate after cloning (inspect .funes.toml first; interactive doctor prompts with the URI and never auto-trusts under --yes):
+   funes config trust-repo   # or: bin/init-repo-funes.sh --repo . --trust-existing --expected-remote gs://<your-team-bucket>/<repo-name>
    ```
+   *(If you run `/secondmate-doctor` with `SM_FUNES_MEMORY=1` inside a repo without `.funes.toml`, doctor prompts you for the repo's remote URI and creates + trusts `.funes.toml` for you — or pass `SM_FUNES_REMOTE=gs://<your-team-bucket>/<repo-name>`.)*
 4. Convert versioned `audit/` records, index locally, and push only the current repo's traces to GCS:
    ```sh
    SM_FUNES_MEMORY=1 bin/sync-memory.sh
