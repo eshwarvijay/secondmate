@@ -1323,7 +1323,72 @@ except Exception as e:
   printf 'python3 -c %q %q %q %q' "$py_script" "$root_p" "$prefix_path" "$name"
 }
 
+# --- Funes team memory opt-in gate (SM_FUNES_MEMORY=1) ---
+# Legacy Secondmate workflows (decisions.jsonl + audit/) stay 100% untouched unless SM_FUNES_MEMORY=1.
+# Invalid values fail closed (exit 2), mirroring SM_TEAM_MODE.
+_funes_memory_enabled() {
+  case "${SM_FUNES_MEMORY:-}" in
+    ""|0) return 1 ;;
+    1)    return 0 ;;
+    *)    echo "doctor: invalid SM_FUNES_MEMORY='${SM_FUNES_MEMORY}' (expected unset, 0, or 1)" >&2; exit 2 ;;
+  esac
+}
+
+_funes_has_gcs() {
+  have funes && funes config --help >/dev/null 2>&1
+}
+
+_detect_funes_companions() {
+  _funes_memory_enabled || return 0
+  local funes_ver="${SM_FUNES_VERSION:-1.16.0}"
+  local th_ver="${SM_TRUFFLEHOG_VERSION:-3.101.0}"
+  local install_dir="${SM_FUNES_INSTALL_DIR:-$HOME/.local/bin}"
+
+  case "$funes_ver" in *$'\n'*|*$'\r'*) echo "doctor: invalid SM_FUNES_VERSION" >&2; exit 2 ;; esac
+  [[ "$funes_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || { echo "doctor: invalid SM_FUNES_VERSION='$funes_ver'" >&2; exit 2; }
+  case "$th_ver" in *$'\n'*|*$'\r'*) echo "doctor: invalid SM_TRUFFLEHOG_VERSION" >&2; exit 2 ;; esac
+  [[ "$th_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]] \
+    || { echo "doctor: invalid SM_TRUFFLEHOG_VERSION='$th_ver'" >&2; exit 2; }
+  case "$install_dir" in
+    *$'\n'*|*$'\r'*|*"|"*)
+      echo "doctor: invalid SM_FUNES_INSTALL_DIR (contains newline or pipe)" >&2; exit 2 ;;
+  esac
+
+  local funes_fix th_fix
+  funes_fix="$(printf '%q ' "$script_dir/install-funes.sh" --version "$funes_ver" --pins-dir "$script_dir/pins" --install-dir "$install_dir")"
+  funes_fix="${funes_fix% }"
+  th_fix="$(printf '%q ' "$script_dir/install-trufflehog.sh" --version "$th_ver" --pins-dir "$script_dir/pins" --install-dir "$install_dir")"
+  th_fix="${th_fix% }"
+
+  if _funes_has_gcs; then
+    add OK "funes (GCS-enabled memory CLI)" companion ""
+  else
+    add MISSING "funes (GCS-enabled memory CLI)" companion "$funes_fix"
+  fi
+  if have trufflehog; then
+    add OK "trufflehog (funes push secret gate)" companion ""
+  else
+    add MISSING "trufflehog (funes push secret gate)" companion "$th_fix"
+  fi
+}
+
+_warn_funes_path_shadowing() {
+  _funes_memory_enabled || return 0
+  local install_dir="${SM_FUNES_INSTALL_DIR:-$HOME/.local/bin}"
+  local installed="$install_dir/funes"
+  [ -x "$installed" ] || return 0
+  local resolved
+  resolved="$(command -v funes 2>/dev/null || true)"
+  if [ -z "$resolved" ]; then
+    echo "note: funes is installed at $installed, which is not on PATH — add: export PATH=\"$install_dir:\$PATH\""
+  elif [ "$resolved" != "$installed" ] && ! "$resolved" config --help >/dev/null 2>&1; then
+    echo "WARNING: $resolved (non-GCS upstream funes) shadows $installed on PATH — place $install_dir ahead of $(dirname "$resolved") or remove $resolved"
+  fi
+}
+
 detect() {
+  _funes_memory_enabled || true  # fail closed immediately on invalid SM_FUNES_MEMORY
   local h="${SM_CHECKER_HARNESS:-pi}"
   h="$(printf '%s' "$h" | tr '\n\r|' '   ')"   # finding #9: no newline/pipe can inject/forge rows before JSON encoding
   # CORE — the loop's non-model machinery
@@ -1336,6 +1401,9 @@ detect() {
   plugin_present ponytail && add OK "ponytail (complexity lens plugin)" companion "" || add MISSING "ponytail (complexity lens plugin)" companion "claude plugin marketplace add DietrichGebert/ponytail && claude plugin install ponytail@ponytail --yes"
   # loop-task ships bundled with this plugin (commands/loop-task.md) — no external install needed.
   skill_present adhd && add OK "adhd (divergent ideation)" companion "" || add MISSING "adhd (divergent ideation)" companion "claude plugin marketplace add UditAkhourii/adhd && claude plugin install adhd@adhd --yes"
+
+  # FUNES TEAM MEMORY COMPANIONS (opt-in via SM_FUNES_MEMORY=1; zero legacy disruption when unset/0)
+  _detect_funes_companions
 
   # --- Bedrock model override checks ---
   # Notes:
@@ -1381,6 +1449,7 @@ emit_table() {
   echo "----------------------------------------------------------------------"
   echo "note: cross-model checking also needs a 2nd model family + credentials for your harness"
   echo "      (defaults: amazon-bedrock GPT-5.6 / DeepSeek-R1). Set SM_CHECKER_* / SM_REASON_* to yours."
+  _warn_funes_path_shadowing
   if [ "$core_missing" -gt 0 ]; then echo "STATUS: not ready. $core_missing core missing. Run: doctor.sh --heal"
   elif [ "$checker_missing" -gt 0 ]; then echo "STATUS: ready via in-session Claude fallback. No external checker harness found; install one (doctor.sh --heal) for a stronger cross-vendor check."
   elif [ "$missing_marketplace_count" -gt 0 ]; then echo "STATUS: ready, but secondmate plugin marketplace checkout is missing (claude plugin marketplace add eshwarvijay/secondmate)"
@@ -1435,10 +1504,22 @@ heal() {
     [ "$name" = "pi Bedrock override: kimi-k3" ] && continue
     [ "$name" = "pi Bedrock override: deepseek-r1" ] && continue
     [ -z "$fix" ] && { echo "SKIP  $name — no known auto-fix; provide its source (see README) and set the matching SM_* var"; continue; }
-    if [ "$yes" = 1 ]; then echo ">> healing $name: $fix"; bash -c "$fix" || echo "   (failed — do it manually: $fix)"
+    if [ "$yes" = 1 ]; then
+      echo ">> healing $name: $fix"
+      if ! bash -c "$fix"; then
+        echo "   (failed — do it manually: $fix)"
+        case "$name" in "funes (GCS-enabled memory CLI)"|"trufflehog (funes push secret gate)") heal_failed=1 ;; esac
+      fi
     else
       printf 'Fix %s via: %s\n  proceed? [y/N] ' "$name" "$fix"; read -r ans
-      case "$ans" in y|Y) bash -c "$fix" || echo "   (failed — do it manually: $fix)";; *) echo "   skipped";; esac
+      case "$ans" in
+        y|Y)
+          if ! bash -c "$fix"; then
+            echo "   (failed — do it manually: $fix)"
+            case "$name" in "funes (GCS-enabled memory CLI)"|"trufflehog (funes push secret gate)") heal_failed=1 ;; esac
+          fi ;;
+        *) echo "   skipped" ;;
+      esac
     fi
   done <<< "$ROWS"
 
