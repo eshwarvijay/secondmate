@@ -30,7 +30,7 @@ class Env:
         w.write_text(textwrap.dedent(f"""\
             #!/bin/bash
             args=("$@"); i=0
-            while [ "${{args[$i]}}" = "-C" ]; do i=$((i+2)); done
+            while [ "${{args[$i]}}" = "-C" ] || [ "${{args[$i]}}" = "-c" ]; do i=$((i+2)); done
             if [ -n "${{MOCK_GIT_FAIL:-}}" ] && [ "${{args[$i]}}" = "$MOCK_GIT_FAIL" ]; then echo "mock git failure" >&2; exit 128; fi
             exec {REAL_GIT} "$@"
             """)); w.chmod(0o755)

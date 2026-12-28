@@ -45,12 +45,12 @@ The launcher refuses to run without your own config. Profile ARNs are specific t
 
 Existing Secondmate setups running on legacy `decisions.jsonl` and `audit/` files are **100% undisrupted** unless you opt in by setting `SM_FUNES_MEMORY=1`.
 
-1. Enable the flag and let doctor install the SHA-256-pinned `eshwarvijay/funes` (GCS-enabled fork) and `trufflehog` binaries:
+1. Enable the flag, let doctor install the SHA-256-pinned `eshwarvijay/funes` (GCS-enabled fork) + `trufflehog` binaries, and wire your coding agents (`claude`, `pi`, `agy`):
    ```sh
    export SM_FUNES_MEMORY=1
-   bin/doctor.sh --heal
+   bin/doctor.sh --heal    # installs funes + trufflehog and runs `funes add <agent>` for installed CLIs
    ```
-   *(Ensure `~/.local/bin` is on your `PATH`.)*
+   *(Ensure `~/.local/bin` is on your `PATH`. Always launch `agy`, `claude`, and `pi` from inside a git repository rather than a multi-repo parent folder so sessions carry `repo` attribution for `--current-repo` syncs.)*
 2. Authenticate to Google Cloud once:
    ```sh
    gcloud auth application-default login
@@ -61,13 +61,13 @@ Existing Secondmate setups running on legacy `decisions.jsonl` and `audit/` file
    # Repo owner (once per repo — then commit .funes.toml to that repo):
    bin/init-repo-funes.sh --repo . --remote gs://<your-team-bucket>/<repo-name> --trust
 
-   # Every teammate after cloning (inspect .funes.toml first; interactive doctor prompts with the URI and never auto-trusts under --yes):
+   # Every teammate after cloning (2 commands: doctor heal above + trust the repo's .funes.toml):
    funes config trust-repo   # or: bin/init-repo-funes.sh --repo . --trust-existing --expected-remote gs://<your-team-bucket>/<repo-name>
    ```
    *(If you run `/secondmate-doctor` with `SM_FUNES_MEMORY=1` inside a repo without `.funes.toml`, doctor prompts you for the repo's remote URI and creates + trusts `.funes.toml` for you — or pass `SM_FUNES_REMOTE=gs://<your-team-bucket>/<repo-name>`.)*
-4. Convert versioned `audit/` records, index locally, and push only the current repo's traces to GCS:
+4. Convert versioned `audit/` records, drain preserved worktree traces + `claude`/`pi`/`agy` spools, push only the current repo's traces to GCS, and inspect the Sync & Attribution Receipt (run after Step 11 audit commit or batch close; `close-out.sh` automatically preserves ephemeral worktree traces before removing a merged worktree):
    ```sh
-   SM_FUNES_MEMORY=1 bin/sync-memory.sh
+   SM_FUNES_MEMORY=1 bin/sync-memory.sh --yes
    ```
 5. Query both raw colleague transcripts and curated Secondmate `audit/` records for the current repo:
    ```sh

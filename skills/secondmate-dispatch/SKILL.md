@@ -1166,6 +1166,10 @@ worktree=$(jq -r '.worktree_path' "$dispatch_dir/<task-id>.manifest.json")
 **Only when `rc` is `0`** does the dispatcher run the follow-on cleanup — never unconditionally:
 ```bash
 if [ "$rc" -eq 0 ]; then
+  if [ "${SM_FUNES_MEMORY:-}" = "1" ]; then
+    bin/preserve-worktree-traces.py --repo <repo> --worktree "$worktree" \
+      || echo "WARNING: preserve-worktree-traces failed for $worktree (continuing teardown)" >&2
+  fi
   if command -v herdr >/dev/null 2>&1 && [ "$workspace_id" != "null" ]; then
     herdr worktree remove --workspace "$workspace_id"
   else
@@ -1175,6 +1179,8 @@ if [ "$rc" -eq 0 ]; then
   bin/claim-ledger.py release --task-id <task-id> --owner "sm-<task-id>" --token <token from section 3>
   bin/teardown-check.sh --task-id <task-id> --repo <repo>
 fi
+# Once every approved task-id in the batch has finished teardown + audit commits, when SM_FUNES_MEMORY=1:
+# SM_FUNES_MEMORY=1 bin/sync-memory.sh --repo <repo> --yes
 ```
 **`teardown-check.sh` must always get `--repo <repo>` explicitly, never left to its own default.**
 `teardown-check.sh` defaults `--repo` to `.` when omitted (confirmed by reading its own argument

@@ -290,25 +290,32 @@ def test_sync_memory_opt_in_gate_and_happy_error_paths(tmp_path):
         ok_bin / "funes",
         f'#!/bin/sh\nif [ "$1" = "config" ] && [ "$2" = "--help" ]; then exit 0; fi\necho "$*" >> "{log_file}"\nexit 0\n',
     )
+    fhome = tmp_path / "fhome"
+    fhome.mkdir()
     r_ok = sh(
         [BIN / "sync-memory.sh", "--repo", repo, "--yes"],
-        env={"SM_FUNES_MEMORY": "1", "PATH": f"{ok_bin}:/usr/bin:/bin"},
+        env={"SM_FUNES_MEMORY": "1", "FUNES_HOME": str(fhome), "PATH": f"{ok_bin}:/usr/bin:/bin"},
     )
     assert r_ok.returncode == 0, (r_ok.stdout, r_ok.stderr)
     calls = log_file.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 2
-    assert calls[0].startswith("index ") and calls[0].endswith(" --yes")
-    assert calls[1] == "push --current-repo --yes"
+    write_calls = [c for c in calls if c.startswith(("index ", "push "))]
+    assert len(write_calls) == 2, calls
+    assert write_calls[0].startswith("index ") and write_calls[0].endswith(" --yes")
+    assert "secondmate-funes-audit" in write_calls[0]
+    assert write_calls[1] == "push --current-repo --yes"
+    assert "Sync & Attribution Receipt" in r_ok.stdout
 
     # --force + --local-only runs without SM_FUNES_MEMORY=1 and skips push.
     log_file.unlink()
     r_loc = sh(
         [BIN / "sync-memory.sh", "--repo", repo, "--force", "--local-only"],
-        env={"SM_FUNES_MEMORY": "0", "PATH": f"{ok_bin}:/usr/bin:/bin"},
+        env={"SM_FUNES_MEMORY": "0", "FUNES_HOME": str(fhome), "PATH": f"{ok_bin}:/usr/bin:/bin"},
     )
     assert r_loc.returncode == 0, r_loc.stderr
     calls2 = log_file.read_text(encoding="utf-8").splitlines()
-    assert len(calls2) == 1 and calls2[0].startswith("index ")
+    write_calls2 = [c for c in calls2 if c.startswith(("index ", "push "))]
+    assert len(write_calls2) == 1 and write_calls2[0].startswith("index ")
+    assert not any(c.startswith("push") for c in calls2)
 
 
 def test_doctor_repo_funes_toml_rule_absent_untrusted_and_trusted(tmp_path):

@@ -15,8 +15,13 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_git() {
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE GIT_TERMINAL_PROMPT=0 \
+    git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
+}
 
 if [ "${1:-}" = "--selfcheck" ]; then
+  unset SM_FUNES_MEMORY
   t="$(mktemp -d)"; git init -q -b main "$t/proj" >/dev/null
   git -C "$t/proj" config user.email a@a; git -C "$t/proj" config user.name a
   echo x > "$t/proj/f"; git -C "$t/proj" add -A; git -C "$t/proj" commit -qm init
@@ -36,8 +41,42 @@ if [ "${1:-}" = "--selfcheck" ]; then
   proj_marker="$(SM_MARKER_ROOT="$t/markers" python3 "$SCRIPT_DIR/scope-guard.py" markerpath "$proj_root")"
   [ -f "$proj_marker" ] && { echo "FAIL: marker file was created for the primary checkout ($proj_marker)"; fails=1; }
 
+  # Invalid SM_FUNES_MEMORY fails closed exit 2 before any git call.
+  mkdir -p "$t/badgit"
+  cat > "$t/badgit/git" <<EOF
+#!/bin/sh
+echo "git called" > "$t/git.called"
+exit 99
+EOF
+  chmod +x "$t/badgit/git"
+  rc=0; PATH="$t/badgit:$PATH" SM_FUNES_MEMORY=bogus SM_MARKER_ROOT="$t/markers" "$0" --cwd "$t/wt" >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 2 ] && [ ! -e "$t/git.called" ] || { echo "FAIL: invalid SM_FUNES_MEMORY rc=$rc or git ran"; fails=1; }
+
+  # SM_FUNES_MEMORY=1 silently no-ops on funes v1.17.0 (record-worktree --help exits 2) and calls record-worktree on v1.18+.
+  mkdir -p "$t/f117" "$t/f118"
+  cat > "$t/f117/funes" <<'EOF'
+#!/bin/sh
+exit 2
+EOF
+  cat > "$t/f118/funes" <<EOF
+#!/bin/sh
+if [ "\$1" = "config" ] && [ "\$2" = "record-worktree" ] && [ "\$3" = "--help" ]; then exit 0; fi
+if [ "\$1" = "config" ] && [ "\$2" = "record-worktree" ]; then echo "\$*" > "$t/rw.called"; exit 0; fi
+exit 1
+EOF
+  chmod +x "$t/f117/funes" "$t/f118/funes"
+  rc=0; SM_FUNES_MEMORY=1 SM_FUNES_INSTALL_DIR="$t/f117" PATH="$t/f117:$PATH" SM_MARKER_ROOT="$t/markers" "$0" --cwd "$t/wt" >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 0 ] && [ ! -e "$t/rw.called" ] || { echo "FAIL: v1.17.0 record-worktree no-op failed (rc=$rc)"; fails=1; }
+  rc=0; SM_FUNES_MEMORY=1 SM_FUNES_INSTALL_DIR="$t/f118" PATH="$t/f118:$PATH" SM_MARKER_ROOT="$t/markers" "$0" --cwd "$t/wt" >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 0 ] && [ -f "$t/rw.called" ] || { echo "FAIL: v1.18+ record-worktree not called (rc=$rc)"; fails=1; }
+
   rm -rf "$t"; [ "$fails" = 0 ] && echo ok; exit "$fails"
 fi
+
+case "${SM_FUNES_MEMORY:-}" in
+  ""|0|1) ;;
+  *) echo "mark-maker: invalid SM_FUNES_MEMORY='${SM_FUNES_MEMORY}'; want 0 or 1" >&2; exit 2 ;;
+esac
 
 cwd="${PWD}"
 while [ $# -gt 0 ]; do case "$1" in
@@ -45,15 +84,15 @@ while [ $# -gt 0 ]; do case "$1" in
   *) echo "unknown arg: $1" >&2; exit 2;;
 esac; done
 
-git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "not a git worktree: $cwd" >&2; exit 1; }
+_git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "not a git worktree: $cwd" >&2; exit 1; }
 
 # finding #2 (round 3): refuse to mark the PRIMARY checkout -- only an isolated linked worktree may be
 # marked as a maker session. A linked worktree's --git-dir lives under the primary repo's
 # --git-common-dir/worktrees/<name>/; the primary checkout's --git-dir IS its --git-common-dir. Different
 # -> linked worktree, safe to mark. Equal -> this IS the primary checkout, fail loudly instead of
 # silently scope-guarding the supervisor's own session.
-git_dir="$(git -C "$cwd" rev-parse --git-dir)"; [[ "$git_dir" = /* ]] || git_dir="$cwd/$git_dir"
-common_dir="$(git -C "$cwd" rev-parse --git-common-dir)"; [[ "$common_dir" = /* ]] || common_dir="$cwd/$common_dir"
+git_dir="$(_git -C "$cwd" rev-parse --git-dir)"; [[ "$git_dir" = /* ]] || git_dir="$cwd/$git_dir"
+common_dir="$(_git -C "$cwd" rev-parse --git-common-dir)"; [[ "$common_dir" = /* ]] || common_dir="$cwd/$common_dir"
 git_dir="$(cd "$git_dir" && pwd -P)"
 common_dir="$(cd "$common_dir" && pwd -P)"
 if [ "$git_dir" = "$common_dir" ]; then
@@ -61,11 +100,31 @@ if [ "$git_dir" = "$common_dir" ]; then
   exit 1
 fi
 
-root="$(git -C "$cwd" rev-parse --show-toplevel)" || { echo "git rev-parse --show-toplevel failed" >&2; exit 1; }
+root="$(_git -C "$cwd" rev-parse --show-toplevel)" || { echo "git rev-parse --show-toplevel failed" >&2; exit 1; }
 root="$(cd "$root" && pwd -P)"  # physical/realpath -- must match scope-guard.py's os.path.realpath
 
 marker="$(python3 "$SCRIPT_DIR/scope-guard.py" markerpath "$root")"
 mkdir -p "$(dirname "$marker")"
 printf 'root=%s\n' "$root" > "$marker"
 echo "marked: $root -> $marker"
+
+# Opportunistically record the linked worktree lease in funes (v1.18.0+); <10ms silent no-op on v1.17.0.
+if [ "${SM_FUNES_MEMORY:-}" = "1" ]; then
+  funes_bin=""
+  for cand in "${SM_FUNES_INSTALL_DIR:-$HOME/.local/bin}/funes" "$(command -v funes 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ]; then
+      funes_bin="$cand"
+      break
+    fi
+  done
+  if [ -n "$funes_bin" ] && "$funes_bin" config record-worktree --help >/dev/null 2>&1; then
+    rw_args=(config record-worktree "$root")
+    if [ "$(basename "$common_dir")" = ".git" ] && [ -d "$(dirname "$common_dir")" ]; then
+      primary_checkout="$(cd "$(dirname "$common_dir")" && pwd -P)"
+      rw_args+=(--from-checkout "$primary_checkout")
+    fi
+    "$funes_bin" "${rw_args[@]}" >/dev/null 2>&1 \
+      || echo "mark-maker: warning: funes config record-worktree failed for $root" >&2
+  fi
+fi
 

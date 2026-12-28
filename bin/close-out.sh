@@ -58,14 +58,23 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Reject an invalid team mode before ANY other work (selfcheck or destructive legacy path).
+# Reject an invalid team/memory mode before ANY other work (selfcheck or destructive legacy path).
 case "${SM_TEAM_MODE:-}" in
     ""|0|1) ;;
     *) echo "invalid SM_TEAM_MODE='${SM_TEAM_MODE}'; want 0 or 1" >&2; exit 2;;
 esac
+case "${SM_FUNES_MEMORY:-}" in
+    ""|0|1) ;;
+    *) echo "invalid SM_FUNES_MEMORY='${SM_FUNES_MEMORY}'; want 0 or 1" >&2; exit 2;;
+esac
 
-failures=""
-refuse() { failures="${failures}  - $1\n"; }
+_git() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE GIT_TERMINAL_PROMPT=0 \
+        git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
+}
+
+failures=()
+refuse() { failures+=("  - $1"); }
 
 # --- selfcheck: hermetic fixture repo, proves fail-closed behavior -----------
 if [ "$selfcheck" = "1" ]; then
@@ -78,7 +87,7 @@ echo '{"id":"mock","result":{"type":"workspace_list","workspaces":[]}}'
 MOCK
     chmod +x "$TMP/mockbin/herdr"
     export PATH="$TMP/mockbin:$PATH" SM_CLAIM_LEDGER="$TMP/claims.jsonl"
-    unset SM_TEAM_MODE
+    unset SM_TEAM_MODE SM_FUNES_MEMORY
     cd "$TMP"
     git init -q base && cd base && git config user.email t@t && git config user.name t && git config receive.denyCurrentBranch ignore
     echo one > f && git add f && git commit -qm one
@@ -127,6 +136,14 @@ MOCK
     set -e
     [ "$rc" -eq 3 ] || { echo "SELFTEST FAIL: stale fetch not UNKNOWN"; echo "$out"; exit 1; }
     git show-ref --verify --quiet refs/heads/sm/wip-task || { echo "SELFTEST FAIL: branch destroyed on UNKNOWN"; exit 1; }
+    # Invalid SM_FUNES_MEMORY rejected before git; format specifiers in branch name never crash printf
+    set +e
+    out=$(SM_FUNES_MEMORY=bogus bash "$SCRIPT_PATH" --repo "$TMP/repo" --task-id wip-task --owner t --token t 2>&1); rc=$?
+    [ "$rc" -eq 2 ] || { echo "SELFTEST FAIL: invalid SM_FUNES_MEMORY not exit 2 (rc=$rc)"; exit 1; }
+    git checkout -qb "sm/fmt%s%ntask" && echo fmt > fmt.txt && git add fmt.txt && git commit -qm fmt && git checkout -q "$DB"
+    out=$(bash "$SCRIPT_PATH" --base "origin/$DB" --repo "$TMP/repo" --task-id fmt --branch "sm/fmt%s%ntask" --owner t --token t 2>&1); rc=$?
+    set -e
+    [ "$rc" -eq 1 ] && echo "$out" | grep -qF "sm/fmt%s%ntask" || { echo "SELFTEST FAIL: format string in branch broke refuse output"; echo "$out"; exit 1; }
     echo "ok"
     exit 0
 fi
@@ -149,16 +166,20 @@ fi
 [ -n "$token" ] || { echo "--token is required" >&2; exit 2; }
 [ -d "$repo/.git" ] || [ -d "$repo" ] || { echo "repo not found: $repo" >&2; exit 2; }
 [ -z "$branch" ] && branch="sm/${task_id}"
+if [ -n "$worktree" ] && [[ "$worktree" != /* ]]; then
+    worktree="$PWD/$worktree"
+fi
 
-cd "$repo"
-git fetch -q origin 2>/dev/null || echo "note: could not fetch origin (continuing with local refs)"
+cd -- "$repo"
+repo_abs="$PWD"
+_git fetch -q origin 2>/dev/null || echo "note: could not fetch origin (continuing with local refs)"
 
 # --- step 1: branch merged? ---------------------------------------------------
 branch_exists=0
-git show-ref --verify --quiet "refs/heads/${branch}" && branch_exists=1
+_git show-ref --verify --quiet "refs/heads/${branch}" && branch_exists=1
 merged=1
 if [ "$branch_exists" = "1" ]; then
-    if ! git merge-base --is-ancestor "$branch" "$base" 2>/dev/null; then
+    if ! _git merge-base --is-ancestor "$branch" "$base" 2>/dev/null; then
         merged=0
         refuse "branch ${branch} is not merged into ${base} -- refusing teardown (merge it or delete it deliberately)"
     fi
@@ -171,15 +192,33 @@ fi
 # checkouts are removed via `herdr worktree remove` so panes close with them.
 wt_path="$worktree"
 if [ -z "$wt_path" ] && [ "$branch_exists" = "1" ]; then
-    wt_path=$(git worktree list --porcelain 2>/dev/null | awk -v b="refs/heads/${branch}" '
-        /^worktree / { wt = substr($0, 10) }
-        /^branch / { if ($2 == b) print wt }' | head -1)
+    wt_path=$(_git worktree list --porcelain -z 2>/dev/null | TARGET_REF="refs/heads/${branch}" python3 -B -c '
+import os, sys
+target = os.environ["TARGET_REF"]
+raw = sys.stdin.buffer.read().decode("utf-8", errors="surrogateescape")
+cur_wt = ""
+for rec in raw.split("\0"):
+    if rec == "":
+        cur_wt = ""
+        continue
+    k, _, v = rec.partition(" ")
+    if k == "worktree":
+        cur_wt = v
+    elif k == "branch" and v == target and cur_wt:
+        sys.stdout.write(cur_wt)
+        break
+' 2>/dev/null || true)
 fi
 if [ -n "$wt_path" ] && [ -d "$wt_path" ]; then
-    if [ -n "$(git -C "$wt_path" status --porcelain 2>/dev/null)" ]; then
+    if [ -n "$(_git -C "$wt_path" status --porcelain 2>/dev/null)" ]; then
         refuse "worktree ${wt_path} is dirty -- refusing removal (bank or discard the diff first)"
     elif [ "$merged" = "1" ]; then
-        ws_id=$(herdr workspace list 2>/dev/null | WT_PATH="$wt_path" python3 -c "
+        if [ "${SM_FUNES_MEMORY:-}" = "1" ]; then
+            PYTHONDONTWRITEBYTECODE=1 python3 -B "$(dirname "$SCRIPT_PATH")/preserve-worktree-traces.py" \
+                --repo "$repo_abs" --worktree "$wt_path" >/dev/null \
+                || echo "WARNING: preserve-worktree-traces failed for ${wt_path} (continuing teardown)" >&2
+        fi
+        ws_id=$(herdr workspace list 2>/dev/null | WT_PATH="$wt_path" python3 -B -c "
 import sys, json, os
 try:
     o = json.load(sys.stdin)
@@ -195,7 +234,7 @@ except Exception:
                 refuse "herdr worktree remove --workspace ${ws_id} failed -- falling back refused for safety"
             fi
         else
-            if git worktree remove "$wt_path" >/dev/null 2>&1; then
+            if _git worktree remove "$wt_path" >/dev/null 2>&1; then
                 echo "worktree ${wt_path}: removed"
             else
                 refuse "git worktree remove ${wt_path} failed (no herdr workspace found)"
@@ -211,7 +250,7 @@ fi
 # --- step 3: branch deletion ---------------------------------------------------
 if [ "$branch_exists" = "1" ]; then
     if [ "$merged" = "1" ]; then
-        if git branch -d "$branch" >/dev/null 2>&1; then
+        if _git branch -d "$branch" >/dev/null 2>&1; then
             echo "branch ${branch} deleted"
         else
             refuse "git branch -d ${branch} failed"
@@ -228,11 +267,11 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ "$merged" = "0" ]; then
     echo "claim ${task_id}: kept (branch unmerged)"
-elif python3 "$SCRIPT_DIR/claim-ledger.py" release --task-id "$task_id" --owner "$owner" --token "$token" >/dev/null 2>&1; then
+elif python3 -B "$SCRIPT_DIR/claim-ledger.py" release --task-id "$task_id" --owner "$owner" --token "$token" >/dev/null 2>&1; then
     echo "claim ${task_id} released"
 else
     # already-released or wrong token: distinguish instead of failing blind
-    if python3 "$SCRIPT_DIR/claim-ledger.py" status 2>/dev/null | grep -qF "[${task_id}] owner="; then
+    if python3 -B "$SCRIPT_DIR/claim-ledger.py" status 2>/dev/null | grep -qF "[${task_id}] owner="; then
         refuse "claim ${task_id} release failed (token mismatch? steal only with a human reason)"
     else
         echo "claim ${task_id}: not open (already released or never claimed)"
@@ -240,9 +279,9 @@ else
 fi
 
 # --- verdict ---------------------------------------------------------------------
-if [ -n "$failures" ]; then
+if [ "${#failures[@]}" -gt 0 ]; then
     echo "REFUSE:" >&2
-    printf "$failures" >&2
+    printf '%s\n' "${failures[@]}" >&2
     exit 1
 fi
 echo "close-out complete: ${task_id} (branch ${branch}, base ${base})"

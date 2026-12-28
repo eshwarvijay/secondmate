@@ -538,7 +538,10 @@ prompt line from the boilerplate.
    ${CLAUDE_PLUGIN_ROOT}/bin/close-out.sh --repo <repo> --task-id <task-id> --owner <owner> --token "$TOK"
    ```
    `close-out.sh` refuses to destroy anything unverified: the branch must be merged into the integration
-   base (`origin/main` by default), the worktree must be clean; the worktree is removed via `herdr
+   base (`origin/main` by default), the worktree must be clean; when `SM_FUNES_MEMORY=1`, it runs
+   `bin/preserve-worktree-traces.py` right before removal to preserve native `claude`/`pi`/`agy` transcripts
+   and rewrite pending spool `cwd`s to `<repo>` (warn-and-continue on transient I/O errors so teardown never
+   wedges); the worktree is removed via `herdr
    worktree remove` (panes close with the workspace) or plain `git worktree remove` when herdr isn't
    managing it; the branch is deleted with plain `-d`; the claim is released with the token — and kept
    open if the branch is unmerged, because unmerged work is still owned work. Exit 0 = torn down (or
@@ -584,6 +587,10 @@ prompt line from the boilerplate.
    task's lesson lookup relies on. This is your own observation of this one task, never an automated
    correlation against `audit/metrics.jsonl`, `verdict.py` output, or any other history — no such
    correlation logic exists here, and none should be built.
+   When shared team memory is opted in (`SM_FUNES_MEMORY=1`), run
+   `SM_FUNES_MEMORY=1 ${CLAUDE_PLUGIN_ROOT}/bin/sync-memory.sh --repo <repo> --yes` once after committing
+   steps 10–11 on a solo run (in batch dispatch, run it once after the batch's approved teardowns and audit
+   commits finish instead of per task).
 
 ## Dispatch mechanics — solo and batch
 
@@ -821,11 +828,15 @@ i. **The dispatcher — never an individual sub-supervisor — sequences the act
       approved and bound to that entry's `checked_sha`; `hold.py check-merge` enforces it), keep each task's own
       audit entries written BEFORE this call, and raise `--wait-timeout` (the lock is held across the PR's CI,
       default `--pr-timeout` 1800 s). Exit `9`–`12` are reported, not retried.
-   2. On success: `herdr worktree remove`, delete branch `sm/<task-id>`, `bin/claim-ledger.py release
-      --task-id <task-id> --owner sm-<task-id> --token <token>` (the dispatcher needs the token the
-      sub-supervisor's own `claim` call printed — carry it forward from step (a)'s launch, or have the
+   2. On success: run `bin/close-out.sh --repo <repo> --task-id <task-id> --owner sm-<task-id> --token <token>`
+      (or, if tearing down manually, when `SM_FUNES_MEMORY=1` first run
+      `bin/preserve-worktree-traces.py --repo <repo> --worktree <worktree>` before `herdr worktree remove` /
+      `git worktree remove`, delete branch `sm/<task-id>`, and run `bin/claim-ledger.py release --task-id <task-id>
+      --owner sm-<task-id> --token <token>` — carry the token forward from step (a)'s launch, or have the
       sub-supervisor report it in its final text alongside the tag), and confirm with
-      `bin/teardown-check.sh --task-id <task-id>`.
+      `bin/teardown-check.sh --task-id <task-id> --repo <repo>`. Once every approved task-id in the batch has
+      completed teardown and audit commits, if `SM_FUNES_MEMORY=1` run
+      `SM_FUNES_MEMORY=1 bin/sync-memory.sh --repo <repo> --yes` once for the batch.
    3. On a REJECTED task-id: do nothing to its claim, worktree, or branch — it stays exactly as-is,
       `claimed, needs rework`, never silently released, never ambiguous. The next round for that task-id
       resumes in the SAME worktree/claim (this is ordinary rework, not a special case).

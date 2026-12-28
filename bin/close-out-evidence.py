@@ -10,10 +10,14 @@ No --force, no reset, no discard anywhere.
 """
 import argparse, hmac, json, os, re, subprocess, sys
 
+sys.dont_write_bytecode = True
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 TASK_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 unknown, refuse = [], []
-ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C", PYTHONDONTWRITEBYTECODE="1")
+for _git_var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+    ENV.pop(_git_var, None)
 
 
 def run(argv, cwd=None):
@@ -25,7 +29,7 @@ def run(argv, cwd=None):
 
 
 def git(repo, *a):
-    return run(["git", "-C", repo, *a])
+    return run(["git", "-C", repo, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *a])
 
 
 def real(p):
@@ -152,11 +156,13 @@ def claim_cli(repo, *a):
 
 
 def main():
-    # Validate the team mode FIRST: the claim CLI children also reject it, but only after this process
-    # would already have fetched refs. Invalid => exit 2 before any git/herdr/claim invocation.
+    # Validate team & memory modes FIRST: invalid => exit 2 before any git/herdr/claim invocation.
     mode = os.environ.get("SM_TEAM_MODE", "")
     if mode not in ("", "0", "1"):
         print(f"invalid SM_TEAM_MODE={mode!r}; want 0 or 1", file=sys.stderr); sys.exit(2)
+    funes_mem = os.environ.get("SM_FUNES_MEMORY", "")
+    if funes_mem not in ("", "0", "1"):
+        print(f"invalid SM_FUNES_MEMORY={funes_mem!r}; want 0 or 1", file=sys.stderr); sys.exit(2)
     ap = argparse.ArgumentParser()
     for n in ("repo", "task-id", "owner", "token", "branch", "base", "worktree", "backend"):
         ap.add_argument("--" + n)
@@ -281,6 +287,18 @@ def main():
         print(f"PARTIAL FAILURE: {msg}; kept: {', '.join(kept)}", file=sys.stderr); sys.exit(4)
 
     if wt:
+        if funes_mem == "1":
+            prc, _, perr = run([
+                sys.executable, "-B",
+                os.path.join(HERE, "preserve-worktree-traces.py"),
+                "--repo", top, "--worktree", wt,
+            ])
+            if prc != 0:
+                detail = perr.strip()[:200] or f"rc={prc}"
+                print(
+                    f"WARNING: preserve-worktree-traces failed for {wt} ({detail}); continuing teardown",
+                    file=sys.stderr,
+                )
         if ws_id:
             rc, out, err = run(["herdr", "worktree", "remove", "--workspace", ws_id])
             try:

@@ -1380,6 +1380,23 @@ _detect_funes_companions() {
     add MISSING "trufflehog (funes push secret gate)" companion "$th_fix"
   fi
 
+  local fhome="${FUNES_HOME:-$HOME/.funes}"
+  case "$fhome" in
+    *$'\n'*|*$'\r'*|*"|"*)
+      echo "doctor: invalid FUNES_HOME (contains newline or pipe)" >&2; exit 2 ;;
+  esac
+  local agent_id
+  for agent_id in claude pi agy; do
+    if have "$agent_id"; then
+      if [ -f "$fhome/agents/$agent_id/manifest.json" ] && [ ! -L "$fhome/agents/$agent_id/manifest.json" ] \
+         && [ -d "$fhome/spool/$agent_id" ] && [ ! -L "$fhome/spool/$agent_id" ]; then
+        add OK "$agent_id funes integration" companion ""
+      else
+        add MISSING "$agent_id funes integration" companion "funes add $agent_id"
+      fi
+    fi
+  done
+
   _detect_funes_repo_config
 }
 
@@ -1387,8 +1404,25 @@ _detect_funes_repo_config() {
   _funes_memory_enabled || return 0
   have git || return 0
   local repo_root
-  repo_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-  [ -n "$repo_root" ] || return 0
+  repo_root="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE GIT_TERMINAL_PROMPT=0 git -c core.fsmonitor=false -c core.hooksPath=/dev/null rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -z "$repo_root" ]; then
+    local first_child="" d child_dir
+    for d in "$PWD"/*/; do
+      child_dir="${d%/}"
+      [ -d "$child_dir" ] && [ ! -L "$child_dir" ] || continue
+      if [ -e "$child_dir/.git" ] || [ -L "$child_dir/.git" ]; then
+        first_child="$child_dir"
+        break
+      fi
+    done
+    if [ -n "$first_child" ]; then
+      local cd_hint
+      cd_hint="$(printf 'cd %q' "$first_child")"
+      cd_hint="$(printf '%s' "$cd_hint" | tr '\n\r|' '   ')"
+      add MISSING "funes workspace cwd (multi-repo parent dir creates unattributed repo=\"\" sessions)" companion "$cd_hint"
+    fi
+    return 0
+  fi
   case "$repo_root" in *$'\n'*|*$'\r'*|*"|"*) return 0 ;; esac
 
   local status
@@ -1554,6 +1588,10 @@ heal() {
     # Bug 2 fix: skip Bedrock rows here too - they are handled by bespoke _heal_bedrock_overrides
     [ "$name" = "pi Bedrock override: kimi-k3" ] && continue
     [ "$name" = "pi Bedrock override: deepseek-r1" ] && continue
+    if [ "$name" = "funes workspace cwd (multi-repo parent dir creates unattributed repo=\"\" sessions)" ]; then
+      echo "SKIP  $name — launch coding agents inside a child git repo ($fix) so sessions resolve repo attribution for funes push --current-repo"
+      continue
+    fi
     [ -z "$fix" ] && { echo "SKIP  $name — no known auto-fix; provide its source (see README) and set the matching SM_* var"; continue; }
     if [ "$yes" = 1 ]; then
       if [ "$name" = "funes repo config (.funes.toml untrusted)" ]; then
