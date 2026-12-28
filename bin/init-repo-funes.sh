@@ -107,11 +107,21 @@ EOF
   rc=0; "$here/init-repo-funes.sh" --repo "$repo" --trust-existing --remote "gs://team-bucket/demo" >/dev/null 2>&1 || rc=$?
   [ "$rc" = 2 ] || { echo "FAIL: conflicting flags accepted"; fails=1; }
 
-  # 10. Spoofed git origin URLs (?query, #fragment, userinfo confusion, traversal) resolve to NO_ORIGIN.
+  # 10. Spoofed git origin URLs (?query, #fragment, userinfo confusion, traversal, ext::, multi-colon, leading-dash, %) resolve to NO_ORIGIN.
   rm -f "$repo/.funes.toml" "$fhome/config.toml"
   FUNES_HOME="$fhome" "$here/init-repo-funes.sh" --repo "$repo" --remote "gs://team-bucket/demo" >/dev/null
-  for bad_origin in "https://evil.example/x#/acme/demo" "https://evil.example/x?q=/acme/demo.git" "https://a@b@github.com/acme/demo.git" "https://github.com/evil/../acme/demo.git" "file:///tmp/acme/demo.git"; do
-    git -C "$repo" remote set-url origin "$bad_origin"
+  for bad_origin in \
+    "https://evil.example/x#/acme/demo" \
+    "https://evil.example/x?q=/acme/demo.git" \
+    "https://a@b@github.com/acme/demo.git" \
+    "https://github.com/evil/../acme/demo.git" \
+    "file:///tmp/acme/demo.git" \
+    "ext::/acme/demo" \
+    "git@evil.com:foo:/acme/demo.git" \
+    "ssh://-oProxyCommand=evil/acme/demo.git" \
+    "-oProxyCommand=evil:acme/demo.git" \
+    "https://evil.com/a%2fb/acme/demo.git"; do
+    git -C "$repo" config remote.origin.url "$bad_origin"
     st="$(FUNES_HOME="$fhome" SM_FUNES_INSTALL_DIR="$fbin" "$here/init-repo-funes.sh" --repo "$repo" --check)"
     [ "$st" = "NO_ORIGIN:gs://team-bucket/demo" ] || { echo "FAIL: spoofed origin accepted ($bad_origin -> $st)"; fails=1; }
   done
@@ -136,6 +146,7 @@ MAX_BYTES = 64 * 1024
 BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$")
 SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
+PORT_SUFFIX_RE = re.compile(r":\d+\Z")
 PREFIX_CHAR_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
 
 
@@ -234,38 +245,45 @@ def _identity(url: str):
     u = url.strip()
     if not u or any(c.isspace() for c in u):
         return None
-    if any(c in u for c in ("?", "#", "\\")):
+    if any(c in u for c in ("?", "#", "\\", "%")):
         return None
-    u = u.rstrip("/")
-    if u.endswith(".git"):
-        u = u[:-4].rstrip("/")
     if "://" in u:
         scheme, rest = u.split("://", 1)
         if not URL_SCHEME_RE.match(scheme) or scheme.lower() == "file":
             return None
         if "/" not in rest:
             return None
-        authority, path = rest.split("/", 1)
+        authority, raw_path = rest.split("/", 1)
         if not authority or authority.count("@") > 1:
             return None
         if "@" in authority:
-            userinfo, host = authority.split("@", 1)
-            if not userinfo or not host:
+            userinfo, hostport = authority.split("@", 1)
+            if not userinfo or not hostport:
                 return None
         else:
-            host = authority
-        if not host or host.startswith(":"):
+            hostport = authority
+        host = PORT_SUFFIX_RE.sub("", hostport)
+        if not host or host.startswith(("-", ":")) or (":" in host and not (host.startswith("[") and host.endswith("]"))):
             return None
     elif ":" in u:
-        lhs, path = u.split(":", 1)
-        if not lhs or "/" in lhs or lhs.count("@") > 1 or path.startswith("//"):
+        lhs, raw_path = u.split(":", 1)
+        if not lhs or "/" in lhs or lhs.count("@") > 1:
+            return None
+        if not raw_path or raw_path.startswith("//") or ":" in raw_path:
             return None
         if "@" in lhs:
             userinfo, host = lhs.split("@", 1)
             if not userinfo or not host:
                 return None
+        else:
+            host = lhs
+        if not host or host.startswith("-"):
+            return None
     else:
         return None
+    path = raw_path.rstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4].rstrip("/")
     segs = [seg for seg in path.split("/") if seg]
     if len(segs) < 2 or any(seg in (".", "..") or "@" in seg for seg in segs):
         return None
@@ -277,15 +295,25 @@ def _identity(url: str):
 
 def origin_of_repo(root: pathlib.Path):
     r = _git_cmd(root, "remote", "get-url", "origin")
-    if r.returncode == 0 and r.stdout.strip():
-        ident = _identity(r.stdout.strip())
-        if ident:
-            return ident
+    if r.returncode == 0:
+        return _identity(r.stdout.rstrip("\r\n"))
     r2 = _git_cmd(root, "remote", "-v")
     if r2.returncode != 0:
         return None
-    ids = sorted({i for line in r2.stdout.splitlines() for p in [line.split()] if len(p) >= 2 for i in [_identity(p[1])] if i})
-    return ids[0] if len(ids) == 1 else None
+    ids = set()
+    for line in r2.stdout.split("\n"):
+        line = line.rstrip("\r")
+        if "\t" not in line:
+            continue
+        _rname, rest = line.split("\t", 1)
+        for suffix in (" (fetch)", " (push)"):
+            if rest.endswith(suffix):
+                rest = rest[: -len(suffix)]
+                break
+        ident = _identity(rest)
+        if ident:
+            ids.add(ident)
+    return next(iter(ids)) if len(ids) == 1 else None
 
 
 def _open_regular_nofollow(path: pathlib.Path, max_bytes: int):

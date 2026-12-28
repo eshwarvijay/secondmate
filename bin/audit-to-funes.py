@@ -60,6 +60,7 @@ _KIND_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,31}\Z")
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _REPO_SEG_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 _URL_SCHEME_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9+.-]*\Z")
+_PORT_SUFFIX_RE = re.compile(r":\d+\Z")
 _ALLOWED_GIT_MODES = {"100644", "100755"}
 
 
@@ -119,43 +120,50 @@ def _normalize_remote_identity(url: str) -> Optional[str]:
     u = url.strip()
     if not u or any(c.isspace() for c in u):
         return None
-    if any(c in u for c in ("?", "#", "\\")):
+    if any(c in u for c in ("?", "#", "\\", "%")):
         return None
-    u = u.rstrip("/")
-    if u.endswith(".git"):
-        u = u[:-4].rstrip("/")
     if "://" in u:
         scheme, rest = u.split("://", 1)
         if not _URL_SCHEME_RE.match(scheme) or scheme.lower() == "file":
             return None
         if "/" not in rest:
             return None
-        authority, path = rest.split("/", 1)
+        authority, raw_path = rest.split("/", 1)
         if not authority or authority.count("@") > 1:
             return None
         if "@" in authority:
-            userinfo, host = authority.split("@", 1)
-            if not userinfo or not host:
+            userinfo, hostport = authority.split("@", 1)
+            if not userinfo or not hostport:
                 return None
         else:
-            host = authority
-        if not host or host.startswith(":"):
+            hostport = authority
+        host = _PORT_SUFFIX_RE.sub("", hostport)
+        if not host or host.startswith(("-", ":")) or (":" in host and not (host.startswith("[") and host.endswith("]"))):
             return None
     elif ":" in u:
-        lhs, path = u.split(":", 1)
-        if not lhs or "/" in lhs or lhs.count("@") > 1 or path.startswith("//"):
+        lhs, raw_path = u.split(":", 1)
+        if not lhs or "/" in lhs or lhs.count("@") > 1:
+            return None
+        if not raw_path or raw_path.startswith("//") or ":" in raw_path:
             return None
         if "@" in lhs:
             userinfo, host = lhs.split("@", 1)
             if not userinfo or not host:
                 return None
+        else:
+            host = lhs
+        if not host or host.startswith("-"):
+            return None
     else:
         return None
+    path = raw_path.rstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4].rstrip("/")
     segs = [s for s in path.split("/") if s]
     if len(segs) < 2 or any(s in (".", "..") or "@" in s for s in segs):
         return None
     owner, name = segs[-2], segs[-1]
-    if not _REPO_SEG_RE.match(owner) or not _REPO_SEG_RE.match(name):
+    if not _REPO_SEG_RE.match(owner) or not _REPO_SEG_RE.match(name) or owner in (".", "..") or name in (".", ".."):
         return None
     return f"{owner}/{name}"
 
@@ -177,23 +185,28 @@ def _resolve_git_context(repo_dir: pathlib.Path) -> Tuple[Optional[pathlib.Path]
         if cpath.name == ".git" and cpath.parent.is_dir():
             primary = cpath.parent
 
-    # Match funes/src/traces/repo.rs::origin_of_cwd: prefer `origin` so teammates with an extra
-    # remote (e.g., upstream/fork) produce identical repo_id -> session_id hashes with zero GCS dupes.
+    # Match funes/src/traces/repo.rs::origin_of_cwd: if `origin` exists, it is authoritative
+    # (never fall back to `remote -v` when `origin` has an invalid/spoofed URL).
     origin = _git(repo_dir, "remote", "get-url", "origin")
     if origin.returncode == 0:
         ident = _normalize_remote_identity(origin.stdout.decode("utf-8", errors="replace").strip())
-        if ident:
-            return primary, ident.lower()
+        return (primary, ident.lower()) if ident else (primary, "local")
 
     rem = _git(repo_dir, "remote", "-v")
     ids: List[str] = []
     if rem.returncode == 0:
-        for line in rem.stdout.decode("utf-8", errors="replace").splitlines():
-            parts = line.split()
-            if len(parts) >= 2:
-                ident = _normalize_remote_identity(parts[1])
-                if ident:
-                    ids.append(ident.lower())
+        for line in rem.stdout.decode("utf-8", errors="replace").split("\n"):
+            line = line.rstrip("\r")
+            if "\t" not in line:
+                continue
+            _rname, rest = line.split("\t", 1)
+            for suffix in (" (fetch)", " (push)"):
+                if rest.endswith(suffix):
+                    rest = rest[: -len(suffix)]
+                    break
+            ident = _normalize_remote_identity(rest)
+            if ident:
+                ids.append(ident.lower())
     ids = sorted(set(ids))
     repo_id = ids[0] if len(ids) == 1 else "local"
     return primary, repo_id

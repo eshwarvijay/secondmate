@@ -43,7 +43,9 @@ FORMAT_VERSION = 1
 MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 MAX_CWD_FILE_BYTES = 4096
 MAX_FALLBACK_SCAN_FILES = 1000
-HEADER_PEEK_BYTES = 8192
+HEADER_PEEK_MAX_BYTES = 256 * 1024
+HEADER_PEEK_CHUNK_BYTES = 65536
+HEADER_PEEK_MAX_LINES = 32
 
 _AGY_SURFACES = ("antigravity-cli", "antigravity", "antigravity-ide")
 _HARNESS_SPOOLS = ("claude", "pi", "agy")
@@ -52,6 +54,12 @@ _AGY_USER_REQ_RE = re.compile(r"<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?</USER_REQUE
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HARNESS_ID_RE = re.compile(r"\A[a-z0-9_-]+\Z")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_RFC3339_RE = re.compile(
+    r"\A(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:([Zz])|([+-])(\d{2}):(\d{2}))\Z"
+)
+_STRICT_UTC_Z_RE = re.compile(
+    r"\A(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z\Z"
+)
 _UNICODE_WS_RE = re.compile(
     r"\A[\t\n\x0b\x0c\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*\Z"
 )
@@ -118,9 +126,62 @@ def _safe_filename_stem(raw: str) -> str:
     return cleaned
 
 
+def _format_utc_dt(d: dt.datetime, frac: Optional[str] = None) -> str:
+    base = f"{d.year:04d}-{d.month:02d}-{d.day:02d}T{d.hour:02d}:{d.minute:02d}:{d.second:02d}"
+    return f"{base}.{frac}Z" if frac else f"{base}Z"
+
+
 def _format_epoch_utc(epoch_sec: float) -> str:
     stamp = dt.datetime.fromtimestamp(max(0.0, epoch_sec), tz=dt.timezone.utc)
-    return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _format_utc_dt(stamp)
+
+
+def _parse_rfc3339_to_utc(raw: str) -> Optional[str]:
+    """Strictly parse RFC 3339 timestamps with 1-9 fractional digits across Python 3.9+."""
+    m = _RFC3339_RE.match(raw)
+    if not m:
+        return None
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    frac = m.group(7)
+    z_tok = m.group(8)
+    sign_tok, off_h_s, off_m_s = m.group(9), m.group(10), m.group(11)
+    if hour > 23 or minute > 59 or second > 60:
+        return None
+    clamped_sec = 59 if second == 60 else second
+    try:
+        base_dt = dt.datetime(year, month, day, hour, minute, clamped_sec, tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+    if z_tok is not None:
+        return _format_utc_dt(base_dt, frac)
+    off_h = int(off_h_s)
+    off_m = int(off_m_s)
+    if off_h > 23 or off_m > 59:
+        return None
+    offset_mins = off_h * 60 + off_m
+    if sign_tok == "+":
+        offset_mins = -offset_mins
+    try:
+        utc_dt = base_dt + dt.timedelta(minutes=offset_mins)
+    except OverflowError:
+        return None
+    if utc_dt.year < 1 or utc_dt.year > 9999:
+        return None
+    return _format_utc_dt(utc_dt, frac)
+
+
+def _is_valid_strict_utc_z(ts: str) -> bool:
+    m = _STRICT_UTC_Z_RE.match(ts)
+    if not m:
+        return False
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    if hour > 23 or minute > 59 or second > 59:
+        return False
+    try:
+        dt.date(year, month, day)
+    except ValueError:
+        return False
+    return True
 
 
 def _normalize_rfc3339_utc(raw_ts: Any, fallback_utc: str) -> str:
@@ -130,32 +191,15 @@ def _normalize_rfc3339_utc(raw_ts: Any, fallback_utc: str) -> str:
         try:
             stamp = dt.datetime.fromtimestamp(sec, tz=dt.timezone.utc)
             ms = stamp.microsecond // 1000
-            if ms:
-                return stamp.strftime("%Y-%m-%dT%H:%M:%S") + f".{ms:03d}Z"
-            return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+            return _format_utc_dt(stamp, f"{ms:03d}" if ms else None)
         except (OSError, OverflowError, ValueError):
             return fallback_utc
 
     if not isinstance(raw_ts, str) or not raw_ts.strip():
         return fallback_utc
 
-    s = raw_ts.strip()
-    iso_in = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
-    try:
-        parsed = dt.datetime.fromisoformat(iso_in)
-    except ValueError:
-        return fallback_utc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    else:
-        parsed = parsed.astimezone(dt.timezone.utc)
-    # Preserve native Z representation when already UTC Z and valid RFC 3339.
-    if s.endswith("Z") and "T" in s and "+" not in s[10:]:
-        return s
-    if parsed.microsecond:
-        ms = parsed.microsecond // 1000
-        return parsed.strftime("%Y-%m-%dT%H:%M:%S") + f".{ms:03d}Z"
-    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
+    parsed_utc = _parse_rfc3339_to_utc(raw_ts.strip())
+    return parsed_utc if parsed_utc is not None else fallback_utc
 
 
 def _check_path_no_symlinks(base: pathlib.Path, raw_target: pathlib.Path, label: str) -> None:
@@ -331,6 +375,36 @@ def _open_regular_nofollow(path: pathlib.Path, max_bytes: int) -> Optional[Tuple
         os.close(fd)
 
 
+def _split_jsonl_lines(text: str) -> List[str]:
+    """Split strictly on `\\n` (stripping optional trailing `\\r`), NEVER Unicode line separators."""
+    parts = text.split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return [p[:-1] if p.endswith("\r") else p for p in parts]
+
+
+def _extract_cwd_from_json_line(raw_line: bytes) -> Optional[str]:
+    if raw_line.endswith(b"\r"):
+        raw_line = raw_line[:-1]
+    if b'"cwd"' not in raw_line:
+        return None
+    s = raw_line.decode("utf-8", errors="replace").strip()
+    if not s:
+        return None
+    try:
+        obj = json.loads(s)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(obj, dict):
+        cwd = obj.get("cwd")
+        if isinstance(cwd, str):
+            return cwd
+        payload = obj.get("payload")
+        if isinstance(payload, dict) and isinstance(payload.get("cwd"), str):
+            return payload["cwd"]
+    return None
+
+
 def _peek_first_cwd(path: pathlib.Path) -> Optional[str]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -341,39 +415,37 @@ def _peek_first_cwd(path: pathlib.Path) -> Optional[str]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_TRANSCRIPT_BYTES:
             return None
-        head = os.read(fd, HEADER_PEEK_BYTES)
+        buf = b""
+        total_read = 0
+        lines_seen = 0
+        while total_read < HEADER_PEEK_MAX_BYTES and lines_seen < HEADER_PEEK_MAX_LINES:
+            to_read = min(HEADER_PEEK_CHUNK_BYTES, HEADER_PEEK_MAX_BYTES - total_read)
+            chunk = os.read(fd, to_read)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            buf += chunk
+            while b"\n" in buf and lines_seen < HEADER_PEEK_MAX_LINES:
+                raw_line, buf = buf.split(b"\n", 1)
+                lines_seen += 1
+                found = _extract_cwd_from_json_line(raw_line)
+                if found is not None:
+                    return found
+        if buf and lines_seen < HEADER_PEEK_MAX_LINES:
+            found = _extract_cwd_from_json_line(buf)
+            if found is not None:
+                return found
     except OSError:
         return None
     finally:
         os.close(fd)
-
-    text = head.decode("utf-8", errors="replace")
-    for idx, line in enumerate(text.splitlines()):
-        if idx > 32:
-            break
-        s = line.strip()
-        if not s or '"cwd"' not in s:
-            continue
-        try:
-            obj = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            cwd = obj.get("cwd")
-            if isinstance(cwd, str):
-                return cwd
-            payload = obj.get("payload")
-            if isinstance(payload, dict) and isinstance(payload.get("cwd"), str):
-                return payload["cwd"]
     return None
 
 
 def _parse_jsonl_objects(raw: bytes) -> List[Dict[str, Any]]:
     text = raw.decode("utf-8", errors="replace")
     records: List[Dict[str, Any]] = []
-    for raw_line in text.split("\n"):
-        if raw_line.endswith("\r"):
-            raw_line = raw_line[:-1]
+    for raw_line in _split_jsonl_lines(text):
         line = _rust_trim(raw_line)
         if not line:
             continue
@@ -402,7 +474,7 @@ def _validate_turn(turn: Dict[str, Any]) -> None:
     if not isinstance(turn.get("seq"), int) or isinstance(turn.get("seq"), bool):
         raise PreserveError("invalid seq")
     ts = turn.get("ts")
-    if not isinstance(ts, str) or not ts.endswith("Z"):
+    if not isinstance(ts, str) or not _is_valid_strict_utc_z(ts):
         raise PreserveError(f"invalid ts: {ts!r}")
     harness = turn.get("harness")
     if not isinstance(harness, str) or not _HARNESS_ID_RE.match(harness):
@@ -826,7 +898,7 @@ def _is_real_dir(path: pathlib.Path) -> bool:
         return False
 
 
-def _munge_claude_variants(wt_real: str, raw_wt: str) -> Set[str]:
+def _wt_path_variants(wt_real: str, raw_wt: str) -> Set[str]:
     candidates = {wt_real, os.path.abspath(raw_wt)}
     for prefix_a, prefix_b in (("/private/var/", "/var/"), ("/private/tmp/", "/tmp/")):
         for c in list(candidates):
@@ -834,11 +906,24 @@ def _munge_claude_variants(wt_real: str, raw_wt: str) -> Set[str]:
                 candidates.add(prefix_b + c[len(prefix_a) :])
             elif c.startswith(prefix_b):
                 candidates.add(prefix_a + c[len(prefix_b) :])
+    return candidates
+
+
+def _munge_claude_variants(wt_real: str, raw_wt: str) -> Set[str]:
     out: Set[str] = set()
-    for c in candidates:
+    for c in _wt_path_variants(wt_real, raw_wt):
         m = re.sub(r"[^A-Za-z0-9]", "-", c.strip())
         if m.strip("-"):
             out.add(m)
+    return out
+
+
+def _munge_pi_variants(wt_real: str, raw_wt: str) -> Set[str]:
+    out: Set[str] = set()
+    for c in _wt_path_variants(wt_real, raw_wt):
+        core = re.sub(r"[/\\:]", "-", c.strip().lstrip("/\\"))
+        if core.strip("-"):
+            out.add(core)
     return out
 
 
@@ -883,7 +968,7 @@ def _discover_claude_transcripts(claude_dir: pathlib.Path, wt_real: str, raw_wt:
     munged_prefixes = _munge_claude_variants(wt_real, raw_wt)
     matched: List[pathlib.Path] = []
     seen_paths: Set[str] = set()
-    fallback_dirs: List[pathlib.Path] = []
+    fallback_dirs: List[Tuple[int, str, pathlib.Path]] = []
 
     try:
         with os.scandir(str(projects_dir)) as it:
@@ -895,6 +980,7 @@ def _discover_claude_transcripts(claude_dir: pathlib.Path, wt_real: str, raw_wt:
         try:
             if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
                 continue
+            st_dir = ent.stat(follow_symlinks=False)
         except OSError:
             continue
         pdir = pathlib.Path(ent.path)
@@ -905,10 +991,11 @@ def _discover_claude_transcripts(claude_dir: pathlib.Path, wt_real: str, raw_wt:
                     seen_paths.add(s)
                     matched.append(f)
         else:
-            fallback_dirs.append(pdir)
+            fallback_dirs.append((st_dir.st_mtime_ns, ent.name, pdir))
 
+    fallback_dirs.sort(key=lambda item: (-item[0], item[1]))
     scanned = 0
-    for pdir in fallback_dirs:
+    for _mtime_ns, _name, pdir in fallback_dirs:
         if scanned >= MAX_FALLBACK_SCAN_FILES:
             break
         files = _iter_claude_session_files(pdir)
@@ -929,13 +1016,29 @@ def _discover_claude_transcripts(claude_dir: pathlib.Path, wt_real: str, raw_wt:
     return matched
 
 
-def _discover_pi_transcripts(pi_dir: pathlib.Path, wt_real: str) -> List[pathlib.Path]:
+def _iter_pi_session_files(dent_path: str) -> List[pathlib.Path]:
+    try:
+        with os.scandir(dent_path) as fit:
+            return [
+                pathlib.Path(fe.path)
+                for fe in sorted(fit, key=lambda e: e.name)
+                if not fe.is_symlink()
+                and fe.is_file(follow_symlinks=False)
+                and fe.name.endswith(".jsonl")
+            ]
+    except OSError:
+        return []
+
+
+def _discover_pi_transcripts(pi_dir: pathlib.Path, wt_real: str, raw_wt: str) -> List[pathlib.Path]:
     sessions_root = pi_dir / "agent" / "sessions"
     if not _is_real_dir(pi_dir) or not _is_real_dir(pi_dir / "agent") or not _is_real_dir(sessions_root):
         return []
 
+    pi_cores = _munge_pi_variants(wt_real, raw_wt)
     matched: List[pathlib.Path] = []
-    scanned = 0
+    seen_paths: Set[str] = set()
+    fallback_dirs: List[Tuple[int, str]] = []
     try:
         with os.scandir(str(sessions_root)) as it:
             dirs = sorted(it, key=lambda e: e.name)
@@ -943,32 +1046,37 @@ def _discover_pi_transcripts(pi_dir: pathlib.Path, wt_real: str) -> List[pathlib
         return []
 
     for dent in dirs:
-        if scanned >= MAX_FALLBACK_SCAN_FILES:
-            break
         try:
             if dent.is_symlink() or not dent.is_dir(follow_symlinks=False):
                 continue
+            st_dir = dent.stat(follow_symlinks=False)
         except OSError:
             continue
-        try:
-            with os.scandir(dent.path) as fit:
-                jfiles = [
-                    pathlib.Path(fe.path)
-                    for fe in sorted(fit, key=lambda e: e.name)
-                    if not fe.is_symlink()
-                    and fe.is_file(follow_symlinks=False)
-                    and fe.name.endswith(".jsonl")
-                ]
-        except OSError:
-            continue
+        if any(dent.name == f"--{core}--" or dent.name.startswith(f"--{core}-") for core in pi_cores):
+            for jf in _iter_pi_session_files(dent.path):
+                s = str(jf)
+                if s not in seen_paths:
+                    seen_paths.add(s)
+                    matched.append(jf)
+        else:
+            fallback_dirs.append((st_dir.st_mtime_ns, dent.path))
 
+    fallback_dirs.sort(key=lambda item: (-item[0], item[1]))
+    scanned = 0
+    for _mtime_ns, dpath in fallback_dirs:
+        if scanned >= MAX_FALLBACK_SCAN_FILES:
+            break
+        jfiles = _iter_pi_session_files(dpath)
         for idx, jf in enumerate(jfiles):
             if scanned >= MAX_FALLBACK_SCAN_FILES:
                 break
             scanned += 1
             first_cwd = _peek_first_cwd(jf)
             if _cwd_matches_wt(first_cwd, wt_real):
-                matched.append(jf)
+                s = str(jf)
+                if s not in seen_paths:
+                    seen_paths.add(s)
+                    matched.append(jf)
             elif idx == 0 and first_cwd is not None and len(jfiles) > 20:
                 break
 
@@ -1120,8 +1228,19 @@ def _rewrite_pending_spools(
     primary_real: str,
     warnings: List[str],
 ) -> int:
-    spool_root = funes_home / "spool"
-    if not _is_real_dir(funes_home) or not _is_real_dir(spool_root):
+    caller_cwd = pathlib.Path(os.path.realpath(str(pathlib.Path.cwd())))
+    try:
+        _check_path_no_symlinks(caller_cwd, funes_home, "funes_home")
+        fhome_abs = pathlib.Path(
+            os.path.abspath(str(funes_home if funes_home.is_absolute() else (caller_cwd / funes_home)))
+        )
+        _check_path_no_symlinks(caller_cwd, fhome_abs, "funes_home")
+    except PreserveError as exc:
+        warnings.append(f"skipping spool rewrite ({exc})")
+        return 0
+
+    spool_root = fhome_abs / "spool"
+    if not _is_real_dir(fhome_abs) or not _is_real_dir(spool_root):
         return 0
 
     rewritten = 0
@@ -1148,79 +1267,97 @@ def _rewrite_pending_spools(
                 warnings.append(f"skipping non-regular spool entry: {fpath}")
                 continue
 
-            opened = _open_regular_nofollow(fpath, MAX_TRANSCRIPT_BYTES)
-            if opened is None:
-                continue
-            raw_bytes, src_stat = opened
-            try:
-                raw_text = raw_bytes.decode("utf-8", errors="strict")
-            except UnicodeDecodeError:
-                warnings.append(f"skipping invalid UTF-8 spool file: {fpath}")
-                continue
-
-            out_lines: List[str] = []
-            changed = False
-            malformed = False
-            for line in raw_text.splitlines():
-                if not line.strip():
-                    malformed = True
+            for attempt in range(2):
+                opened = _open_regular_nofollow(fpath, MAX_TRANSCRIPT_BYTES)
+                if opened is None:
                     break
+                raw_bytes, src_stat = opened
                 try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    malformed = True
+                    raw_text = raw_bytes.decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    warnings.append(f"skipping invalid UTF-8 spool file: {fpath}")
                     break
-                if not isinstance(obj, dict):
-                    malformed = True
+
+                raw_lines = _split_jsonl_lines(raw_text)
+                if not raw_lines:
                     break
-                tcwd = obj.get("cwd")
-                if isinstance(tcwd, str) and _cwd_matches_wt(tcwd, wt_real):
-                    obj["cwd"] = primary_real
-                    changed = True
-                out_lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+                out_lines: List[str] = []
+                changed = False
+                malformed = False
+                for line in raw_lines:
+                    if not line.strip():
+                        malformed = True
+                        break
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        malformed = True
+                        break
+                    if not isinstance(obj, dict):
+                        malformed = True
+                        break
+                    tcwd = obj.get("cwd")
+                    if isinstance(tcwd, str) and _cwd_matches_wt(tcwd, wt_real):
+                        obj["cwd"] = primary_real
+                        changed = True
+                    out_lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 
-            if malformed or not changed:
-                continue
+                if malformed or not changed:
+                    break
 
-            new_payload = ("\n".join(out_lines) + "\n").encode("utf-8")
-            fd = -1
-            tmp_path = ""
-            try:
-                fd, tmp_path = tempfile.mkstemp(
-                    dir=str(sdir),
-                    prefix=f".{ent.name}.",
-                    suffix=f".part.{os.getpid()}",
-                )
-                with os.fdopen(fd, "wb") as f:
-                    fd = -1
-                    f.write(new_payload)
-                    f.flush()
-                os.chmod(tmp_path, 0o600)
-                os.utime(tmp_path, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+                new_payload = ("\n".join(out_lines) + "\n").encode("utf-8")
+                fd = -1
+                tmp_path = ""
                 try:
-                    st_now = os.lstat(str(fpath))
-                except FileNotFoundError:
-                    # Concurrently drained by `funes index` while `<wt>` still exists; clean up staging file.
-                    os.unlink(tmp_path)
-                    continue
-                if stat.S_ISLNK(st_now.st_mode) or not stat.S_ISREG(st_now.st_mode):
-                    os.unlink(tmp_path)
-                    warnings.append(f"refusing to replace non-regular spool file: {fpath}")
-                    continue
-                os.replace(tmp_path, str(fpath))
-                rewritten += 1
-            except OSError as exc:
-                if fd >= 0:
+                    fd, tmp_path = tempfile.mkstemp(
+                        dir=str(sdir),
+                        prefix=f".{ent.name}.",
+                        suffix=f".part.{os.getpid()}",
+                    )
+                    with os.fdopen(fd, "wb") as f:
+                        fd = -1
+                        f.write(new_payload)
+                        f.flush()
+                    os.chmod(tmp_path, 0o600)
+                    os.utime(tmp_path, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
                     try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                if tmp_path:
-                    try:
+                        st_now = os.lstat(str(fpath))
+                    except FileNotFoundError:
+                        # Concurrently drained by `funes index` while `<wt>` still exists; clean up staging file.
                         os.unlink(tmp_path)
-                    except OSError:
-                        pass
-                warnings.append(f"failed rewriting spool {fpath}: {exc}")
+                        break
+                    if stat.S_ISLNK(st_now.st_mode) or not stat.S_ISREG(st_now.st_mode):
+                        os.unlink(tmp_path)
+                        warnings.append(f"refusing to replace non-regular spool file: {fpath}")
+                        break
+                    if (st_now.st_ino, st_now.st_size, st_now.st_mtime_ns) != (
+                        src_stat.st_ino,
+                        src_stat.st_size,
+                        src_stat.st_mtime_ns,
+                    ):
+                        os.unlink(tmp_path)
+                        if attempt == 0:
+                            continue
+                        warnings.append(
+                            f"spool file changed concurrently during rewrite, leaving newer copy intact: {fpath}"
+                        )
+                        break
+                    os.replace(tmp_path, str(fpath))
+                    rewritten += 1
+                    break
+                except OSError as exc:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    if tmp_path:
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+                    warnings.append(f"failed rewriting spool {fpath}: {exc}")
+                    break
 
     return rewritten
 
@@ -1276,7 +1413,7 @@ def preserve(
         by_harness["claude"] += 1
 
     # 2. Pi native transcripts
-    for ppath in _discover_pi_transcripts(pi_dir, wt_real):
+    for ppath in _discover_pi_transcripts(pi_dir, wt_real, raw_wt):
         opened = _open_regular_nofollow(ppath, MAX_TRANSCRIPT_BYTES)
         if opened is None:
             continue
@@ -1452,12 +1589,12 @@ def _selfcheck() -> int:
             assert len(out_files) == 3
             for of in out_files:
                 assert stat.S_IMODE(of.stat().st_mode) == 0o600
-                for line in of.read_text(encoding="utf-8").splitlines():
+                for line in _split_jsonl_lines(of.read_text(encoding="utf-8")):
                     t = json.loads(line)
                     _validate_turn(t)
                     assert t["cwd"] == primary_real
 
-            rewritten_turn = json.loads(spool_file.read_text(encoding="utf-8").splitlines()[0])
+            rewritten_turn = json.loads(_split_jsonl_lines(spool_file.read_text(encoding="utf-8"))[0])
             assert rewritten_turn["cwd"] == primary_real
             assert int(spool_file.stat().st_mtime) == fixed_mtime
 

@@ -170,7 +170,7 @@ if [ -n "$worktree" ] && [[ "$worktree" != /* ]]; then
     worktree="$PWD/$worktree"
 fi
 
-cd "$repo"
+cd -- "$repo"
 repo_abs="$PWD"
 _git fetch -q origin 2>/dev/null || echo "note: could not fetch origin (continuing with local refs)"
 

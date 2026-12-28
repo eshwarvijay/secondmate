@@ -92,6 +92,11 @@ def test_remote_url_normalization_rejects_query_fragment_userinfo_and_traversal(
         assert norm(url) == expected, url
 
     adversarial = [
+        "ext::/acme/trusted",
+        "git@evil.com:foo:/acme/trusted.git",
+        "ssh://-oProxyCommand=evil/acme/trusted.git",
+        "-oProxyCommand=evil:acme/trusted.git",
+        "https://evil.com/a%2fb/acme/trusted.git",
         "https://attacker.example/x#/acme/trusted.git",
         "https://attacker.example/x?next=/acme/trusted.git",
         "git@attacker.example:x#/acme/trusted.git",
@@ -129,10 +134,10 @@ def test_remote_url_normalization_rejects_query_fragment_userinfo_and_traversal(
         check=True,
         capture_output=True,
     )
-    for bad in adversarial[:12]:
-        if "\x00" in bad:
+    for bad in adversarial:
+        if any(c in bad for c in ("\x00", "\n")):
             continue
-        _git(repo, "remote", "set-url", "origin", bad)
+        _git(repo, "config", "remote.origin.url", bad)
         chk = subprocess.run(
             ["bash", str(BIN / "init-repo-funes.sh"), "--repo", str(repo), "--check"],
             env={**os.environ, "FUNES_HOME": str(fhome), "PYTHONDONTWRITEBYTECODE": "1"},
@@ -693,3 +698,330 @@ def test_doctor_agent_integrations_and_multi_repo_parent_warning(tmp_path):
     # 3. doctor.sh --heal --yes skips the manual `cd` workspace warning cleanly without running `cd` as a fix.
     r_heal = subprocess.run(["bash", str(BIN / "doctor.sh"), "--heal", "--yes"], cwd=workspace, env=env_on, capture_output=True, text=True)
     assert "launch coding agents inside a child git repo" in r_heal.stdout
+
+
+def test_pi_direct_munge_no_starvation_and_20kb_claude_attachment_cwd(tmp_path):
+    _, primary, wt, _ = _setup_primary_and_worktree(tmp_path, "starve")
+    primary_real = os.path.realpath(str(primary))
+    wt_real = os.path.realpath(str(wt))
+
+    # 1. Seed 1,050 unrelated older Pi session directories (exceeding MAX_FALLBACK_SCAN_FILES=1000)
+    # plus a Pi worktree dir named with Pi's `--<core>--` munging convention AND a newer custom fallback dir.
+    pdir = tmp_path / "pi"
+    sessions_root = pdir / "agent" / "sessions"
+    sessions_root.mkdir(parents=True)
+    old_mtime = 1600000000
+    for idx in range(1050):
+        d = sessions_root / f"--aaa-old-{idx:04d}--"
+        d.mkdir()
+        jf = d / "old.jsonl"
+        jf.write_text('{"type":"session","id":"o","cwd":"/nonexistent/old"}\n', encoding="utf-8")
+        os.utime(str(d), (old_mtime, old_mtime))
+
+    pi_core = re.sub(r"[/\\:]", "-", wt_real.lstrip("/\\"))
+    direct_pi_dir = sessions_root / f"--{pi_core}--"
+    direct_pi_dir.mkdir()
+    (direct_pi_dir / "direct-pi.jsonl").write_text(
+        json.dumps({"type": "session", "id": "s1", "cwd": wt_real}) + "\n"
+        + json.dumps({"type": "message", "id": "m1", "timestamp": "2026-12-20T01:02:03.78Z", "message": {"role": "user", "content": [{"type": "text", "text": "direct pi hit"}]}}) + "\n",
+        encoding="utf-8",
+    )
+    os.utime(str(direct_pi_dir), (old_mtime, old_mtime))
+
+    recent_fallback_pi = sessions_root / "--zzz-recent-custom--"
+    recent_fallback_pi.mkdir()
+    (recent_fallback_pi / "recent-pi.jsonl").write_text(
+        json.dumps({"type": "session", "id": "s2", "cwd": wt_real}) + "\n"
+        + json.dumps({"type": "message", "id": "m2", "timestamp": "2026-12-20T01:02:03.123456789Z", "message": {"role": "user", "content": [{"type": "text", "text": "recent fallback pi hit"}]}}) + "\n",
+        encoding="utf-8",
+    )
+    os.utime(str(recent_fallback_pi), (old_mtime + 50000, old_mtime + 50000))
+
+    # 2. Seed a Claude fallback transcript whose first line is a >20 KiB `attachment` record carrying `cwd`!
+    cdir = tmp_path / "claude"
+    custom_c_bucket = cdir / "projects" / "unmunged-custom-bucket"
+    custom_c_bucket.mkdir(parents=True)
+    big_blob = "X" * (20 * 1024)
+    (custom_c_bucket / "big-header.jsonl").write_text(
+        json.dumps({
+            "type": "attachment",
+            "attachment": {"type": "file", "body": big_blob},
+            "cwd": wt_real,
+            "uuid": "att-0",
+            "timestamp": "2026-12-20T02:00:00Z",
+        }) + "\n"
+        + json.dumps({
+            "type": "user",
+            "cwd": wt_real,
+            "uuid": "cu-big-1",
+            "timestamp": "2026-12-20T02:00:01.123456789Z",
+            "message": {"role": "user", "content": "after 20kb attachment"},
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    fhome = tmp_path / "fhome"
+    fhome.mkdir()
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(BIN / "preserve-worktree-traces.py"),
+            "--repo",
+            str(primary),
+            "--worktree",
+            str(wt),
+            "--funes-home",
+            str(fhome),
+            "--claude-dir",
+            str(cdir),
+            "--pi-dir",
+            str(pdir),
+            "--gemini-dir",
+            str(tmp_path / "no-gemini"),
+            "--json",
+        ],
+        env={**os.environ, "SM_FUNES_MEMORY": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    summary = json.loads(r.stdout)
+    assert summary["by_harness"] == {"claude": 1, "pi": 2, "agy": 0}, summary
+    out_dir = pathlib.Path(summary["out_dir"])
+    assert sorted(p.name for p in out_dir.glob("*.funes.jsonl")) == [
+        "claude-big-header.funes.jsonl",
+        "pi-direct-pi.funes.jsonl",
+        "pi-recent-pi.funes.jsonl",
+    ]
+    t_78 = json.loads((out_dir / "pi-direct-pi.funes.jsonl").read_text(encoding="utf-8").split("\n")[0])
+    t_ns = json.loads((out_dir / "pi-recent-pi.funes.jsonl").read_text(encoding="utf-8").split("\n")[0])
+    assert t_78["ts"] == "2026-12-20T01:02:03.78Z" and t_78["cwd"] == primary_real
+    assert t_ns["ts"] == "2026-12-20T01:02:03.123456789Z" and t_ns["cwd"] == primary_real
+    if FUNES_BIN:
+        chk = subprocess.run([FUNES_BIN, "index", "--check", str(out_dir)], capture_output=True, text=True)
+        assert chk.returncode == 0, (chk.stdout, chk.stderr)
+
+
+def test_rfc3339_strict_parser_unicode_line_separators_and_fhome_symlink_guard(tmp_path):
+    pwt = _load_bin_module("preserve-worktree-traces.py", "sm_pwt_mod")
+
+    # 1. Strict RFC 3339 parser handles 1-9 fractional digits & rejects compact/truncated ISO strings.
+    fallback = "2026-01-01T00:00:00Z"
+    assert pwt._normalize_rfc3339_utc("2026-12-01T10:02:00.123456789Z", fallback) == "2026-12-01T10:02:00.123456789Z"
+    assert pwt._normalize_rfc3339_utc("2026-12-01 15:32:00.123456789+05:30", fallback) == "2026-12-01T10:02:00.123456789Z"
+    assert pwt._normalize_rfc3339_utc("2026-12-01T10:02:00.78Z", fallback) == "2026-12-01T10:02:00.78Z"
+    for invalid_ts in ("20261201T100000Z", "2026-12-01T10:00Z", "2026-02-31T10:00:00Z", "yesterdayZ"):
+        assert pwt._normalize_rfc3339_utc(invalid_ts, fallback) == fallback, invalid_ts
+        bad_turn = {
+            "format": 1,
+            "session_id": "s1",
+            "turn_uuid": "t1",
+            "seq": 0,
+            "ts": invalid_ts,
+            "role": "user",
+            "blocks": [{"block_type": "text", "text": "x"}],
+            "harness": "agy",
+        }
+        with pytest.raises(pwt.PreserveError):
+            pwt._validate_turn(bad_turn)
+
+    # 2. Spool turn containing literal U+2028 / U+2029 / U+0085 inside JSON text must rewrite cleanly!
+    _, primary, wt, _ = _setup_primary_and_worktree(tmp_path, "u2028")
+    primary_real = os.path.realpath(str(primary))
+    wt_real = os.path.realpath(str(wt))
+
+    fhome = tmp_path / "fhome"
+    (fhome / "spool" / "claude").mkdir(parents=True)
+    sp_u2028 = fhome / "spool" / "claude" / "unicode-sep.funes.jsonl"
+    tricky_text = "before\u2028middle\u2029next\x85end"
+    raw_line = (
+        '{"format":1,"session_id":"u-sess","cwd":'
+        + json.dumps(wt_real)
+        + ',"turn_uuid":"tu1","seq":0,"ts":"2026-12-10T10:00:00Z","role":"user","blocks":[{"block_type":"text","text":"'
+        + tricky_text
+        + '"}],"harness":"claude"}\n'
+    )
+    # Confirm str.splitlines() WOULD break raw_line into 4 pieces, proving the regression test is real!
+    assert len(raw_line.splitlines()) == 4
+    sp_u2028.write_bytes(raw_line.encode("utf-8"))
+
+    res = pwt.preserve(
+        raw_repo=str(primary),
+        raw_wt=str(wt),
+        raw_out_dir=None,
+        raw_funes_home=str(fhome),
+        raw_claude_dir=str(tmp_path / "no-c"),
+        raw_pi_dir=str(tmp_path / "no-p"),
+        raw_gemini_dir=str(tmp_path / "no-g"),
+    )
+    assert res["rewritten_spools"] == 1
+    rewritten_obj = json.loads(sp_u2028.read_bytes().decode("utf-8").split("\n")[0])
+    assert rewritten_obj["cwd"] == primary_real
+    assert rewritten_obj["blocks"][0]["text"] == tricky_text
+
+    # 3. Symlinked FUNES_HOME ancestor is refused with a warning and never writes through the symlink.
+    real_outside = tmp_path / "real_outside_fhome"
+    (real_outside / "spool" / "agy").mkdir(parents=True)
+    outside_sp = real_outside / "spool" / "agy" / "untouched.funes.jsonl"
+    outside_body = json.dumps({"format": 1, "session_id": "s", "cwd": wt_real, "turn_uuid": "t", "seq": 0, "ts": "2026-12-10T10:00:00Z", "role": "user", "blocks": [{"block_type": "text", "text": "x"}], "harness": "agy"}) + "\n"
+    outside_sp.write_text(outside_body, encoding="utf-8")
+    sym_parent = tmp_path / "sym_fhome_link"
+    os.symlink(str(real_outside), str(sym_parent))
+
+    res_sym = pwt.preserve(
+        raw_repo=str(primary),
+        raw_wt=str(wt),
+        raw_out_dir=None,
+        raw_funes_home=str(sym_parent),
+        raw_claude_dir=str(tmp_path / "no-c"),
+        raw_pi_dir=str(tmp_path / "no-p"),
+        raw_gemini_dir=str(tmp_path / "no-g"),
+    )
+    assert res_sym["rewritten_spools"] == 0
+    assert any("symlink" in w for w in res_sym["warnings"])
+    assert outside_sp.read_text(encoding="utf-8") == outside_body
+
+    # 4. Concurrent spool replacement TOCTOU: mid-flight update retries once on fresh content;
+    #    continuous concurrent replacement leaves the newer file intact and emits a warning.
+    fhome_race = tmp_path / "fhome_race"
+    (fhome_race / "spool" / "pi").mkdir(parents=True)
+    race_sp = fhome_race / "spool" / "pi" / "race.funes.jsonl"
+    turn1 = json.dumps({"format": 1, "session_id": "rs", "cwd": wt_real, "turn_uuid": "t1", "seq": 0, "ts": "2026-12-10T10:00:00Z", "role": "user", "blocks": [{"block_type": "text", "text": "v1"}], "harness": "pi"}) + "\n"
+    turn2 = turn1 + json.dumps({"format": 1, "session_id": "rs", "cwd": wt_real, "turn_uuid": "t2", "seq": 1, "ts": "2026-12-10T10:00:05Z", "role": "assistant", "blocks": [{"block_type": "text", "text": "v2-appended-mid-flight"}], "harness": "pi"}) + "\n"
+    race_sp.write_text(turn1, encoding="utf-8")
+
+    real_utime = pwt.os.utime
+    inject_calls = {"n": 0}
+
+    def racing_utime(p, *a, **kw):
+        real_utime(p, *a, **kw)
+        if inject_calls["n"] == 0:
+            inject_calls["n"] += 1
+            race_sp.write_text(turn2, encoding="utf-8")
+
+    pwt.os.utime = racing_utime
+    try:
+        w_once: List[str] = []
+        n_once = pwt._rewrite_pending_spools(fhome_race, wt_real, primary_real, w_once)
+    finally:
+        pwt.os.utime = real_utime
+
+    assert n_once == 1 and w_once == []
+    lines_after = [ln for ln in race_sp.read_text(encoding="utf-8").split("\n") if ln]
+    assert len(lines_after) == 2
+    assert all(json.loads(ln)["cwd"] == primary_real for ln in lines_after)
+    assert "v2-appended-mid-flight" in lines_after[1]
+
+    # Now simulate continuous replacement on both attempts -> newer file left untouched, warning recorded.
+    race_sp.write_text(turn1, encoding="utf-8")
+    final_newer = json.dumps({"format": 1, "session_id": "rs", "cwd": wt_real, "turn_uuid": "t9", "seq": 0, "ts": "2026-12-10T10:01:00Z", "role": "user", "blocks": [{"block_type": "text", "text": "keep-me"}], "harness": "pi"}) + "\n"
+    step_n = {"n": 0}
+
+    def always_racing_utime(p, *a, **kw):
+        real_utime(p, *a, **kw)
+        step_n["n"] += 1
+        race_sp.write_text(final_newer, encoding="utf-8")
+        real_utime(str(race_sp), (1800000000 + step_n["n"], 1800000000 + step_n["n"]))
+
+    pwt.os.utime = always_racing_utime
+    try:
+        w_twice: List[str] = []
+        n_twice = pwt._rewrite_pending_spools(fhome_race, wt_real, primary_real, w_twice)
+    finally:
+        pwt.os.utime = real_utime
+
+    assert n_twice == 0
+    assert any("changed concurrently" in w for w in w_twice)
+    assert "keep-me" in race_sp.read_text(encoding="utf-8")
+
+
+def test_sync_memory_offline_banner_repo_filter_and_store_busy_warning(tmp_path):
+    repo = tmp_path / "offline-repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/alpha.git")
+    (repo / "audit" / "decision").mkdir(parents=True)
+    (repo / "audit" / "decision" / "2026-12-20--d1.md").write_text("## 2026-12-20 — D1\n\nBody.\n", encoding="utf-8")
+    (repo / ".funes.toml").write_text('[memory]\nremote = "gs://team-bucket/alpha"\n', encoding="utf-8")
+    _git(repo, "add", "audit", ".funes.toml")
+    _git(repo, "commit", "-qm", "init")
+
+    fhome = tmp_path / "fhome"
+    (fhome / "spool" / "agy").mkdir(parents=True)
+    (fhome / "spool" / "agy" / "busy.funes.jsonl").write_text("{}\n", encoding="utf-8")
+    (fhome / "config.toml").write_text('[repo_remotes]\n"acme/alpha" = "gs://team-bucket/alpha"\n', encoding="utf-8")
+
+    mock_bin = tmp_path / "bin"
+    mock_bin.mkdir()
+    _write_exec(
+        mock_bin / "funes",
+        """#!/usr/bin/env bash
+if [ "$1" = "config" ] && [ "$2" = "--help" ]; then echo "Usage: funes config"; exit 0; fi
+if [ "$1" = "index" ] && [ "$2" = "--harness" ]; then
+  # Simulate persistent EX_TEMPFAIL=75 across all retries
+  exit 75
+fi
+if [ "$1" = "sessions" ]; then
+  if printf '%s ' "$@" | grep -q -- '--current-repo'; then
+    if [ "${MOCK_OFFLINE:-0}" = "1" ]; then
+      printf 'remote gs://team-bucket/alpha unreachable — recalling from your local memory\\n'
+      printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] agy acme/alpha 2 turns s-local-fallback\\n'
+      printf -- '---\\n1 sessions\\n'
+      exit 0
+    fi
+    # Include a foreign-repo row to prove client-side repo_id filtering on rem_rows
+    printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] secondmate-audit acme/alpha 1 turns s-a1\\n'
+    printf '[2026-12-20T10:02:00Z → 2026-12-20T10:03:00Z] agy other/beta 2 turns s-foreign\\n'
+    printf -- '---\\n2 sessions\\n'
+    exit 0
+  fi
+  if printf '%s ' "$@" | grep -q -- '--repo acme/alpha'; then
+    # Multi-remote fork row where origin() printed upstream/alpha first
+    printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] secondmate-audit acme/alpha 1 turns s-a1\\n'
+    printf '[2026-12-20T10:04:00Z → 2026-12-20T10:05:00Z] pi upstream/alpha 3 turns s-fork-pi\\n'
+    printf -- '---\\n2 sessions\\n'
+    exit 0
+  fi
+  printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] secondmate-audit acme/alpha 1 turns s-a1\\n'
+  printf '[2026-12-20T10:04:00Z → 2026-12-20T10:05:00Z] pi upstream/alpha 3 turns s-fork-pi\\n'
+  printf -- '---\\n2 sessions\\n'
+  exit 0
+fi
+exit 0
+""",
+    )
+
+    env = {
+        **os.environ,
+        "SM_FUNES_MEMORY": "1",
+        "SM_SYNC_RETRY_DELAY": "0",
+        "FUNES_HOME": str(fhome),
+        "PATH": f"{mock_bin}:/usr/bin:/bin",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+    # 1. Offline banner ("unreachable — recalling from your local memory") marks remote n/a and surfaces store_busy=1!
+    r_off = subprocess.run(
+        ["bash", str(BIN / "sync-memory.sh"), "--repo", str(repo), "--yes"],
+        env={**env, "MOCK_OFFLINE": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert r_off.returncode == 0, (r_off.stdout, r_off.stderr)
+    assert "secondmate-audit=1/n/a" in r_off.stdout
+    assert "pi=1/n/a" in r_off.stdout
+    assert "agy=0/n/a" in r_off.stdout
+    assert "store_busy=1" in r_off.stdout
+
+    # 2. Online: foreign repo row `other/beta` is NOT counted in remote_counts (`agy=0/0`), while fork `pi=1/0` IS counted locally!
+    r_on = subprocess.run(
+        ["bash", str(BIN / "sync-memory.sh"), "--repo", str(repo), "--yes"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert r_on.returncode == 0, (r_on.stdout, r_on.stderr)
+    assert "secondmate-audit=1/1" in r_on.stdout
+    assert "pi=1/0" in r_on.stdout
+    assert "agy=0/0" in r_on.stdout

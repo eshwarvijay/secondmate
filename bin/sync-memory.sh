@@ -98,10 +98,17 @@ repo_id="$(printf '%s' "$summary" | PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'imp
 echo "sync-memory: converted $files audit file(s) -> $out_dir"
 
 # 1. Index converted Secondmate audit/ artifacts.
+store_busy=0
 if [ "$files" -gt 0 ]; then
   idx_args=(index "$out_dir")
   [ "$yes_flag" -eq 1 ] && idx_args+=(--yes)
-  run_funes_index "${idx_args[@]}"
+  idx_rc=0
+  run_funes_index "${idx_args[@]}" || idx_rc=$?
+  if [ "$idx_rc" -eq 75 ]; then
+    store_busy=1
+  elif [ "$idx_rc" -ne 0 ]; then
+    exit "$idx_rc"
+  fi
 fi
 
 # 2. Index preserved linked-worktree traces (<git-common-dir>/secondmate-funes-traces/).
@@ -110,7 +117,9 @@ if [ -n "$traces_dir" ] && has_funes_jsonl "$traces_dir"; then
   [ "$yes_flag" -eq 1 ] && t_args+=(--yes)
   t_rc=0
   run_funes_index "${t_args[@]}" || t_rc=$?
-  if [ "$t_rc" -ne 0 ] && [ "$t_rc" -ne 75 ]; then
+  if [ "$t_rc" -eq 75 ]; then
+    store_busy=1
+  elif [ "$t_rc" -ne 0 ]; then
     exit "$t_rc"
   fi
 fi
@@ -124,7 +133,9 @@ if [ "$audit_only" -eq 0 ]; then
       [ "$yes_flag" -eq 1 ] && s_args+=(--yes)
       s_rc=0
       run_funes_index "${s_args[@]}" || s_rc=$?
-      if [ "$s_rc" -ne 0 ] && [ "$s_rc" -ne 75 ]; then
+      if [ "$s_rc" -eq 75 ]; then
+        store_busy=1
+      elif [ "$s_rc" -ne 0 ]; then
         exit "$s_rc"
       fi
     fi
@@ -138,7 +149,9 @@ if printf '%s' "$config_help" | grep -q "record-worktree"; then
     [ "$yes_flag" -eq 1 ] && rep_args+=(--yes)
     rep_rc=0
     run_funes_index "${rep_args[@]}" || rep_rc=$?
-    if [ "$rep_rc" -ne 0 ] && [ "$rep_rc" -ne 75 ]; then
+    if [ "$rep_rc" -eq 75 ]; then
+      store_busy=1
+    elif [ "$rep_rc" -ne 0 ]; then
       exit "$rep_rc"
     fi
   fi
@@ -151,7 +164,7 @@ if [ "$local_only" -eq 0 ]; then
   push_args=(push --current-repo)
   [ "$yes_flag" -eq 1 ] && push_args+=(--yes)
   push_out=""
-  push_out="$(cd "$repo" && funes "${push_args[@]}" </dev/null 2>&1)" || push_rc=$?
+  push_out="$(cd -- "$repo" && funes "${push_args[@]}" </dev/null 2>&1)" || push_rc=$?
   [ -n "$push_out" ] && printf '%s\n' "$push_out"
   if [ "$push_rc" -eq 2 ]; then
     secret_held=1
@@ -168,6 +181,7 @@ SM_RCPT_REPO="$repo" \
 SM_RCPT_REPO_ID="$repo_id" \
 SM_RCPT_LOCAL_ONLY="$local_only" \
 SM_RCPT_SECRET_HELD="$secret_held" \
+SM_RCPT_STORE_BUSY="$store_busy" \
 SM_RCPT_FUNES_HOME="$fhome" \
 SM_RCPT_SCRIPT_DIR="$script_dir" \
 PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'PYEOF'
@@ -183,6 +197,7 @@ repo_dir = os.environ["SM_RCPT_REPO"]
 repo_id = os.environ["SM_RCPT_REPO_ID"]
 local_only = os.environ["SM_RCPT_LOCAL_ONLY"] == "1"
 secret_held = int(os.environ["SM_RCPT_SECRET_HELD"] or "0")
+store_busy = int(os.environ["SM_RCPT_STORE_BUSY"] or "0")
 fhome = pathlib.Path(os.environ["SM_RCPT_FUNES_HOME"])
 script_dir = pathlib.Path(os.environ["SM_RCPT_SCRIPT_DIR"])
 
@@ -252,6 +267,12 @@ def count_undrained_spools() -> int:
     return total
 
 
+OFFLINE_BANNERS = (
+    "unreachable — recalling from your local memory",
+    "unreachable — showing your local memory instead",
+)
+
+
 def query_sessions(extra_args, cwd=None):
     """Return (available: bool, rows: list of (harness, origin_or_empty, sid))."""
     rows = []
@@ -269,11 +290,14 @@ def query_sessions(extra_args, cwd=None):
         if not text.strip():
             # Stubbed funes in unit tests produces empty stdout -> gracefully mark unavailable.
             return False, []
-        first_line = text.splitlines()[0] if text.splitlines() else ""
-        if "unreachable — showing your local memory instead" in first_line and "--current-repo" in extra_args:
+        lines = [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
+        head_lines = [ln for ln in lines if ln.strip()][:5]
+        if "--current-repo" in extra_args and any(
+            banner in ln for ln in head_lines for banner in OFFLINE_BANNERS
+        ):
             return False, []
         next_offset = None
-        for line in text.splitlines():
+        for line in lines:
             m = ROW_RE.match(line)
             if m:
                 h = norm_harness(m.group(2))
@@ -307,23 +331,34 @@ remote_label = resolve_remote_label()
 undrained_spool = count_undrained_spools()
 unembedded = query_unembedded()
 
-local_ok, all_local_rows = query_sessions(["--memory", "local"])
+local_all_ok, all_local_rows = query_sessions(["--memory", "local"])
 unattributed_cwd = 0
-local_counts = {h: 0 for h in HARNESS_ORDER}
-if local_ok:
-    for h, origin, _sid in all_local_rows:
+if local_all_ok:
+    for _h, origin, _sid in all_local_rows:
         if "/" not in origin:
             unattributed_cwd += 1
-        if repo_id == "local" or any(tok.lower() == repo_id.lower() for tok in origin.split()):
+
+local_counts = {h: 0 for h in HARNESS_ORDER}
+if repo_id != "local":
+    local_ok, repo_local_rows = query_sessions(["--memory", "local", "--repo", repo_id])
+    if local_ok:
+        for h, origin, _sid in repo_local_rows:
+            if "/" in origin:
+                local_counts[h] = local_counts.get(h, 0) + 1
+else:
+    local_ok = local_all_ok
+    if local_ok:
+        for h, _origin, _sid in all_local_rows:
             local_counts[h] = local_counts.get(h, 0) + 1
 
 remote_ok = False
 remote_counts = {h: 0 for h in HARNESS_ORDER}
 if not local_only and repo_id != "local":
-    remote_ok, rem_rows = query_sessions(["--current-repo"], cwd=repo_dir)
+    remote_ok, rem_rows = query_sessions(["--current-repo", "--repo", repo_id], cwd=repo_dir)
     if remote_ok:
-        for h, _origin, _sid in rem_rows:
-            remote_counts[h] = remote_counts.get(h, 0) + 1
+        for h, origin, _sid in rem_rows:
+            if any(tok.lower() == repo_id.lower() for tok in origin.split()):
+                remote_counts[h] = remote_counts.get(h, 0) + 1
 
 print(f"--- Sync & Attribution Receipt ({repo_id} -> {remote_label}) ---")
 parts = []
@@ -334,6 +369,8 @@ for h in HARNESS_ORDER + sorted(k for k in set(local_counts) | set(remote_counts
 print("  sessions (local/remote): " + "  ".join(parts))
 
 warnings = []
+if store_busy > 0:
+    warnings.append("store_busy=1")
 if undrained_spool > 0:
     warnings.append(f"undrained_spool={undrained_spool}")
 if unembedded > 0:
