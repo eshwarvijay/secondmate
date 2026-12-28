@@ -1,0 +1,695 @@
+"""Tests for Gap 3 Phase 1: worktree trace preservation, URL spoofing defenses, early fail-closed
+SM_FUNES_MEMORY validation, close-out teardown ordering & non-wedging warnings, multi-harness
+sync-memory.sh + Sync & Attribution Receipt, and doctor.sh agent/workspace diagnostics.
+"""
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from typing import Dict, List, Optional
+
+import pytest
+from conftest import ROOT
+
+sys.dont_write_bytecode = True
+
+BIN = ROOT / "bin"
+REAL_GIT = shutil.which("git") or "/usr/bin/git"
+FUNES_BIN = shutil.which("funes") or (
+    str(pathlib.Path.home() / ".local" / "bin" / "funes")
+    if (pathlib.Path.home() / ".local" / "bin" / "funes").is_file()
+    else None
+)
+
+
+def _load_bin_module(filename: str, mod_name: str):
+    path = BIN / filename
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _write_exec(path: pathlib.Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _git(repo: pathlib.Path, *args: str) -> str:
+    p = subprocess.run(
+        [REAL_GIT, "-C", str(repo), "-c", "user.name=Dev", "-c", "user.email=dev@example.com", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return p.stdout.strip()
+
+
+def _setup_primary_and_worktree(tmp_path: pathlib.Path, name: str = "task1"):
+    origin = tmp_path / "origin.git"
+    subprocess.run([REAL_GIT, "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    primary = tmp_path / "primary"
+    subprocess.run([REAL_GIT, "clone", "-q", str(origin), str(primary)], check=True)
+    _git(primary, "checkout", "-q", "-b", "main")
+    (primary / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git(primary, "add", "app.py")
+    _git(primary, "commit", "-qm", "initial")
+    _git(primary, "push", "-q", "origin", "main")
+
+    branch = f"sm/{name}"
+    _git(primary, "checkout", "-q", "-b", branch)
+    (primary / f"{name}.txt").write_text("feature\n", encoding="utf-8")
+    _git(primary, "add", f"{name}.txt")
+    _git(primary, "commit", "-qm", f"add {name}")
+    _git(primary, "checkout", "-q", "main")
+    _git(primary, "merge", "-q", "--ff-only", branch)
+    _git(primary, "push", "-q", "origin", "main")
+
+    wt = tmp_path / f"wt-{name}"
+    _git(primary, "worktree", "add", "-q", str(wt), branch)
+    return origin, primary, wt, branch
+
+
+def test_remote_url_normalization_rejects_query_fragment_userinfo_and_traversal(tmp_path):
+    audit_mod = _load_bin_module("audit-to-funes.py", "sm_audit_mod")
+    norm = audit_mod._normalize_remote_identity
+
+    valid = {
+        "git@github.com:acme/widget.git": "acme/widget",
+        "https://github.com/acme/widget.git/": "acme/widget",
+        "ssh://git@github.com:22/acme/widget-1.0.git": "acme/widget-1.0",
+        "https://oauth2:tok_abc@gitlab.com/group/sub/repo.git": "sub/repo",
+        "https://huggingface.co/datasets/acme/kb": "acme/kb",
+    }
+    for url, expected in valid.items():
+        assert norm(url) == expected, url
+
+    adversarial = [
+        "https://attacker.example/x#/acme/trusted.git",
+        "https://attacker.example/x?next=/acme/trusted.git",
+        "git@attacker.example:x#/acme/trusted.git",
+        "git@attacker.example:x?q=/acme/trusted.git",
+        "https://user@evil.example@github.com/acme/trusted.git",
+        "https://@github.com/acme/trusted.git",
+        "git@evil@github.com:acme/trusted.git",
+        "@github.com:acme/trusted.git",
+        "https://github.com/evil/../acme/trusted.git",
+        "https://github.com/./trusted.git",
+        "https://github.com/acme/..",
+        "https://github.com/acme/.",
+        "https://github.com/foo@bar/trusted.git",
+        "file:///tmp/acme/trusted.git",
+        "https:///acme/trusted.git",
+        "https://github.com/acme/trusted\nspoof/repo",
+        "https://github.com/acme/trusted\x00/repo",
+        "https://github.com/acme/trusted repo",
+        "https://github.com/acme/trusted\\repo",
+        "local/path:acme/trusted",
+    ]
+    for bad in adversarial:
+        assert norm(bad) is None, f"audit-to-funes accepted spoofed URL: {bad!r}"
+
+    # Verify init-repo-funes.sh enforces identical rejection on git origin URLs.
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+    fhome = tmp_path / "fhome"
+    fhome.mkdir()
+    subprocess.run(
+        ["bash", str(BIN / "init-repo-funes.sh"), "--repo", str(repo), "--remote", "gs://team-bucket/demo"],
+        env={**os.environ, "FUNES_HOME": str(fhome), "PYTHONDONTWRITEBYTECODE": "1"},
+        check=True,
+        capture_output=True,
+    )
+    for bad in adversarial[:12]:
+        if "\x00" in bad:
+            continue
+        _git(repo, "remote", "set-url", "origin", bad)
+        chk = subprocess.run(
+            ["bash", str(BIN / "init-repo-funes.sh"), "--repo", str(repo), "--check"],
+            env={**os.environ, "FUNES_HOME": str(fhome), "PYTHONDONTWRITEBYTECODE": "1"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert chk.stdout.strip() == "NO_ORIGIN:gs://team-bucket/demo", (bad, chk.stdout)
+
+
+@pytest.mark.parametrize("bad_mode", ["yes", "true", "2", " 1", "enabled"])
+def test_invalid_sm_funes_memory_exits_2_before_any_git_call(tmp_path, bad_mode):
+    poison_bin = tmp_path / "poison_bin"
+    poison_bin.mkdir()
+    git_marker = tmp_path / "git_was_called"
+    _write_exec(poison_bin / "git", f"#!/bin/sh\necho \"$@\" >> '{git_marker}'\nexit 99\n")
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{poison_bin}:/usr/bin:/bin",
+        "SM_FUNES_MEMORY": bad_mode,
+        "SM_TEAM_MODE": "0",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+    cmds = [
+        ["bash", str(BIN / "close-out.sh"), "--repo", str(tmp_path), "--task-id", "t1", "--owner", "o", "--token", "x"],
+        [sys.executable, "-B", str(BIN / "close-out-evidence.py"), "--repo", str(tmp_path), "--task-id", "t1", "--owner", "o", "--token", "x", "--backend", "git"],
+        ["bash", str(BIN / "mark-maker.sh"), "--cwd", str(tmp_path)],
+        [sys.executable, "-B", str(BIN / "preserve-worktree-traces.py"), "--repo", str(tmp_path), "--worktree", str(tmp_path)],
+    ]
+    for argv in cmds:
+        p = subprocess.run(argv, env=base_env, capture_output=True, text=True)
+        assert p.returncode == 2, (argv, p.returncode, p.stdout, p.stderr)
+        assert "SM_FUNES_MEMORY" in p.stderr, (argv, p.stderr)
+        assert not git_marker.exists(), f"{argv[1]} invoked git before validating SM_FUNES_MEMORY!"
+
+    # Also verify preserve-worktree-traces.py exits 0 with zero git calls when SM_FUNES_MEMORY is unset or 0.
+    for off_val in ("", "0"):
+        env_off = {**base_env, "SM_FUNES_MEMORY": off_val}
+        p_off = subprocess.run(
+            [sys.executable, "-B", str(BIN / "preserve-worktree-traces.py"), "--repo", str(tmp_path), "--worktree", str(tmp_path)],
+            env=env_off,
+            capture_output=True,
+            text=True,
+        )
+        assert p_off.returncode == 0 and not git_marker.exists()
+
+
+def test_preserve_worktree_traces_all_harnesses_spool_mtime_and_funes_check(tmp_path):
+    _, primary, wt, _ = _setup_primary_and_worktree(tmp_path, "feat")
+    wt_sib = tmp_path / "wt-feat-2"
+    _git(primary, "worktree", "add", "-q", "-b", "sm/feat-2", str(wt_sib), "main")
+
+    primary_real = os.path.realpath(str(primary))
+    wt_real = os.path.realpath(str(wt))
+    wt_sib_real = os.path.realpath(str(wt_sib))
+
+    # Symlink escape inside worktree: transcript claiming cwd=<wt>/escape_link must NOT be attributed to primary!
+    outside_repo = tmp_path / "outside-secret-repo"
+    outside_repo.mkdir()
+    os.symlink(str(outside_repo), str(wt / "escape_link"))
+
+    # 1. Claude transcripts (main + subagent + journal.jsonl + sibling + escape)
+    cdir = tmp_path / "claude"
+    munged = re.sub(r"[^A-Za-z0-9]", "-", wt_real)
+    pdir_c = cdir / "projects" / munged
+    (pdir_c / "c-main" / "subagents").mkdir(parents=True)
+    (pdir_c / "c-main.jsonl").write_text(
+        json.dumps({"type": "user", "cwd": f"{wt_real}/deleted/subdir", "uuid": "cu1", "timestamp": "2026-12-10T08:00:00Z", "message": {"role": "user", "content": "implement feature"}}) + "\n"
+        + json.dumps({"type": "assistant", "cwd": f"{wt_real}/deleted/subdir", "uuid": "cu2", "parentUuid": "cu1", "timestamp": "2026-12-10T08:00:02Z", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "checking"}, {"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "pytest"}}]}}) + "\n"
+        + json.dumps({"type": "user", "cwd": f"{wt_real}/deleted/subdir", "uuid": "cu3", "parentUuid": "cu2", "timestamp": "2026-12-10T08:00:04Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "all green"}]}}) + "\n",
+        encoding="utf-8",
+    )
+    (pdir_c / "c-main" / "subagents" / "agent-sub1.jsonl").write_text(
+        json.dumps({"type": "user", "cwd": wt_real, "uuid": "su1", "timestamp": "2026-12-10T08:01:00Z", "message": {"role": "user", "content": "subagent check"}}) + "\n",
+        encoding="utf-8",
+    )
+    (pdir_c / "c-main" / "subagents" / "journal.jsonl").write_text(
+        json.dumps({"cwd": wt_real, "note": "ignored journal"}) + "\n",
+        encoding="utf-8",
+    )
+    (pdir_c / "c-escaped.jsonl").write_text(
+        json.dumps({"type": "user", "cwd": str(wt / "escape_link"), "uuid": "eu1", "timestamp": "2026-12-10T08:02:00Z", "message": {"role": "user", "content": "escaped"}}) + "\n",
+        encoding="utf-8",
+    )
+    munged_sib = re.sub(r"[^A-Za-z0-9]", "-", wt_sib_real)
+    (cdir / "projects" / munged_sib).mkdir(parents=True)
+    (cdir / "projects" / munged_sib / "c-sibling.jsonl").write_text(
+        json.dumps({"type": "user", "cwd": wt_sib_real, "uuid": "sib1", "timestamp": "2026-12-10T08:03:00Z", "message": {"role": "user", "content": "sibling"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 2. Pi transcript
+    pdir = tmp_path / "pi"
+    (pdir / "agent" / "sessions" / "--wt-feat--").mkdir(parents=True)
+    (pdir / "agent" / "sessions" / "--wt-feat--" / "2026-12-10_pi1.jsonl").write_text(
+        json.dumps({"type": "session", "id": "header-id", "cwd": wt_real}) + "\n"
+        + json.dumps({"type": "message", "id": "pm1", "timestamp": 1796889600000, "message": {"role": "user", "content": [{"type": "text", "text": "review diff"}]}}) + "\n"
+        + json.dumps({"type": "message", "id": "pm2", "parentId": "pm1", "timestamp": "2026-12-10T08:05:00+05:30", "message": {"role": "assistant", "content": [{"type": "text", "text": "looks clean"}]}}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 3. Agy transcript (+ adversarial sid names in cwds/)
+    gdir = tmp_path / "gemini"
+    cwds = gdir / "antigravity-cli" / "plugin_data" / "funes" / "cwds"
+    cwds.mkdir(parents=True)
+    (cwds / "agy-good-1").write_text(f"{wt_real}/src\n", encoding="utf-8")
+    (cwds / "bad:colon").write_text(f"{wt_real}\n", encoding="utf-8")
+    os.symlink("/etc/hosts", str(cwds / "symlink-sid"))
+    alog = gdir / "antigravity-ide" / "brain" / "agy-good-1" / ".system_generated" / "logs"
+    alog.mkdir(parents=True)
+    (alog / "transcript_full.jsonl").write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-10T08:10:00Z", "content": "<USER_REQUEST>\nbuild widget\n</USER_REQUEST>"}) + "\n"
+        + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-10T08:10:02Z", "content": "working", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "make test"}}]}) + "\n"
+        + json.dumps({"step_index": 2, "type": "GENERIC", "created_at": "2026-12-10T08:10:05Z", "content": "PASS"}) + "\n"
+        + json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-10T08:10:06Z", "content": "retried step index"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 4. Pending spool files (matching wt, sibling wt, and symlinked spool file)
+    fhome = tmp_path / "fhome"
+    for h in ("claude", "pi", "agy"):
+        (fhome / "spool" / h).mkdir(parents=True)
+    sp_match = fhome / "spool" / "agy" / "pending-wt.funes.jsonl"
+    sp_match.write_text(
+        json.dumps({"format": 1, "session_id": "sp-wt", "cwd": wt_real, "turn_uuid": "t1", "seq": 0, "ts": "2026-12-10T08:12:00Z", "role": "user", "blocks": [{"block_type": "text", "text": "in wt"}], "harness": "agy"}) + "\n",
+        encoding="utf-8",
+    )
+    orig_mtime = 1712345678
+    os.utime(str(sp_match), (orig_mtime, orig_mtime))
+
+    sp_sib = fhome / "spool" / "pi" / "pending-sib.funes.jsonl"
+    sib_body = json.dumps({"format": 1, "session_id": "sp-sib", "cwd": wt_sib_real, "turn_uuid": "t1", "seq": 0, "ts": "2026-12-10T08:12:00Z", "role": "user", "blocks": [{"block_type": "text", "text": "in sib"}], "harness": "pi"}) + "\n"
+    sp_sib.write_text(sib_body, encoding="utf-8")
+
+    outside_spool_target = tmp_path / "outside-spool.funes.jsonl"
+    outside_spool_body = json.dumps({"format": 1, "session_id": "sp-sym", "cwd": wt_real, "turn_uuid": "t1", "seq": 0, "ts": "2026-12-10T08:12:00Z", "role": "user", "blocks": [{"block_type": "text", "text": "sym"}], "harness": "claude"}) + "\n"
+    outside_spool_target.write_text(outside_spool_body, encoding="utf-8")
+    os.symlink(str(outside_spool_target), str(fhome / "spool" / "claude" / "sym.funes.jsonl"))
+
+    # Remove escape_link before running or keep it: keeping it proves live symlink escape inside wt is rejected!
+    t0 = time.monotonic()
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(BIN / "preserve-worktree-traces.py"),
+            "--repo",
+            str(primary),
+            "--worktree",
+            str(wt),
+            "--funes-home",
+            str(fhome),
+            "--claude-dir",
+            str(cdir),
+            "--pi-dir",
+            str(pdir),
+            "--gemini-dir",
+            str(gdir),
+            "--json",
+        ],
+        env={**os.environ, "SM_FUNES_MEMORY": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+    )
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    # Subprocess startup + preservation stays well within budget.
+    assert elapsed_ms < 500, f"unexpectedly slow: {elapsed_ms:.1f}ms"
+
+    summary = json.loads(r.stdout)
+    assert summary["preserved_files"] == 4
+    assert summary["by_harness"] == {"claude": 2, "pi": 1, "agy": 1}
+    assert summary["rewritten_spools"] == 1
+    assert any("non-regular spool entry" in w for w in summary["warnings"])
+
+    out_dir = pathlib.Path(summary["out_dir"])
+    assert out_dir.name == "secondmate-funes-traces"
+    assert stat.S_IMODE(out_dir.stat().st_mode) == 0o700
+    # Zero non-.funes.jsonl files or temp leftovers in out_dir or spools.
+    for d in (out_dir, fhome / "spool" / "claude", fhome / "spool" / "pi", fhome / "spool" / "agy"):
+        for ent in d.iterdir():
+            if not ent.is_symlink():
+                assert ent.name.endswith(".funes.jsonl"), f"stray file in {d}: {ent.name}"
+
+    names = sorted(p.name for p in out_dir.glob("*.funes.jsonl"))
+    assert names == [
+        "agy-agy-good-1.funes.jsonl",
+        "claude-agent-sub1.funes.jsonl",
+        "claude-c-main.funes.jsonl",
+        "pi-2026-12-10_pi1.funes.jsonl",
+    ]
+    for f in out_dir.glob("*.funes.jsonl"):
+        assert stat.S_IMODE(f.stat().st_mode) == 0o600
+        for line in f.read_text(encoding="utf-8").splitlines():
+            turn = json.loads(line)
+            assert turn["cwd"] == primary_real
+            assert turn["ts"].endswith("Z")
+
+    # Verify Claude tool_result resolved tool_name="Bash" and Agy duplicate step_index got -2 suffix.
+    claude_turns = [json.loads(l) for l in (out_dir / "claude-c-main.funes.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert claude_turns[2]["role"] == "tool" and claude_turns[2]["blocks"][0]["tool_name"] == "Bash"
+    agy_turns = [json.loads(l) for l in (out_dir / "agy-agy-good-1.funes.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [t["turn_uuid"] for t in agy_turns] == ["agy-good-1-0", "agy-good-1-1", "agy-good-1-2", "agy-good-1-2-2"]
+    assert agy_turns[2]["blocks"][0]["tool_name"] == "run_command"
+
+    # Verify spool rewrite preserved exact mtime, left sibling spool untouched, and never followed symlink!
+    assert json.loads(sp_match.read_text(encoding="utf-8").splitlines()[0])["cwd"] == primary_real
+    assert int(sp_match.stat().st_mtime) == orig_mtime
+    assert sp_sib.read_text(encoding="utf-8") == sib_body
+    assert outside_spool_target.read_text(encoding="utf-8") == outside_spool_body
+
+    # Validate generated turns against real `funes index --check` if available.
+    if FUNES_BIN:
+        chk = subprocess.run([FUNES_BIN, "index", "--check", str(out_dir)], capture_output=True, text=True)
+        assert chk.returncode == 0, (chk.stdout, chk.stderr)
+        assert "rejected" not in chk.stderr.lower()
+
+
+def test_preserve_refuses_primary_unrelated_repo_and_symlink_paths(tmp_path):
+    _, primary, wt, _ = _setup_primary_and_worktree(tmp_path, "sec")
+    other_repo = tmp_path / "other"
+    other_repo.mkdir()
+    _git(other_repo, "init", "-q", "-b", "main")
+    (other_repo / "f").write_text("1\n", encoding="utf-8")
+    _git(other_repo, "add", "f")
+    _git(other_repo, "commit", "-qm", "init")
+    other_wt = tmp_path / "other-wt"
+    _git(other_repo, "worktree", "add", "-q", "-b", "feat/o", str(other_wt), "main")
+
+    wt_link = tmp_path / "wt-symlink"
+    os.symlink(str(wt), str(wt_link))
+    out_target = tmp_path / "outside-out"
+    out_target.mkdir()
+    out_link = tmp_path / "out-symlink"
+    os.symlink(str(out_target), str(out_link))
+
+    env = {**os.environ, "SM_FUNES_MEMORY": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    for bad_args in [
+        ["--repo", str(primary), "--worktree", str(primary)],
+        ["--repo", str(wt), "--worktree", str(wt)],
+        ["--repo", str(primary), "--worktree", str(other_wt)],
+        ["--repo", str(primary), "--worktree", str(wt_link)],
+        ["--repo", str(primary), "--worktree", str(wt), "--out-dir", str(out_link)],
+    ]:
+        p = subprocess.run(
+            [sys.executable, "-B", str(BIN / "preserve-worktree-traces.py"), *bad_args],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert p.returncode == 1, (bad_args, p.returncode, p.stdout, p.stderr)
+    assert list(out_target.iterdir()) == []
+
+
+@pytest.mark.parametrize("team_mode", ["0", "1"])
+def test_close_out_preserves_only_after_preconditions_and_warns_without_wedging(tmp_path, team_mode):
+    _, primary, wt, branch = _setup_primary_and_worktree(tmp_path, "co1")
+    wt_real = os.path.realpath(str(wt))
+    primary_real = os.path.realpath(str(primary))
+
+    mock_bin = tmp_path / "mockbin"
+    mock_bin.mkdir()
+    _write_exec(mock_bin / "herdr", '#!/bin/sh\necho \'{"id":"m","result":{"workspaces":[],"panes":[]}}\'\n')
+
+    fhome = tmp_path / "fhome"
+    (fhome / "spool" / "agy").mkdir(parents=True)
+    sp = fhome / "spool" / "agy" / "s1.funes.jsonl"
+    sp.write_text(
+        json.dumps({"format": 1, "session_id": "s1", "cwd": wt_real, "turn_uuid": "t1", "seq": 0, "ts": "2026-12-10T09:00:00Z", "role": "user", "blocks": [{"block_type": "text", "text": "msg"}], "harness": "agy"}) + "\n",
+        encoding="utf-8",
+    )
+
+    ledger_path = tmp_path / "claims.jsonl"
+    base_env = {
+        **os.environ,
+        "PATH": f"{mock_bin}:{os.environ['PATH']}",
+        "HOME": str(tmp_path / "empty_home"),
+        "FUNES_HOME": str(fhome),
+        "SM_CLAIM_LEDGER": str(ledger_path),
+        "SM_TEAM_MODE": team_mode,
+        "SM_FUNES_MEMORY": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    (tmp_path / "empty_home").mkdir()
+
+    claim_out = subprocess.run(
+        [sys.executable, "-B", str(BIN / "claim-ledger.py"), "claim", "--task-id", "co1", "--owner", "o"],
+        cwd=primary,
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    tok = re.search(r"token=(\w+)", claim_out).group(1)
+
+    extra = ["--backend", "git"] if team_mode == "1" else []
+
+    # 1. Dirty worktree -> Phase 1 refuses BEFORE running preserve-worktree-traces.py (spool stays wt_real!).
+    (wt / "dirty.tmp").write_text("wip\n", encoding="utf-8")
+    p_dirty = subprocess.run(
+        ["bash", str(BIN / "close-out.sh"), "--repo", str(primary), "--task-id", "co1", "--owner", "o", "--token", tok, "--base", "origin/main", *extra],
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert p_dirty.returncode == 1
+    assert json.loads(sp.read_text(encoding="utf-8").splitlines()[0])["cwd"] == wt_real
+    (wt / "dirty.tmp").unlink()
+
+    # 2. Clean & merged -> preserves spool cwd -> primary_real BEFORE removing wt!
+    p_ok = subprocess.run(
+        ["bash", str(BIN / "close-out.sh"), "--repo", str(primary), "--task-id", "co1", "--owner", "o", "--token", tok, "--base", "origin/main", *extra],
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert p_ok.returncode == 0, (p_ok.stdout, p_ok.stderr)
+    assert not wt.exists()
+    assert json.loads(sp.read_text(encoding="utf-8").splitlines()[0])["cwd"] == primary_real
+
+    # 3. Transient preservation error warns on stderr and NEVER blocks teardown or exits 3/4!
+    _, primary2, wt2, _ = _setup_primary_and_worktree(tmp_path / "sub2", "co2")
+    common2 = pathlib.Path(_git(primary2, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    bad_traces = common2 / "secondmate-funes-traces"
+    bad_traces.mkdir(parents=True)
+    # Plant a foreign non-.funes.jsonl file AND a Claude transcript so preserve-worktree-traces.py exits 1.
+    (bad_traces / "poison.jsonl").write_text("{}\n", encoding="utf-8")
+    wt2_real = os.path.realpath(str(wt2))
+    cdir2 = tmp_path / "empty_home" / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", wt2_real)
+    cdir2.mkdir(parents=True)
+    (cdir2 / "s2.jsonl").write_text(
+        json.dumps({"type": "user", "cwd": wt2_real, "uuid": "u1", "timestamp": "2026-12-10T09:05:00Z", "message": {"role": "user", "content": "hi"}}) + "\n",
+        encoding="utf-8",
+    )
+    claim2 = subprocess.run(
+        [sys.executable, "-B", str(BIN / "claim-ledger.py"), "claim", "--task-id", "co2", "--owner", "o"],
+        cwd=primary2,
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    tok2 = re.search(r"token=(\w+)", claim2).group(1)
+
+    p_warn = subprocess.run(
+        ["bash", str(BIN / "close-out.sh"), "--repo", str(primary2), "--task-id", "co2", "--owner", "o", "--token", tok2, "--base", "origin/main", *extra],
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert p_warn.returncode == 0, (p_warn.stdout, p_warn.stderr)
+    assert "WARNING: preserve-worktree-traces failed" in p_warn.stderr
+    assert not wt2.exists()
+
+
+def test_sync_memory_clean_tree_spools_retry_audit_only_receipt_and_secret_held(tmp_path):
+    repo = tmp_path / "target-repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/service-x.git")
+    (repo / "audit" / "decision").mkdir(parents=True)
+    (repo / "audit" / "decision" / "2026-12-15--arch.md").write_text(
+        "## 2026-12-15 — Architecture choice\n\nBody.\n",
+        encoding="utf-8",
+    )
+    # Intentionally NO .gitignore in target-repo! sync-memory.sh must leave working tree 100% clean.
+    _git(repo, "add", "audit")
+    _git(repo, "commit", "-qm", "seed audit")
+
+    common_dir = pathlib.Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    traces_dir = common_dir / "secondmate-funes-traces"
+    traces_dir.mkdir(parents=True)
+    (traces_dir / "agy-wt1.funes.jsonl").write_text(
+        json.dumps({"format": 1, "session_id": "wt1", "cwd": str(repo.resolve()), "turn_uuid": "t1", "seq": 0, "ts": "2026-12-15T10:00:00Z", "role": "user", "blocks": [{"block_type": "text", "text": "wt trace"}], "harness": "agy"}) + "\n",
+        encoding="utf-8",
+    )
+
+    fhome = tmp_path / "fhome"
+    (fhome / "spool" / "claude").mkdir(parents=True)
+    (fhome / "spool" / "agy").mkdir(parents=True)
+    (fhome / "spool" / "claude" / "c1.funes.jsonl").write_text("{}\n", encoding="utf-8")
+    (fhome / "spool" / "agy" / "a1.funes.jsonl").write_text("{}\n", encoding="utf-8")
+    (fhome / "config.toml").write_text('[repo_remotes]\n"acme/service-x" = "gs://team-bucket/service-x"\n', encoding="utf-8")
+    (repo / ".funes.toml").write_text('[memory]\nremote = "gs://team-bucket/service-x"\n', encoding="utf-8")
+    _git(repo, "add", ".funes.toml")
+    _git(repo, "commit", "-qm", "add funes toml")
+
+    log_file = tmp_path / "funes.calls"
+    busy_counter = tmp_path / "busy.count"
+    mock_bin = tmp_path / "bin"
+    mock_bin.mkdir()
+    _write_exec(
+        mock_bin / "funes",
+        f"""#!/usr/bin/env bash
+if [ "$1" = "config" ] && [ "$2" = "--help" ]; then
+  echo "Usage: funes config <COMMAND>"
+  exit 0
+fi
+echo "$*" >> "{log_file}"
+if [ "$1" = "index" ] && [ "$2" = "--harness" ] && [ "$3" = "claude" ]; then
+  n=0
+  [ -f "{busy_counter}" ] && n=$(cat "{busy_counter}")
+  n=$((n + 1))
+  echo "$n" > "{busy_counter}"
+  if [ "$n" -le 2 ]; then
+    exit 75
+  fi
+  rm -f "{fhome}/spool/claude/c1.funes.jsonl"
+  exit 0
+fi
+if [ "$1" = "status" ]; then
+  printf 'memory: local\\nchunks: 10\\n4 chunks awaiting embedding\\n'
+  exit 0
+fi
+if [ "$1" = "sessions" ]; then
+  if printf '%s ' "$@" | grep -q -- '--memory local'; then
+    printf '[2026-12-15T10:00:00Z → 2026-12-15T10:01:00Z] secondmate-audit acme/service-x 1 turns aud-1\\n'
+    printf '[2026-12-15T10:02:00Z → 2026-12-15T10:03:00Z] claude_code acme/service-x 3 turns cl-1\\n'
+    printf '[2026-12-15T10:04:00Z → 2026-12-15T10:05:00Z] agy acme/service-x 2 turns agy-1\\n'
+    printf '[2026-12-15T10:06:00Z → 2026-12-15T10:07:00Z] agy -Users-dev-parent 2 turns agy-unattr-1\\n'
+    printf '[2026-12-15T10:08:00Z → 2026-12-15T10:09:00Z] agy  1 turns agy-null-cwd\\n'
+    printf -- '---\\n5 sessions\\n'
+    exit 0
+  fi
+  if printf '%s ' "$@" | grep -q -- '--current-repo'; then
+    printf '[2026-12-15T10:00:00Z → 2026-12-15T10:01:00Z] secondmate-audit acme/service-x 1 turns aud-1\\n'
+    printf '[2026-12-15T10:02:00Z → 2026-12-15T10:03:00Z] claude acme/service-x 3 turns cl-1\\n'
+    printf -- '---\\n2 sessions\\n'
+    exit 0
+  fi
+fi
+if [ "$1" = "push" ]; then
+  if [ "${{MOCK_PUSH_HELD:-0}}" = "1" ]; then
+    echo "gs://team-bucket/service-x: nothing published — held back 2 row(s) with secrets (AWS×2)"
+    exit 2
+  fi
+  echo "gs://team-bucket/service-x: pushed 3 chunks"
+  exit 0
+fi
+exit 0
+""",
+    )
+
+    env = {
+        **os.environ,
+        "SM_FUNES_MEMORY": "1",
+        "SM_SYNC_RETRY_DELAY": "0",
+        "FUNES_HOME": str(fhome),
+        "PATH": f"{mock_bin}:/usr/bin:/bin",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+    # 1. Full sync: retries EX_TEMPFAIL=75 twice on claude spool, indexes audit + traces + spools, keeps git tree clean, prints receipt!
+    r = subprocess.run(["bash", str(BIN / "sync-memory.sh"), "--repo", str(repo), "--yes"], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert _git(repo, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert not (repo / ".secondmate").exists()
+
+    calls = log_file.read_text(encoding="utf-8").splitlines()
+    assert sum(1 for c in calls if c == "index --harness claude --yes") == 3
+    assert any(c.startswith("index ") and "secondmate-funes-audit --yes" in c for c in calls)
+    assert any(c.startswith("index ") and "secondmate-funes-traces --yes" in c for c in calls)
+    assert "index --harness agy --yes" in calls
+    assert "push --current-repo --yes" in calls
+
+    assert "Sync & Attribution Receipt (acme/service-x -> gs://team-bucket/service-x)" in r.stdout
+    assert "secondmate-audit=1/1" in r.stdout
+    assert "claude=1/1" in r.stdout
+    assert "pi=0/0" in r.stdout
+    assert "agy=1/0" in r.stdout
+    # a1.funes.jsonl remained in spool/agy -> undrained_spool=1; status reported 4 unembedded; 2 local agy rows lacked repo!
+    assert "undrained_spool=1" in r.stdout
+    assert "unembedded=4" in r.stdout
+    assert "unattributed_cwd=2" in r.stdout
+
+    # 2. --audit-only skips draining harness spools.
+    log_file.unlink()
+    r_ao = subprocess.run(["bash", str(BIN / "sync-memory.sh"), "--repo", str(repo), "--audit-only", "--local-only", "--yes"], env=env, capture_output=True, text=True)
+    assert r_ao.returncode == 0, (r_ao.stdout, r_ao.stderr)
+    ao_calls = log_file.read_text(encoding="utf-8").splitlines()
+    assert not any("--harness" in c for c in ao_calls), ao_calls
+
+    # 3. Secret held (push exits 2): prints receipt with secret_held=1 warning AND exits 2.
+    r_sec = subprocess.run(
+        ["bash", str(BIN / "sync-memory.sh"), "--repo", str(repo), "--yes"],
+        env={**env, "MOCK_PUSH_HELD": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert r_sec.returncode == 2, (r_sec.stdout, r_sec.stderr)
+    assert "secret_held=1" in r_sec.stdout
+
+
+def test_doctor_agent_integrations_and_multi_repo_parent_warning(tmp_path):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for tool in ("git", "gh", "pi", "claude", "agy", "herdr", "trufflehog"):
+        _write_exec(fake_bin / tool, f"#!/bin/sh\nif [ \"{tool}\" = \"git\" ]; then exec '{REAL_GIT}' \"$@\"; fi\nexit 0\n")
+    _write_exec(fake_bin / "funes", '#!/bin/sh\nif [ "$1" = "config" ] && [ "$2" = "--help" ]; then exit 0; fi\nexit 0\n')
+
+    fhome = tmp_path / "fhome"
+    (fhome / "agents" / "claude").mkdir(parents=True)
+    (fhome / "agents" / "claude" / "manifest.json").write_text('{"id":"claude"}\n', encoding="utf-8")
+    (fhome / "spool" / "claude").mkdir(parents=True)
+    # Symlinked manifest for pi must NOT count as OK!
+    (fhome / "agents" / "pi").mkdir(parents=True)
+    outside_manifest = tmp_path / "outside-manifest.json"
+    outside_manifest.write_text('{"id":"pi"}\n', encoding="utf-8")
+    os.symlink(str(outside_manifest), str(fhome / "agents" / "pi" / "manifest.json"))
+    (fhome / "spool" / "pi").mkdir(parents=True)
+
+    # Multi-repo parent directory containing a child git repo (`workspace/child-repo/.git`)
+    workspace = tmp_path / "workspace"
+    child_repo = workspace / "child-repo"
+    child_repo.mkdir(parents=True)
+    _git(child_repo, "init", "-q")
+
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SM_")}
+    clean_env.update(
+        PATH=f"{fake_bin}:/usr/bin:/bin",
+        HOME=str(tmp_path / "home"),
+        FUNES_HOME=str(fhome),
+        SM_SECONDMATE_MARKETPLACE_DIR=str(tmp_path / "no-mkt"),
+        SM_INSTALLED_PLUGINS_JSON=str(tmp_path / "no-inst.json"),
+        SM_DOCTOR_LOCK_DIR=str(tmp_path / "lock"),
+        SM_FUNES_INSTALL_DIR=str(fake_bin),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    (tmp_path / "home").mkdir()
+
+    # 1. Legacy default (SM_FUNES_MEMORY unset) -> ZERO funes/integration/workspace rows!
+    r_leg = subprocess.run(["bash", str(BIN / "doctor.sh"), "--json"], cwd=workspace, env=clean_env, capture_output=True, text=True)
+    assert r_leg.returncode == 0, r_leg.stderr
+    leg_names = [row["name"] for row in json.loads(r_leg.stdout)]
+    assert not any("funes" in n.lower() for n in leg_names), leg_names
+
+    # 2. Opted in (SM_FUNES_MEMORY=1) from multi-repo parent dir:
+    env_on = {**clean_env, "SM_FUNES_MEMORY": "1"}
+    r_on = subprocess.run(["bash", str(BIN / "doctor.sh"), "--json"], cwd=workspace, env=env_on, capture_output=True, text=True)
+    assert r_on.returncode == 0, r_on.stderr
+    rows = {row["name"]: row for row in json.loads(r_on.stdout)}
+
+    assert rows["claude funes integration"]["status"] == "OK"
+    assert rows["claude funes integration"]["category"] == "companion"
+    assert rows["pi funes integration"]["status"] == "MISSING"
+    assert rows["pi funes integration"]["fix"] == "funes add pi"
+    assert rows["agy funes integration"]["status"] == "MISSING"
+    assert rows["agy funes integration"]["fix"] == "funes add agy"
+
+    ws_rows = [row for name, row in rows.items() if name.startswith("funes workspace cwd")]
+    assert len(ws_rows) == 1
+    assert ws_rows[0]["status"] == "MISSING"
+    assert ws_rows[0]["category"] == "companion"
+    assert "child-repo" in ws_rows[0]["fix"]
+
+    # 3. doctor.sh --heal --yes skips the manual `cd` workspace warning cleanly without running `cd` as a fix.
+    r_heal = subprocess.run(["bash", str(BIN / "doctor.sh"), "--heal", "--yes"], cwd=workspace, env=env_on, capture_output=True, text=True)
+    assert "launch coding agents inside a child git repo" in r_heal.stdout

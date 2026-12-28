@@ -42,6 +42,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 sys.dont_write_bytecode = True  # never litter bin/__pycache__ (breaks verify-tools-integrity.sh)
@@ -57,6 +58,8 @@ _MD_FILE_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})--")
 _EVENT_ID_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z-")
 _KIND_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,31}\Z")
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_REPO_SEG_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
+_URL_SCHEME_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9+.-]*\Z")
 _ALLOWED_GIT_MODES = {"100644", "100755"}
 
 
@@ -91,31 +94,70 @@ def _sanitize_id(raw: str, max_len: int = 80) -> str:
     return cleaned
 
 
+def _git_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        env.pop(k, None)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def _git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-C", str(repo), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args],
         capture_output=True,
+        env=_git_env(),
     )
 
 
 def _normalize_remote_identity(url: str) -> Optional[str]:
-    """Match funes/src/traces/repo.rs::identity -> owner/name."""
-    u = url.strip().rstrip("/")
+    """Match funes/src/traces/repo.rs::identity -> strict owner/name, rejecting URL spoofing."""
+    if not isinstance(url, str):
+        return None
+    if any(unicodedata.category(c).startswith("C") for c in url):
+        return None
+    u = url.strip()
+    if not u or any(c.isspace() for c in u):
+        return None
+    if any(c in u for c in ("?", "#", "\\")):
+        return None
+    u = u.rstrip("/")
     if u.endswith(".git"):
-        u = u[:-4]
+        u = u[:-4].rstrip("/")
     if "://" in u:
-        _, rest = u.split("://", 1)
+        scheme, rest = u.split("://", 1)
+        if not _URL_SCHEME_RE.match(scheme) or scheme.lower() == "file":
+            return None
         if "/" not in rest:
             return None
-        _, path = rest.split("/", 1)
+        authority, path = rest.split("/", 1)
+        if not authority or authority.count("@") > 1:
+            return None
+        if "@" in authority:
+            userinfo, host = authority.split("@", 1)
+            if not userinfo or not host:
+                return None
+        else:
+            host = authority
+        if not host or host.startswith(":"):
+            return None
     elif ":" in u:
-        _, path = u.split(":", 1)
+        lhs, path = u.split(":", 1)
+        if not lhs or "/" in lhs or lhs.count("@") > 1 or path.startswith("//"):
+            return None
+        if "@" in lhs:
+            userinfo, host = lhs.split("@", 1)
+            if not userinfo or not host:
+                return None
     else:
         return None
     segs = [s for s in path.split("/") if s]
-    if len(segs) < 2:
+    if len(segs) < 2 or any(s in (".", "..") or "@" in s for s in segs):
         return None
-    return f"{segs[-2]}/{segs[-1]}"
+    owner, name = segs[-2], segs[-1]
+    if not _REPO_SEG_RE.match(owner) or not _REPO_SEG_RE.match(name):
+        return None
+    return f"{owner}/{name}"
 
 
 def _resolve_git_context(repo_dir: pathlib.Path) -> Tuple[Optional[pathlib.Path], str]:

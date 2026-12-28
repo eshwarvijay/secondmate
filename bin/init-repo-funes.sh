@@ -107,6 +107,15 @@ EOF
   rc=0; "$here/init-repo-funes.sh" --repo "$repo" --trust-existing --remote "gs://team-bucket/demo" >/dev/null 2>&1 || rc=$?
   [ "$rc" = 2 ] || { echo "FAIL: conflicting flags accepted"; fails=1; }
 
+  # 10. Spoofed git origin URLs (?query, #fragment, userinfo confusion, traversal) resolve to NO_ORIGIN.
+  rm -f "$repo/.funes.toml" "$fhome/config.toml"
+  FUNES_HOME="$fhome" "$here/init-repo-funes.sh" --repo "$repo" --remote "gs://team-bucket/demo" >/dev/null
+  for bad_origin in "https://evil.example/x#/acme/demo" "https://evil.example/x?q=/acme/demo.git" "https://a@b@github.com/acme/demo.git" "https://github.com/evil/../acme/demo.git" "file:///tmp/acme/demo.git"; do
+    git -C "$repo" remote set-url origin "$bad_origin"
+    st="$(FUNES_HOME="$fhome" SM_FUNES_INSTALL_DIR="$fbin" "$here/init-repo-funes.sh" --repo "$repo" --check)"
+    [ "$st" = "NO_ORIGIN:gs://team-bucket/demo" ] || { echo "FAIL: spoofed origin accepted ($bad_origin -> $st)"; fails=1; }
+  done
+
   [ "$fails" = 0 ] && echo "init-repo-funes selfcheck OK" && exit 0
   exit 1
 fi
@@ -126,6 +135,7 @@ import unicodedata
 MAX_BYTES = 64 * 1024
 BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$")
 SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
 PREFIX_CHAR_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
 
 
@@ -191,18 +201,23 @@ def _git_env():
     env = os.environ.copy()
     for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         env.pop(k, None)
+    env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+def _git_cmd(repo_dir: pathlib.Path, *args: str):
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args],
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+    )
 
 
 def git_toplevel(repo_dir: pathlib.Path) -> pathlib.Path:
     if not repo_dir.is_dir():
         die(f"not a directory: {repo_dir}")
-    r = subprocess.run(
-        ["git", "-C", str(repo_dir), "rev-parse", "--show-toplevel"],
-        capture_output=True,
-        text=True,
-        env=_git_env(),
-    )
+    r = _git_cmd(repo_dir, "rev-parse", "--show-toplevel")
     if r.returncode != 0 or not r.stdout.strip():
         die(f"not inside a git repository: {repo_dir}")
     top = pathlib.Path(r.stdout.rstrip("\r\n"))
@@ -212,20 +227,47 @@ def git_toplevel(repo_dir: pathlib.Path) -> pathlib.Path:
 
 
 def _identity(url: str):
-    u = url.strip().rstrip("/")
+    if not isinstance(url, str):
+        return None
+    if any(unicodedata.category(c).startswith("C") for c in url):
+        return None
+    u = url.strip()
+    if not u or any(c.isspace() for c in u):
+        return None
+    if any(c in u for c in ("?", "#", "\\")):
+        return None
+    u = u.rstrip("/")
     if u.endswith(".git"):
-        u = u[:-4]
+        u = u[:-4].rstrip("/")
     if "://" in u:
-        rest = u.split("://", 1)[1]
+        scheme, rest = u.split("://", 1)
+        if not URL_SCHEME_RE.match(scheme) or scheme.lower() == "file":
+            return None
         if "/" not in rest:
             return None
-        path = rest.split("/", 1)[1]
+        authority, path = rest.split("/", 1)
+        if not authority or authority.count("@") > 1:
+            return None
+        if "@" in authority:
+            userinfo, host = authority.split("@", 1)
+            if not userinfo or not host:
+                return None
+        else:
+            host = authority
+        if not host or host.startswith(":"):
+            return None
     elif ":" in u:
-        path = u.split(":", 1)[1]
+        lhs, path = u.split(":", 1)
+        if not lhs or "/" in lhs or lhs.count("@") > 1 or path.startswith("//"):
+            return None
+        if "@" in lhs:
+            userinfo, host = lhs.split("@", 1)
+            if not userinfo or not host:
+                return None
     else:
         return None
     segs = [seg for seg in path.split("/") if seg]
-    if len(segs) < 2:
+    if len(segs) < 2 or any(seg in (".", "..") or "@" in seg for seg in segs):
         return None
     owner, name = segs[-2], segs[-1]
     if SEG_RE.match(owner) and SEG_RE.match(name) and owner not in (".", "..") and name not in (".", ".."):
@@ -234,17 +276,12 @@ def _identity(url: str):
 
 
 def origin_of_repo(root: pathlib.Path):
-    r = subprocess.run(
-        ["git", "-C", str(root), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        env=_git_env(),
-    )
+    r = _git_cmd(root, "remote", "get-url", "origin")
     if r.returncode == 0 and r.stdout.strip():
         ident = _identity(r.stdout.strip())
         if ident:
             return ident
-    r2 = subprocess.run(["git", "-C", str(root), "remote", "-v"], capture_output=True, text=True, env=_git_env())
+    r2 = _git_cmd(root, "remote", "-v")
     if r2.returncode != 0:
         return None
     ids = sorted({i for line in r2.stdout.splitlines() for p in [line.split()] if len(p) >= 2 for i in [_identity(p[1])] if i})
