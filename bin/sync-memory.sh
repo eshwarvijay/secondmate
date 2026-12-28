@@ -95,6 +95,7 @@ summary="$(PYTHONDONTWRITEBYTECODE=1 python3 -B "$script_dir/audit-to-funes.py" 
 out_dir="$(printf '%s' "$summary" | PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(json.load(sys.stdin)["out_dir"])')"
 files="$(printf '%s' "$summary" | PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(json.load(sys.stdin)["files"])')"
 repo_id="$(printf '%s' "$summary" | PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(json.load(sys.stdin)["repo_id"])')"
+repo_ident="$(printf '%s' "$summary" | PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(json.load(sys.stdin).get("repo_ident",""))')"
 echo "sync-memory: converted $files audit file(s) -> $out_dir"
 
 # 1. Index converted Secondmate audit/ artifacts.
@@ -179,6 +180,7 @@ fi
 # 6. Emit concise Sync & Attribution Receipt.
 SM_RCPT_REPO="$repo" \
 SM_RCPT_REPO_ID="$repo_id" \
+SM_RCPT_REPO_IDENT="$repo_ident" \
 SM_RCPT_LOCAL_ONLY="$local_only" \
 SM_RCPT_SECRET_HELD="$secret_held" \
 SM_RCPT_STORE_BUSY="$store_busy" \
@@ -195,6 +197,7 @@ sys.dont_write_bytecode = True
 
 repo_dir = os.environ["SM_RCPT_REPO"]
 repo_id = os.environ["SM_RCPT_REPO_ID"]
+repo_ident = os.environ.get("SM_RCPT_REPO_IDENT", "").strip()
 local_only = os.environ["SM_RCPT_LOCAL_ONLY"] == "1"
 secret_held = int(os.environ["SM_RCPT_SECRET_HELD"] or "0")
 store_busy = int(os.environ["SM_RCPT_STORE_BUSY"] or "0")
@@ -333,32 +336,47 @@ unembedded = query_unembedded()
 
 local_all_ok, all_local_rows = query_sessions(["--memory", "local"])
 unattributed_cwd = 0
+local_ok = local_all_ok
+local_by_sid = {}
 if local_all_ok:
-    for _h, origin, _sid in all_local_rows:
+    for h, origin, sid in all_local_rows:
         if "/" not in origin:
             unattributed_cwd += 1
+        if repo_id == "local" or any(tok.lower() == repo_id.lower() for tok in origin.split()):
+            local_by_sid[sid] = h
+
+if repo_id != "local" and repo_ident:
+    exact_local_ok, repo_local_rows = query_sessions(["--memory", "local", "--repo", repo_ident])
+    if exact_local_ok:
+        local_ok = True
+        for h, origin, sid in repo_local_rows:
+            if "/" in origin:
+                local_by_sid.setdefault(sid, h)
 
 local_counts = {h: 0 for h in HARNESS_ORDER}
-if repo_id != "local":
-    local_ok, repo_local_rows = query_sessions(["--memory", "local", "--repo", repo_id])
-    if local_ok:
-        for h, origin, _sid in repo_local_rows:
-            if "/" in origin:
-                local_counts[h] = local_counts.get(h, 0) + 1
-else:
-    local_ok = local_all_ok
-    if local_ok:
-        for h, _origin, _sid in all_local_rows:
-            local_counts[h] = local_counts.get(h, 0) + 1
+for h in local_by_sid.values():
+    local_counts[h] = local_counts.get(h, 0) + 1
 
 remote_ok = False
 remote_counts = {h: 0 for h in HARNESS_ORDER}
 if not local_only and repo_id != "local":
-    remote_ok, rem_rows = query_sessions(["--current-repo", "--repo", repo_id], cwd=repo_dir)
-    if remote_ok:
-        for h, origin, _sid in rem_rows:
+    rem_all_ok, rem_all_rows = query_sessions(["--current-repo"], cwd=repo_dir)
+    if rem_all_ok:
+        remote_ok = True
+        rem_by_sid = {}
+        for h, origin, sid in rem_all_rows:
             if any(tok.lower() == repo_id.lower() for tok in origin.split()):
-                remote_counts[h] = remote_counts.get(h, 0) + 1
+                rem_by_sid[sid] = h
+        if repo_ident:
+            rem_exact_ok, rem_exact_rows = query_sessions(
+                ["--current-repo", "--repo", repo_ident], cwd=repo_dir
+            )
+            if rem_exact_ok:
+                for h, origin, sid in rem_exact_rows:
+                    if "/" in origin:
+                        rem_by_sid.setdefault(sid, h)
+        for h in rem_by_sid.values():
+            remote_counts[h] = remote_counts.get(h, 0) + 1
 
 print(f"--- Sync & Attribution Receipt ({repo_id} -> {remote_label}) ---")
 parts = []

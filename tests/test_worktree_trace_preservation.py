@@ -940,7 +940,8 @@ def test_sync_memory_offline_banner_repo_filter_and_store_busy_warning(tmp_path)
     repo = tmp_path / "offline-repo"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
-    _git(repo, "remote", "add", "origin", "https://github.com/acme/alpha.git")
+    # Mixed-case origin URL: real `funes v1.17.0` matches `sessions --repo` case-sensitively!
+    _git(repo, "remote", "add", "origin", "https://github.com/AcmeOrg/Alpha.git")
     (repo / "audit" / "decision").mkdir(parents=True)
     (repo / "audit" / "decision" / "2026-12-20--d1.md").write_text("## 2026-12-20 — D1\n\nBody.\n", encoding="utf-8")
     (repo / ".funes.toml").write_text('[memory]\nremote = "gs://team-bucket/alpha"\n', encoding="utf-8")
@@ -950,7 +951,7 @@ def test_sync_memory_offline_banner_repo_filter_and_store_busy_warning(tmp_path)
     fhome = tmp_path / "fhome"
     (fhome / "spool" / "agy").mkdir(parents=True)
     (fhome / "spool" / "agy" / "busy.funes.jsonl").write_text("{}\n", encoding="utf-8")
-    (fhome / "config.toml").write_text('[repo_remotes]\n"acme/alpha" = "gs://team-bucket/alpha"\n', encoding="utf-8")
+    (fhome / "config.toml").write_text('[repo_remotes]\n"AcmeOrg/Alpha" = "gs://team-bucket/alpha"\n', encoding="utf-8")
 
     mock_bin = tmp_path / "bin"
     mock_bin.mkdir()
@@ -963,29 +964,57 @@ if [ "$1" = "index" ] && [ "$2" = "--harness" ]; then
   exit 75
 fi
 if [ "$1" = "sessions" ]; then
+  has_repo_flag=0
+  repo_arg=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--repo" ]; then
+      has_repo_flag=1
+      repo_arg="$a"
+    fi
+    prev="$a"
+  done
+  # Emulate funes v1.17.0 case-sensitive `s.repo.split_whitespace().any(|i| i == repo)`:
+  # lowercased `--repo acmeorg/alpha` matches NOTHING!
+  if [ "$has_repo_flag" = "1" ] && [ "$repo_arg" != "AcmeOrg/Alpha" ]; then
+    printf 'no session in memory matches\\n'
+    exit 0
+  fi
   if printf '%s ' "$@" | grep -q -- '--current-repo'; then
     if [ "${MOCK_OFFLINE:-0}" = "1" ]; then
       printf 'remote gs://team-bucket/alpha unreachable — recalling from your local memory\\n'
-      printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] agy acme/alpha 2 turns s-local-fallback\\n'
+      printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] agy AcmeOrg/Alpha 2 turns s-local-fallback\\n'
       printf -- '---\\n1 sessions\\n'
       exit 0
     fi
-    # Include a foreign-repo row to prove client-side repo_id filtering on rem_rows
-    printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] secondmate-audit acme/alpha 1 turns s-a1\\n'
+    if [ "$has_repo_flag" = "1" ]; then
+      # `--current-repo --repo AcmeOrg/Alpha` returns exact-case sessions (including fork whose origin() printed upstream/alpha)
+      printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] secondmate-audit AcmeOrg/Alpha 1 turns s-a1\\n'
+      printf '[2026-12-20T10:04:00Z → 2026-12-20T10:05:00Z] pi upstream/alpha 3 turns s-fork-pi\\n'
+      printf -- '---\\n2 sessions\\n'
+      exit 0
+    fi
+    # Unfiltered `--current-repo` includes lowercase teammate push (`claude`), fork push (`pi`), and foreign `other/beta`
+    printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] secondmate-audit AcmeOrg/Alpha 1 turns s-a1\\n'
+    printf '[2026-12-20T10:01:00Z → 2026-12-20T10:02:00Z] claude acmeorg/alpha 2 turns s-teammate-lower\\n'
+    printf '[2026-12-20T10:04:00Z → 2026-12-20T10:05:00Z] pi upstream/alpha 3 turns s-fork-pi\\n'
     printf '[2026-12-20T10:02:00Z → 2026-12-20T10:03:00Z] agy other/beta 2 turns s-foreign\\n'
-    printf -- '---\\n2 sessions\\n'
+    printf -- '---\\n4 sessions\\n'
     exit 0
   fi
-  if printf '%s ' "$@" | grep -q -- '--repo acme/alpha'; then
-    # Multi-remote fork row where origin() printed upstream/alpha first
-    printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] secondmate-audit acme/alpha 1 turns s-a1\\n'
+  if [ "$has_repo_flag" = "1" ]; then
+    # `--memory local --repo AcmeOrg/Alpha`: returns fork row whose origin() printed upstream/alpha
+    printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] secondmate-audit AcmeOrg/Alpha 1 turns s-a1\\n'
     printf '[2026-12-20T10:04:00Z → 2026-12-20T10:05:00Z] pi upstream/alpha 3 turns s-fork-pi\\n'
     printf -- '---\\n2 sessions\\n'
     exit 0
   fi
-  printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] secondmate-audit acme/alpha 1 turns s-a1\\n'
+  # Unfiltered `--memory local`
+  printf '[2026-12-20T10:00:00Z → 2026-12-20T10:01:00Z] secondmate-audit AcmeOrg/Alpha 1 turns s-a1\\n'
+  printf '[2026-12-20T10:01:00Z → 2026-12-20T10:02:00Z] claude acmeorg/alpha 2 turns s-local-lower\\n'
   printf '[2026-12-20T10:04:00Z → 2026-12-20T10:05:00Z] pi upstream/alpha 3 turns s-fork-pi\\n'
-  printf -- '---\\n2 sessions\\n'
+  printf '[2026-12-20T10:06:00Z → 2026-12-20T10:07:00Z] agy other/beta 2 turns s-local-foreign\\n'
+  printf -- '---\\n4 sessions\\n'
   exit 0
 fi
 exit 0
@@ -1010,11 +1039,13 @@ exit 0
     )
     assert r_off.returncode == 0, (r_off.stdout, r_off.stderr)
     assert "secondmate-audit=1/n/a" in r_off.stdout
+    assert "claude=1/n/a" in r_off.stdout
     assert "pi=1/n/a" in r_off.stdout
     assert "agy=0/n/a" in r_off.stdout
     assert "store_busy=1" in r_off.stdout
 
-    # 2. Online: foreign repo row `other/beta` is NOT counted in remote_counts (`agy=0/0`), while fork `pi=1/0` IS counted locally!
+    # 2. Online: mixed-case `AcmeOrg/Alpha`, lowercased `acmeorg/alpha`, and fork `upstream/alpha` all count accurately
+    #    without double-counting `s-a1`, while foreign `other/beta` stays 0/0!
     r_on = subprocess.run(
         ["bash", str(BIN / "sync-memory.sh"), "--repo", str(repo), "--yes"],
         env=env,
@@ -1023,5 +1054,6 @@ exit 0
     )
     assert r_on.returncode == 0, (r_on.stdout, r_on.stderr)
     assert "secondmate-audit=1/1" in r_on.stdout
-    assert "pi=1/0" in r_on.stdout
+    assert "claude=1/1" in r_on.stdout
+    assert "pi=1/1" in r_on.stdout
     assert "agy=0/0" in r_on.stdout

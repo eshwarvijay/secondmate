@@ -168,15 +168,15 @@ def _normalize_remote_identity(url: str) -> Optional[str]:
     return f"{owner}/{name}"
 
 
-def _resolve_git_context(repo_dir: pathlib.Path) -> Tuple[Optional[pathlib.Path], str]:
-    """Return (primary_checkout_root, stable_repo_id).
+def _resolve_git_context_with_ident(repo_dir: pathlib.Path) -> Tuple[Optional[pathlib.Path], str, str]:
+    """Return (primary_checkout_root, lowercased_repo_id, original_case_repo_ident).
 
     Prefers the primary checkout root derived from --git-common-dir so emitted `cwd`
     remains a valid directory even after a linked worktree is torn down.
     """
     top = _git(repo_dir, "rev-parse", "--show-toplevel")
     if top.returncode != 0:
-        return None, "local"
+        return None, "local", ""
     toplevel = pathlib.Path(top.stdout.decode("utf-8", errors="strict").strip())
     primary = toplevel
     common = _git(repo_dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -190,10 +190,10 @@ def _resolve_git_context(repo_dir: pathlib.Path) -> Tuple[Optional[pathlib.Path]
     origin = _git(repo_dir, "remote", "get-url", "origin")
     if origin.returncode == 0:
         ident = _normalize_remote_identity(origin.stdout.decode("utf-8", errors="replace").strip())
-        return (primary, ident.lower()) if ident else (primary, "local")
+        return (primary, ident.lower(), ident) if ident else (primary, "local", "")
 
     rem = _git(repo_dir, "remote", "-v")
-    ids: List[str] = []
+    by_lower: Dict[str, str] = {}
     if rem.returncode == 0:
         for line in rem.stdout.decode("utf-8", errors="replace").split("\n"):
             line = line.rstrip("\r")
@@ -206,9 +206,15 @@ def _resolve_git_context(repo_dir: pathlib.Path) -> Tuple[Optional[pathlib.Path]
                     break
             ident = _normalize_remote_identity(rest)
             if ident:
-                ids.append(ident.lower())
-    ids = sorted(set(ids))
-    repo_id = ids[0] if len(ids) == 1 else "local"
+                by_lower.setdefault(ident.lower(), ident)
+    if len(by_lower) == 1:
+        only_lower, only_ident = next(iter(by_lower.items()))
+        return primary, only_lower, only_ident
+    return primary, "local", ""
+
+
+def _resolve_git_context(repo_dir: pathlib.Path) -> Tuple[Optional[pathlib.Path], str]:
+    primary, repo_id, _ = _resolve_git_context_with_ident(repo_dir)
     return primary, repo_id
 
 
@@ -793,7 +799,7 @@ def convert(
 ) -> Dict[str, Any]:
     _validate_funes_memory_env()
     repo_dir = repo_dir.resolve()
-    primary_root, repo_id = _resolve_git_context(repo_dir)
+    primary_root, repo_id, repo_ident = _resolve_git_context_with_ident(repo_dir)
 
     if explicit_cwd is not None:
         cwd_path = pathlib.Path(explicit_cwd)
@@ -938,6 +944,7 @@ def convert(
         "out_dir": str(out_dir),
         "source": source,
         "repo_id": repo_id,
+        "repo_ident": repo_ident,
         "cwd": cwd_val,
         "files": len(planned),
         "turns": total_turns,
