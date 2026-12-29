@@ -52,6 +52,28 @@ _SCRUB_GIT_ENV = (
 )
 
 
+def _strict_json_loads(text: str):
+    def _bad_const(val: str):
+        raise ValueError(f"non-standard JSON constant {val!r}")
+    return json.loads(text, parse_constant=_bad_const)
+
+
+def _walk_onerror(err: OSError) -> None:
+    raise ValueError(f"untraversable directory during rule-table walk: {err}") from err
+
+
+def _validate_repo_root(raw_repo: str) -> str:
+    abs_r = os.path.abspath(raw_repo)
+    if not _check_no_symlink_ancestors(abs_r):
+        raise ValueError(f"symlinked --repo path refused: {raw_repo}")
+    if not os.path.lexists(abs_r):
+        raise ValueError(f"repository directory not found: {raw_repo}")
+    lst = os.lstat(abs_r)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+        raise ValueError(f"--repo is not a regular non-symlink directory: {raw_repo}")
+    return os.path.realpath(abs_r)
+
+
 def _validate_team_mode() -> None:
     v = os.environ.get("SM_TEAM_MODE")
     if v not in (None, "", "0", "1"):
@@ -203,7 +225,9 @@ def _matches_input_spec(val: object, spec: Dict[str, object]) -> bool:
         return isinstance(val, str)
     if itype == "enum":
         vals = spec.get("values")
-        return isinstance(vals, list) and val in vals
+        if not isinstance(vals, list) or isinstance(val, bool):
+            return False
+        return any(type(val) is type(v) and val == v for v in vals)
     return False
 
 
@@ -422,18 +446,26 @@ def validate_table_structure(
         if not (binds_table or binds_all_rows):
             errs.append(f"test_file does not reference {tbase!r}, component {comp!r}, or all row IDs")
         if has_known_violation:
-            has_strict_xfail = (
-                ("xfail" in test_text and "strict=True" in test_text)
-                or ("it.fails" in test_text)
-                or ("test.fails" in test_text)
-                or ("known_violation" in test_text)
+            # Strip comments before inspecting live-failure vs skip markers so comment text cannot spoof checks
+            uncommented = re.sub(r"/\*.*?\*/", " ", test_text, flags=re.S)
+            uncommented = re.sub(r"(?m)^\s*(?:#|//).*$", "", uncommented)
+            has_strict_xfail = bool(
+                (re.search(r"\bxfail\b", uncommented) and re.search(r"\bstrict\s*=\s*True\b", uncommented))
+                or re.search(r"\b(?:it|test)\.fails\s*\(", uncommented)
+                or re.search(r"\bpytest\.raises\s*\(", uncommented)
+                or re.search(r"\.assertRaises\s*\(", uncommented)
             )
             if not has_strict_xfail:
                 errs.append(
-                    "table contains 'known_violation' rows, but test_file lacks strict live-failure marker "
-                    "(pytest.mark.xfail(strict=True), it.fails, or known_violation loader)"
+                    "table contains 'known_violation' rows, but test_file lacks strict live-failure assertion "
+                    "(pytest.mark.xfail(strict=True), it.fails, test.fails, or pytest.raises)"
                 )
-            if re.search(r"(?:pytest\.mark\.skip\b|\bit\.skip\s*\(|\btest\.skip\s*\()", test_text):
+            skip_rx = re.compile(
+                r"(?:\bpytest\.(?:skip|mark\.skip|mark\.skipif)\b|@mark\.skip(?:if)?\b"
+                r"|\bunittest\.skip(?:If|Unless)?\b|\.skipTest\s*\("
+                r"|\b(?:it|test|describe)\.skip\s*\(|\b(?:xit|xtest|xdescribe)\s*\()"
+            )
+            if skip_rx.search(uncommented):
                 errs.append("test_file uses skip marker alongside known_violation; known bugs must assert live failure, never skip")
 
     if require_seal:
@@ -454,12 +486,15 @@ def _discover_tables(repo_real: str, rel_dir: str, explicit_tables: List[str]) -
         for raw_t in explicit_tables:
             p = pathlib.Path(raw_t)
             if p.is_absolute():
-                abs_t = os.path.abspath(str(p))
-                if not _check_no_symlink_ancestors(abs_t):
+                abs_raw = os.path.abspath(str(p))
+                if not _check_no_symlink_ancestors(abs_raw):
                     raise ValueError(f"symlinked table path refused: {raw_t}")
-                if os.path.commonpath([repo_real, abs_t]) != repo_real:
+                # Canonicalize OS-level /var, /tmp, /etc -> /private/* after _check_no_symlink_ancestors passed
+                parent_real = os.path.realpath(os.path.dirname(abs_raw))
+                abs_t = os.path.join(parent_real, os.path.basename(abs_raw))
+                if os.path.commonpath([repo_real, abs_t]) != repo_real or abs_t == repo_real:
                     raise ValueError(f"table path escapes repository root: {raw_t}")
-                rel_t = os.path.relpath(abs_t, repo_real).replace(os.sep, "/")
+                rel_t = _validate_rel_repo_path(os.path.relpath(abs_t, repo_real).replace(os.sep, "/"), label="table path")
             else:
                 abs_t = _resolve_confined(repo_real, raw_t, label="table path")
                 rel_t = _validate_rel_repo_path(raw_t, label="table path")
@@ -476,7 +511,7 @@ def _discover_tables(repo_real: str, rel_dir: str, explicit_tables: List[str]) -
     if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
         raise ValueError(f"rule-table path is not a regular directory: {rel_dir}")
 
-    for dirpath, dirnames, filenames in os.walk(target_dir):
+    for dirpath, dirnames, filenames in os.walk(target_dir, onerror=_walk_onerror):
         for dn in dirnames:
             if os.path.islink(os.path.join(dirpath, dn)):
                 raise ValueError(f"symlinked subdirectory inside {rel_dir} refused: {dn}")
@@ -520,7 +555,14 @@ def _atomic_write_confined(full_path: str, content: str) -> None:
     if os.path.lexists(full_path) and stat.S_ISLNK(os.lstat(full_path).st_mode):
         os.unlink(tmp)
         raise ValueError(f"symlink planted before replace: {full_path}")
-    os.replace(tmp, full_path)
+    try:
+        os.replace(tmp, full_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _git_clean_run(repo_real: str, *args: str) -> str:
@@ -540,16 +582,14 @@ def _git_clean_run(repo_real: str, *args: str) -> str:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    repo_real = os.path.realpath(args.repo)
-    if not os.path.isdir(repo_real):
-        raise ValueError(f"repository directory not found: {args.repo}")
+    repo_real = _validate_repo_root(args.repo)
     tables = _discover_tables(repo_real, args.dir, args.table or [])
     results = []
     any_failed = False
     for rel_t, abs_t in tables:
         raw_text = _read_confined_regular_text(abs_t)
         try:
-            data = json.loads(raw_text)
+            data = _strict_json_loads(raw_text)
         except ValueError as exc:
             any_failed = True
             results.append({"table": rel_t, "ok": False, "errors": [f"invalid JSON: {exc}"]})
@@ -578,13 +618,11 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def cmd_seal(args: argparse.Namespace) -> int:
-    repo_real = os.path.realpath(args.repo)
-    if not os.path.isdir(repo_real):
-        raise ValueError(f"repository directory not found: {args.repo}")
+    repo_real = _validate_repo_root(args.repo)
     tables = _discover_tables(repo_real, "audit/rules", args.files)
     for rel_t, abs_t in tables:
         raw_text = _read_confined_regular_text(abs_t)
-        data = json.loads(raw_text)
+        data = _strict_json_loads(raw_text)
         if not isinstance(data, dict):
             raise ValueError(f"{rel_t}: top-level JSON must be an object")
         errs = validate_table_structure(repo_real, rel_t, data, require_seal=False)
@@ -599,15 +637,13 @@ def cmd_seal(args: argparse.Namespace) -> int:
 
 
 def cmd_impact(args: argparse.Namespace) -> int:
-    repo_real = os.path.realpath(args.repo)
-    if not os.path.isdir(repo_real):
-        raise ValueError(f"repository directory not found: {args.repo}")
+    repo_real = _validate_repo_root(args.repo)
     tables = _discover_tables(repo_real, args.dir, [])
     if args.staged:
-        diff_out = _git_clean_run(repo_real, "diff", "--cached", "--no-ext-diff", "--name-only", "-z", "--")
+        diff_out = _git_clean_run(repo_real, "diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--")
         decl_source = ""
     elif args.worktree:
-        diff_out = _git_clean_run(repo_real, "diff", "--no-ext-diff", "--name-only", "-z", "HEAD", "--")
+        diff_out = _git_clean_run(repo_real, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "HEAD", "--")
         decl_source = ""
     else:
         base_ref = args.base or "origin/main"
@@ -615,7 +651,7 @@ def cmd_impact(args: argparse.Namespace) -> int:
             raise ValueError(f"invalid or unsafe --base ref: {base_ref!r}")
         base_commit = _git_clean_run(repo_real, "rev-parse", "--verify", "-q", "--end-of-options", f"{base_ref}^{{commit}}").strip()
         mb = _git_clean_run(repo_real, "merge-base", base_commit, "HEAD").strip()
-        diff_out = _git_clean_run(repo_real, "diff", "--no-ext-diff", "--name-only", "-z", f"{mb}..HEAD", "--")
+        diff_out = _git_clean_run(repo_real, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z", f"{mb}..HEAD", "--")
         decl_source = _git_clean_run(repo_real, "log", "--format=%B", f"{mb}..HEAD", "--") if args.allow_declarations else ""
 
     changed = {p for p in diff_out.split("\0") if p}
@@ -623,7 +659,16 @@ def cmd_impact(args: argparse.Namespace) -> int:
     if args.allow_declarations:
         extra_decl = ""
         if args.declarations_file:
-            df_abs = _resolve_confined(repo_real, args.declarations_file, label="--declarations-file") if not os.path.isabs(args.declarations_file) else os.path.abspath(args.declarations_file)
+            df_raw = str(args.declarations_file)
+            if os.path.isabs(df_raw):
+                abs_df = os.path.abspath(df_raw)
+                if not _check_no_symlink_ancestors(abs_df):
+                    raise ValueError(f"symlinked --declarations-file refused: {df_raw}")
+                df_abs = os.path.join(os.path.realpath(os.path.dirname(abs_df)), os.path.basename(abs_df))
+                if os.path.commonpath([repo_real, df_abs]) != repo_real or df_abs == repo_real:
+                    raise ValueError(f"--declarations-file escapes repository root: {df_raw}")
+            else:
+                df_abs = _resolve_confined(repo_real, df_raw, label="--declarations-file")
             extra_decl = _read_confined_regular_text(df_abs)
         for m in IMPACT_DECL_RE.finditer(decl_source + "\n" + extra_decl):
             waived_components[m.group(1)] = m.group(2).strip()
@@ -631,11 +676,15 @@ def cmd_impact(args: argparse.Namespace) -> int:
     impacts = []
     unaddressed = 0
     for rel_t, abs_t in tables:
-        data = json.loads(_read_confined_regular_text(abs_t))
+        data = _strict_json_loads(_read_confined_regular_text(abs_t))
         if not isinstance(data, dict):
-            continue
-        comp = str(data.get("component", ""))
-        owns = [_validate_rel_repo_path(o, label="owns") for o in (data.get("owns") or []) if isinstance(o, str)]
+            raise ValueError(f"{rel_t}: top-level JSON must be an object")
+        _check_json_depth_and_scalars(data)
+        comp = data.get("component")
+        owns_raw = data.get("owns")
+        if not isinstance(comp, str) or not COMPONENT_RE.match(comp) or not isinstance(owns_raw, list) or not owns_raw:
+            raise ValueError(f"{rel_t}: invalid component or owns schema")
+        owns = [_validate_rel_repo_path(o, label="owns") for o in owns_raw]
         touched_owns = sorted(o for o in owns if o in changed)
         if not touched_owns:
             continue
@@ -845,7 +894,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_seal(args)
         if args.cmd == "impact":
             return cmd_impact(args)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         print(f"rule-table-sync: ERROR: {exc}", file=sys.stderr)
         return 2
     return 2

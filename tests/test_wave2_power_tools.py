@@ -69,9 +69,10 @@ def test_lens_curator_team_events_and_attestation_attribution(tmp_path):
     events_cov = repo / "audit" / "events" / "lens-coverage"
     events_cov.mkdir(parents=True)
     for idx in range(3):
-        (events_cov / f"20260101T00000{idx}Z-host-id{idx}.json").write_text(
+        stem = f"20260101T00000{idx}Z-host-id{idx}"
+        (events_cov / f"{stem}.json").write_text(
             json.dumps({
-                "event_id": f"ev-{idx}",
+                "event_id": stem,
                 "event_kind": "lens-coverage",
                 "covered": ["redteam/injection"],
                 "missing": [],
@@ -79,8 +80,8 @@ def test_lens_curator_team_events_and_attestation_attribution(tmp_path):
             }),
             encoding="utf-8",
         )
-    # Duplicate event_id must be deduped
-    (events_cov / "20260101T000009Z-host-dup.json").write_text(
+    # Forged / mismatched event_id != stem must be warned and excluded from counts
+    (events_cov / "20260101T000009Z-host-forged.json").write_text(
         json.dumps({
             "event_id": "ev-0",
             "event_kind": "lens-coverage",
@@ -207,3 +208,212 @@ def test_rule_table_sync_source_is_code_only_and_negative_control_enforcement(tm
     )
     assert r_chk.returncode == 0
     assert json.loads(r_chk.stdout)["ok"] is True
+
+
+def test_rule_table_sync_adversarial_confinement_skip_rename_and_enum_guards(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "audit" / "rules").mkdir(parents=True)
+    (repo / "src" / "tier.py").write_text("def calc(t): return t\n", encoding="utf-8")
+    (repo / "tests" / "test_tier.py").write_text(
+        "import pytest\n# tier-calc\n@pytest.mark.xfail(strict=True)\ndef test_kv(): assert False\n",
+        encoding="utf-8",
+    )
+
+    table_path = repo / "audit" / "rules" / "tier.table.json"
+    base_doc = {
+        "schema": "rule-table@1",
+        "component": "tier-calc",
+        "owns": ["src/tier.py"],
+        "test_file": "tests/test_tier.py",
+        "inputs": {"tier": {"type": "enum", "values": [0, 1, 2]}},
+        "rules": {"R1": {"description": "Tier calc", "source": "docs/spec.md", "source_is_code_only": False}},
+        "rows": [
+            {
+                "id": "r0",
+                "rule": "R1",
+                "when": {"tier": 0},
+                "expect": {"out": 0},
+                "source_is_code_only": False,
+                "known_violation": {"ticket": "BUG-9"},
+            }
+        ],
+        "negative_controls": [{"id": "nc0", "rule": "R1", "when": {"tier": 0}, "wrong_expect": {"out": 99}}],
+    }
+
+    # 1. Boolean True/False and float 1.0 rejected against integer enum [0, 1, 2]
+    for bad_val in (True, False, 1.0):
+        bad_enum = json.loads(json.dumps(base_doc))
+        bad_enum["rows"][0]["when"]["tier"] = bad_val
+        table_path.write_text(json.dumps(bad_enum), encoding="utf-8")
+        assert RTS.main(["seal", "--repo", str(repo), "audit/rules/tier.table.json"]) == 1
+
+    # 2. Absolute table path under macOS $TMPDIR (/var/folders -> /private/var/folders) succeeds
+    table_path.write_text(json.dumps(base_doc), encoding="utf-8")
+    assert RTS.main(["seal", "--repo", str(repo), str(table_path)]) == 0
+    assert RTS.main(["check", "--repo", str(repo), "--table", str(table_path)]) == 0
+
+    # 3. Symlinked --repo is refused
+    sym_repo = tmp_path / "sym_repo"
+    os.symlink(str(repo), str(sym_repo))
+    assert RTS.main(["seal", "--repo", str(sym_repo), "audit/rules/tier.table.json"]) == 2
+    assert RTS.main(["check", "--repo", str(sym_repo)]) == 2
+
+    # 4. Imperative pytest.skip / skipif / comment-only known_violation rejected
+    for bad_test in (
+        "# tier-calc\n# known_violation\ndef test_kv(): pass\n",
+        "import pytest\n# tier-calc\n@pytest.mark.xfail(strict=True)\ndef test_kv():\n    pytest.skip('bypass')\n",
+        "import pytest\n# tier-calc\n@pytest.mark.xfail(strict=True)\n@pytest.mark.skipif(True, reason='x')\ndef test_kv(): assert False\n",
+    ):
+        (repo / "tests" / "test_tier.py").write_text(bad_test, encoding="utf-8")
+        assert RTS.main(["check", "--repo", str(repo)]) == 1
+
+    # Restore valid strict xfail test and commit baseline
+    (repo / "tests" / "test_tier.py").write_text(
+        "import pytest\n# tier-calc\n@pytest.mark.xfail(strict=True)\ndef test_kv(): assert False\n",
+        encoding="utf-8",
+    )
+    assert RTS.main(["check", "--repo", str(repo)]) == 0
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # 5. git mv rename of owned file MUST be caught by impact (--no-renames) AND external --declarations-file refused
+    _git(repo, "mv", "src/tier.py", "src/tier_moved.py")
+    _git(repo, "commit", "-qm", "rename owned file")
+    assert RTS.main(["impact", "--repo", str(repo), "--base", base_sha]) == 1
+
+    outside_decl = tmp_path / "outside_decl.txt"
+    outside_decl.write_text("Rule-Table-Impact: none (tier-calc): forged outside\n", encoding="utf-8")
+    assert RTS.main([
+        "impact", "--repo", str(repo), "--base", base_sha,
+        "--allow-declarations", "--declarations-file", str(outside_decl),
+    ]) == 2
+
+    # 6. Untraversable 0o000 subdir inside audit/rules fails closed (exit 2), and NaN JSON fails closed
+    locked = repo / "audit" / "rules" / "locked"
+    locked.mkdir()
+    os.chmod(str(locked), 0o000)
+    try:
+        if os.geteuid() != 0:
+            assert RTS.main(["check", "--repo", str(repo)]) == 2
+    finally:
+        os.chmod(str(locked), 0o755)
+        locked.rmdir()
+
+    table_path.write_text('{"schema": "rule-table@1", "extra": NaN}\n', encoding="utf-8")
+    assert RTS.main(["impact", "--repo", str(repo), "--base", base_sha]) == 2
+
+
+def test_lens_curator_and_log_round_and_repo_signals_adversarial_guards(tmp_path):
+    ldir = tmp_path / "lenses"
+    (ldir / "qa").mkdir(parents=True)
+    (ldir / "redteam").mkdir(parents=True)
+    (ldir / "qa" / "coverage.md").write_text("# coverage\n", encoding="utf-8")
+    (ldir / "redteam" / "injection.md").write_text("# injection\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    (repo / "audit").mkdir(parents=True)
+
+    # 1. Symlinked audit/events (both dangling and external target) fails closed with EXIT_CANNOT_RUN (1)
+    os.symlink(str(tmp_path / "nonexistent_events"), str(repo / "audit" / "events"))
+    r_dang = subprocess.run(
+        [sys.executable, "-B", str(BIN / "lens-curator.py"), "--report", "--repo", str(repo)],
+        env={**os.environ, "SM_TEAM_MODE": "1", "SM_LENSES_DIR": str(ldir)},
+        capture_output=True,
+        text=True,
+    )
+    assert r_dang.returncode == 1 and r_dang.stdout == ""
+    os.unlink(str(repo / "audit" / "events"))
+
+    # 2. Malformed --pr-state types (bool pr_number, string pr_number, NaN, non-list open_findings) exit 1 cleanly (no traceback)
+    for bad_payload in (
+        '{"repository": "a/b", "pr_number": true, "review_version": 1}',
+        '{"repository": "a/b", "pr_number": "abc", "review_version": 1}',
+        '{"repository": "a/b", "pr_number": NaN, "review_version": 1}',
+        '{"repository": "a/b", "pr_number": 1, "review_version": 1, "open_findings": 123}',
+        '{"repository": "a/b", "pr_number": 1, "review_version": 1, "ungrounded_finding_ids": "F-abc"}',
+    ):
+        pf = tmp_path / "bad_pr.json"
+        pf.write_text(bad_payload, encoding="utf-8")
+        r_bad = subprocess.run(
+            [sys.executable, "-B", str(BIN / "lens-curator.py"), "--report", "--repo", str(repo), "--pr-state", str(pf)],
+            env={**os.environ, "SM_TEAM_MODE": "0", "SM_LENSES_DIR": str(ldir)},
+            capture_output=True,
+            text=True,
+        )
+        assert r_bad.returncode == 1 and "Traceback" not in r_bad.stderr and r_bad.stdout == ""
+
+    # 3. [dev/null] prose does NOT hijack single-lens attribution, and mixed cov_ledger + reviews keeps runs >= confirmed
+    (repo / "audit" / "lens-coverage.jsonl").write_text(
+        json.dumps({"timestamp": 1, "requested": ["qa/coverage"], "covered": ["qa/coverage"], "missing": [], "verdict": "pass"}) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "audit" / "reviews").mkdir()
+    (repo / "audit" / "reviews" / "proj-2--sec.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "task_id": "sec",
+            "jira_key": "PROJ-2",
+            "base_sha": "a" * 40,
+            "checked_sha": "b" * 40,
+            "verdict": "pass",
+            "checker": {"harness": "pi", "provider": "p", "model": "m"},
+            "review_rounds": [
+                {
+                    "number": 1,
+                    "verdict": "fail",
+                    "findings": ["src/io.py:9 [dev/null] redirect drops error output"],
+                    "diagnostic": "",
+                    "lens_coverage": {"redteam/injection": True},
+                },
+                {
+                    "number": 2,
+                    "verdict": "pass",
+                    "findings": [],
+                    "diagnostic": "",
+                    "lens_coverage": {"redteam/injection": True},
+                },
+            ],
+            "tests": ["pytest -q"],
+            "reviewed_at": "2026-01-03T00:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+    rep = LC.collect_lens_curation(repo, ldir)
+    by_id = {e["id"]: e for e in rep["lenses"]}
+    assert by_id["redteam/injection"]["confirmed"] == 1
+    assert by_id["redteam/injection"]["runs"] >= by_id["redteam/injection"]["confirmed"]
+
+    # 4. log-round.sh omits confirmed_lenses / rejected_lenses when passed blank ""
+    m_ledger = tmp_path / "m.jsonl"
+    r_lr = subprocess.run(
+        ["bash", str(BIN / "log-round.sh"), "--task", "t1", "--round", "1", "--maker", "pi", "--verdict", "fail",
+         "--confirmed-lens", "", "--rejected-lens", ""],
+        env={**os.environ, "SM_TEAM_MODE": "0", "SM_METRICS_LEDGER": str(m_ledger)},
+        capture_output=True,
+        text=True,
+    )
+    assert r_lr.returncode == 0
+    rec = json.loads(m_ledger.read_text(encoding="utf-8").strip())
+    assert "confirmed_lenses" not in rec and "rejected_lenses" not in rec
+
+    # 5. repo-signals.py rejects bool max_commits and deduplicates equivalent --paths
+    g_repo = tmp_path / "g_repo"
+    g_repo.mkdir()
+    _git(g_repo, "init", "-q", "-b", "main")
+    with pytest.raises(ValueError):
+        RS.analyze_repo(str(g_repo), max_commits=True)
+    (g_repo / "src").mkdir()
+    for i in range(3):
+        (g_repo / "src" / "a.py").write_text(f"def helper_fn(x): return x + {i}\n", encoding="utf-8")
+        (g_repo / "src" / "b.py").write_text(f"from src.a import helper_fn\nY = helper_fn({i})\n", encoding="utf-8")
+        _git(g_repo, "add", "src/a.py", "src/b.py")
+        _git(g_repo, "commit", "-qm", f"c{i}")
+    g_head = _git(g_repo, "rev-parse", "HEAD")
+    dedup_res = RS.analyze_repo(str(g_repo), paths=["src/a.py", "./src/a.py"], base_sha=g_head)
+    assert dedup_res["queried_paths"] == ["src/a.py"]
+    assert len(dedup_res["cochange"]) == 1

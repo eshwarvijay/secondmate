@@ -37,7 +37,14 @@ VERDICT_WATCH = "watch"
 VERDICT_KEEP = "keep"
 
 REPORT_HEADER = "\t".join(["lens_id", "role", "runs", "confirmed", "noise", "missing", "precision", "verdict"])
-_LENS_TAG_RE = re.compile(r"\[(?:lens:)?([a-z0-9_-]+/[a-z0-9_-]+)\]", re.I)
+_EXPLICIT_LENS_TAG_RE = re.compile(r"\[lens:([a-z0-9_-]+/[a-z0-9_-]+)\]", re.I)
+_BARE_BRACKET_LENS_RE = re.compile(r"\[([a-z0-9_-]+/[a-z0-9_-]+)\]", re.I)
+
+
+def _strict_json_loads(text: str):
+    def _bad_const(val: str):
+        raise ValueError(f"non-standard JSON constant {val!r}")
+    return json.loads(text, parse_constant=_bad_const)
 
 
 def _warn(msg: str) -> None:
@@ -155,7 +162,7 @@ def _read_jsonl_records(path: pathlib.Path) -> List[Dict[str, object]]:
         if not line.strip():
             continue
         try:
-            rec = json.loads(line)
+            rec = _strict_json_loads(line)
         except ValueError:
             _warn(f"{path}:{lineno}: invalid JSON -- row excluded from all counts")
             continue
@@ -167,6 +174,13 @@ def _read_jsonl_records(path: pathlib.Path) -> List[Dict[str, object]]:
 
 
 def _read_team_event_records(events_root: pathlib.Path, kind: str) -> List[Dict[str, object]]:
+    er_str = str(events_root)
+    if os.path.lexists(er_str):
+        erst = os.lstat(er_str)
+        if stat.S_ISLNK(erst.st_mode) or not stat.S_ISDIR(erst.st_mode):
+            raise OSError(f"team events root is a symlink or non-directory: {events_root}")
+    else:
+        return []
     kdir = events_root / kind
     k_str = str(kdir)
     if not os.path.lexists(k_str):
@@ -184,28 +198,38 @@ def _read_team_event_records(events_root: pathlib.Path, kind: str) -> List[Dict[
         if text is None:
             continue
         try:
-            rec = json.loads(text)
+            rec = _strict_json_loads(text)
         except ValueError:
             _warn(f"{fpath}: invalid JSON event -- excluded from all counts")
             continue
         if not isinstance(rec, dict):
             _warn(f"{fpath}: event is not a JSON object -- excluded from all counts")
             continue
+        stem = fname[:-5]
         eid = rec.get("event_id")
-        if isinstance(eid, str) and eid:
-            if eid in seen_ids:
-                continue
-            seen_ids.add(eid)
+        ekind = rec.get("event_kind")
+        if (eid is not None and eid != stem) or (ekind is not None and ekind != kind):
+            _warn(f"{fpath}: mismatched event_id/event_kind metadata -- excluded from all counts")
+            continue
+        dedup_key = eid if (isinstance(eid, str) and eid) else stem
+        if dedup_key in seen_ids:
+            continue
+        seen_ids.add(dedup_key)
         rows.append(rec)
     return rows
 
 
-def _extract_tagged_lenses(finding_text: str) -> List[str]:
+def _extract_tagged_lenses(finding_text: str, real_set: Set[str]) -> List[str]:
     found: List[str] = []
     seen: Set[str] = set()
-    for m in _LENS_TAG_RE.finditer(finding_text or ""):
+    for m in _EXPLICIT_LENS_TAG_RE.finditer(finding_text or ""):
         lid = m.group(1).lower()
         if lid not in seen:
+            seen.add(lid)
+            found.append(lid)
+    for m in _BARE_BRACKET_LENS_RE.finditer(finding_text or ""):
+        lid = m.group(1).lower()
+        if lid in real_set and lid not in seen:
             seen.add(lid)
             found.append(lid)
     return found
@@ -284,6 +308,8 @@ def collect_lens_curation(
                 _note_lens(lid, noise_by_id)
 
     # 3. Fold committed audit/reviews/*.json attestations
+    att_runs_by_id: Counter = Counter()
+    att_total_runs = 0
     reviews_dir = audit_dir / "reviews"
     if os.path.lexists(str(reviews_dir)):
         rst = os.lstat(str(reviews_dir))
@@ -297,7 +323,7 @@ def collect_lens_curation(
             if rtext is None:
                 continue
             try:
-                att = json.loads(rtext)
+                att = _strict_json_loads(rtext)
             except ValueError:
                 _warn(f"{rpath}: invalid JSON attestation -- excluded")
                 continue
@@ -311,17 +337,18 @@ def collect_lens_curation(
                     continue
                 lc = r_obj.get("lens_coverage")
                 active = sorted(k for k, v in (lc or {}).items() if isinstance(k, str) and v is True) if isinstance(lc, dict) else []
-                # Only add run counts from attestations when cov_records was empty so local runs aren't double-counted if both exist;
-                # wait: attestations have per-round fail->pass findings! Track attestation rounds in runs_by_id when cov_records is empty.
-                if not cov_records and active:
-                    total_runs += 1
+                if active:
+                    att_total_runs += 1
                     for lid in active:
-                        _note_lens(lid, runs_by_id)
+                        if lid in real_set:
+                            att_runs_by_id[lid] += 1
+                        else:
+                            orphan_refs[lid] += 1
                 if r_obj.get("verdict") == "fail" and final_passed:
                     for ftext in r_obj.get("findings") or []:
                         if not isinstance(ftext, str):
                             continue
-                        tagged = _extract_tagged_lenses(ftext)
+                        tagged = _extract_tagged_lenses(ftext, real_set)
                         if tagged:
                             for lid in tagged:
                                 _note_lens(lid, confirmed_by_id)
@@ -329,6 +356,12 @@ def collect_lens_curation(
                             _note_lens(active[0], confirmed_by_id)
                         else:
                             unattributed_findings += 1
+
+    # Reconcile run floor from attestations so mixed cov_ledger + reviews never yields runs < att_runs
+    total_runs = max(total_runs, att_total_runs)
+    for lid, cnt in att_runs_by_id.items():
+        if runs_by_id[lid] < cnt:
+            runs_by_id[lid] = cnt
 
     # 4. Fold optional --pr-state JSON files (single state or history array, deduped by repo+pr+version)
     seen_states: Set[Tuple[str, int, int]] = set()
@@ -338,7 +371,7 @@ def collect_lens_curation(
         if ptext is None:
             raise FileNotFoundError(f"--pr-state file not found: {pfile}")
         try:
-            pdata = json.loads(ptext)
+            pdata = _strict_json_loads(ptext)
         except ValueError as exc:
             raise OSError(f"--pr-state {pfile} is not valid JSON: {exc}") from exc
         items = pdata if isinstance(pdata, list) else ([pdata] if isinstance(pdata, dict) else None)
@@ -346,9 +379,22 @@ def collect_lens_curation(
             raise OSError(f"--pr-state {pfile} must be a JSON object or array of state objects")
         for st in items:
             if not isinstance(st, dict):
-                _warn(f"{pfile}: non-object entry in state list -- skipped")
-                continue
-            key = (str(st.get("repository", "")), int(st.get("pr_number", 0) or 0), int(st.get("review_version", 0) or 0))
+                raise OSError(f"--pr-state {pfile}: every state entry must be a JSON object")
+            raw_repo = st.get("repository", "")
+            raw_pr = st.get("pr_number", 0)
+            raw_ver = st.get("review_version", 0)
+            if not isinstance(raw_repo, str):
+                raise OSError(f"--pr-state {pfile}: 'repository' must be a string")
+            if raw_pr is None:
+                raw_pr = 0
+            if raw_ver is None:
+                raw_ver = 0
+            if type(raw_pr) is not int or type(raw_ver) is not int or raw_pr < 0 or raw_ver < 0:
+                raise OSError(f"--pr-state {pfile}: 'pr_number' and 'review_version' must be non-negative integers")
+            for list_field in ("open_findings", "waived_findings", "waivers", "ungrounded_finding_ids", "resolved_finding_ids"):
+                if list_field in st and st[list_field] is not None and not isinstance(st[list_field], list):
+                    raise OSError(f"--pr-state {pfile}: {list_field!r} must be a list")
+            key = (raw_repo, raw_pr, raw_ver)
             if key != ("", 0, 0):
                 if key in seen_states:
                     continue
@@ -360,7 +406,7 @@ def collect_lens_curation(
     counted_resolved_fids: Set[str] = set()
     counted_noise_fids: Set[str] = set()
 
-    state_objs.sort(key=lambda s: (str(s.get("repository", "")), int(s.get("pr_number", 0) or 0), int(s.get("review_version", 0) or 0)))
+    state_objs.sort(key=lambda s: (str(s.get("repository", "")), int(s.get("pr_number") or 0), int(s.get("review_version") or 0)))
     for st in state_objs:
         lc = st.get("lens_coverage")
         active = sorted(k for k, v in (lc or {}).items() if isinstance(k, str) and v is True) if isinstance(lc, dict) else []
@@ -382,7 +428,7 @@ def collect_lens_curation(
                 if not isinstance(fid, str) or not isinstance(ftext, str):
                     continue
                 if fid not in fid_to_lenses:
-                    tagged = _extract_tagged_lenses(ftext)
+                    tagged = _extract_tagged_lenses(ftext, real_set)
                     if tagged:
                         fid_to_lenses[fid] = tagged
                     elif len(active) == 1:
@@ -535,8 +581,8 @@ def _selfcheck() -> int:
                         "review_version": 1,
                         "lens_coverage": {"qa/sharp": True, "qa/silent": True},
                         "open_findings": [
-                            {"id": "F-111111111111", "text": "src/a.py:1 [lens:qa/sharp] real bug"},
-                            {"id": "F-222222222222", "text": "src/b.py:2 untagged multi-lens finding"},
+                            {"id": "F-aaaaaaaaaaaa", "text": "src/a.py:1 [lens:qa/sharp] real bug"},
+                            {"id": "F-bbbbbbbbbbbb", "text": "src/b.py:2 untagged multi-lens finding"},
                         ],
                     },
                     {
@@ -552,8 +598,8 @@ def _selfcheck() -> int:
                         "review_version": 2,
                         "lens_coverage": {"qa/sharp": True, "qa/silent": True},
                         "open_findings": [],
-                        "waived_findings": [{"id": "F-222222222222", "text": "src/b.py:2 untagged multi-lens finding"}],
-                        "resolved_finding_ids": ["F-111111111111"],
+                        "waived_findings": [{"id": "F-bbbbbbbbbbbb", "text": "src/b.py:2 untagged multi-lens finding"}],
+                        "resolved_finding_ids": ["F-aaaaaaaaaaaa"],
                     },
                 ]),
                 encoding="utf-8",
@@ -643,7 +689,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         data = collect_lens_curation(pathlib.Path(repo_arg), _lenses_dir(), pr_states)
-    except OSError as exc:
+    except (OSError, ValueError, TypeError) as exc:
         _fatal(f"cannot run at all: {exc}")
 
     if json_mode:

@@ -191,10 +191,11 @@ def _parse_commit_history(
         repo,
         "log",
         "--no-merges",
+        "--no-renames",
         f"-n{max_commits}",
         "--no-ext-diff",
         "--no-textconv",
-        "--pretty=format:SMCOMMIT%x00%H%x00",
+        "--pretty=format:%x00SMCOMMIT%x00%H%x00",
         "-z",
         "--name-only",
         commit_sha,
@@ -229,19 +230,16 @@ def _parse_commit_history(
     n = len(tokens)
     while i < n:
         tok = tokens[i]
-        # Format emits "SMCOMMIT\0<sha>\0<file1>\0<file2>\0SMCOMMIT\0<sha>..."
-        # Note: git log -z separates commits with either \0 or \nSMCOMMIT depending on empty file list.
         text = tok.decode("utf-8", "replace")
-        if text == "SMCOMMIT" or text.endswith("\nSMCOMMIT"):
-            prefix = text[: -len("SMCOMMIT")].strip("\r\n")
-            if prefix:
-                cur_files.append(prefix)
-            _flush(cur_files)
-            cur_files = []
-            commits_scanned += 1
-            i += 2  # skip commit SHA token
-            continue
-        cleaned = text.strip("\r\n")
+        if text == "SMCOMMIT" and (i + 1) < n:
+            cand_sha = tokens[i + 1].decode("utf-8", "replace").strip()
+            if SHA_RE.match(cand_sha):
+                _flush(cur_files)
+                cur_files = []
+                commits_scanned += 1
+                i += 2  # skip SMCOMMIT and commit SHA token
+                continue
+        cleaned = text.lstrip("\r\n") if text.startswith(("\n", "\r")) else text
         if cleaned:
             cur_files.append(cleaned)
         i += 1
@@ -309,10 +307,10 @@ def analyze_repo(
     include_hotspots_and_callers: bool = True,
 ) -> Dict[str, object]:
     _validate_team_mode()
-    if not isinstance(max_commits, int) or not (1 <= max_commits <= MAX_COMMITS_CAP):
-        raise ValueError(f"invalid --max-commits {max_commits}: must be 1..{MAX_COMMITS_CAP}")
+    if type(max_commits) is not int or not (1 <= max_commits <= MAX_COMMITS_CAP):
+        raise ValueError(f"invalid --max-commits {max_commits!r}: must be an int in 1..{MAX_COMMITS_CAP}")
     runner = git_runner or _default_git_runner
-    queried = [_normalize_query_path(p) for p in (paths or [])]
+    queried = list(dict.fromkeys(_normalize_query_path(p) for p in (paths or [])))
     queried_set = set(queried)
 
     commit_sha = _resolve_commit(str(repo), base_sha, runner)

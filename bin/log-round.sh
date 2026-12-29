@@ -223,15 +223,15 @@ task, round_, maker, verdict, cost, duration, n_tags, n_lessons, n_conf, *rest =
 n_tags, n_lessons, n_conf = int(n_tags), int(n_lessons), int(n_conf)
 tags = rest[:n_tags]
 lesson_ids = rest[n_tags:n_tags + n_lessons]
-confirmed = rest[n_tags + n_lessons:n_tags + n_lessons + n_conf]
-rejected = rest[n_tags + n_lessons + n_conf:]
+confirmed = [c for c in rest[n_tags + n_lessons:n_tags + n_lessons + n_conf] if c.strip()]
+rejected = [r for r in rest[n_tags + n_lessons + n_conf:] if r.strip()]
 rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "task": task, "round": int(round_),
        "maker": maker, "verdict": verdict, "tags": [t for t in tags if t],
        "lesson_ids": [l for l in lesson_ids if l]}
 if confirmed:
-    rec["confirmed_lenses"] = [c for c in confirmed if c]
+    rec["confirmed_lenses"] = confirmed
 if rejected:
-    rec["rejected_lenses"] = [r for r in rejected if r]
+    rec["rejected_lenses"] = rejected
 if cost:
     rec["cost"] = float(cost)
 if duration:
