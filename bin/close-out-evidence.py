@@ -8,7 +8,7 @@ Phase 2 acts in order: worktree removal -> `git branch -d` -> token-auth claim r
 stops the chain (later resources kept) and exits 4 (PARTIAL). Exit 0 only when every step succeeded.
 No --force, no reset, no discard anywhere.
 """
-import argparse, hmac, json, os, re, subprocess, sys
+import argparse, hmac, json, os, re, stat, subprocess, sys
 
 sys.dont_write_bytecode = True
 
@@ -292,30 +292,44 @@ def main():
         try:
             sec_dir = os.path.join(wt, ".secondmate")
             def_src = os.path.join(sec_dir, "deferred.md")
-            if not os.path.islink(sec_dir) and os.path.lexists(def_src) and not os.path.islink(def_src):
-                fd = os.open(def_src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                try:
-                    raw_def = os.read(fd, 65537)
-                finally:
-                    os.close(fd)
-                if 0 < len(raw_def) <= 65536 and b"\x00" not in raw_def:
-                    crc, cout, _ = git(a.repo, "rev-parse", "--git-common-dir")
-                    if crc == 0 and cout.strip():
-                        cdir = cout.strip()
-                        if not os.path.isabs(cdir):
-                            cdir = os.path.join(top, cdir)
-                        ddir = os.path.join(real(cdir), "secondmate-deferred")
-                        if not os.path.islink(ddir):
-                            os.makedirs(ddir, mode=0o700, exist_ok=True)
-                            dst = os.path.join(ddir, f"{a.task_id}.md")
-                            if not os.path.islink(dst):
-                                tmp = os.path.join(ddir, f".tmp-{os.getpid()}-{a.task_id}.md")
-                                wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                                try:
-                                    os.write(wfd, raw_def)
-                                finally:
-                                    os.close(wfd)
-                                os.replace(tmp, dst)
+            if not os.path.islink(wt) and os.path.lexists(sec_dir) and not os.path.islink(sec_dir) and os.path.lexists(def_src):
+                lst = os.lstat(def_src)
+                if stat.S_ISREG(lst.st_mode) and not stat.S_ISLNK(lst.st_mode):
+                    fd = os.open(def_src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                    try:
+                        fst = os.fstat(fd)
+                        if stat.S_ISREG(fst.st_mode) and (fst.st_dev, fst.st_ino) == (lst.st_dev, lst.st_ino):
+                            chunks = []
+                            tot = 0
+                            while tot <= 65536:
+                                buf = os.read(fd, 65537 - tot)
+                                if not buf:
+                                    break
+                                chunks.append(buf)
+                                tot += len(buf)
+                            raw_def = b"".join(chunks)
+                        else:
+                            raw_def = b""
+                    finally:
+                        os.close(fd)
+                    if 0 < len(raw_def) <= 65536 and b"\x00" not in raw_def:
+                        crc, cout, _ = git(a.repo, "rev-parse", "--git-common-dir")
+                        if crc == 0 and cout.strip():
+                            cdir = cout.strip()
+                            if not os.path.isabs(cdir):
+                                cdir = os.path.join(top, cdir)
+                            ddir = os.path.join(real(cdir), "secondmate-deferred")
+                            if not os.path.islink(ddir):
+                                os.makedirs(ddir, mode=0o700, exist_ok=True)
+                                dst = os.path.join(ddir, f"{a.task_id}.md")
+                                if not os.path.islink(dst):
+                                    tmp = os.path.join(ddir, f".tmp-{os.getpid()}-{a.task_id}.md")
+                                    wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                                    try:
+                                        os.write(wfd, raw_def)
+                                    finally:
+                                        os.close(wfd)
+                                    os.replace(tmp, dst)
         except OSError as exc:
             print(f"WARNING: deferred observations harvest failed for {wt} ({exc}); continuing teardown", file=sys.stderr)
         if funes_mem == "1":

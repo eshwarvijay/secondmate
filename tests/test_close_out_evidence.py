@@ -514,3 +514,24 @@ def test_mark_maker_deferred_observations_stay_clean_through_gate_closeout_and_a
     decision_text = (env_rig.repo / "audit" / "decision" / "2026-01-15--def-e2e.md").read_text(encoding="utf-8")
     assert "## Deferred Out-of-Scope Observations" in decision_text
     assert "pre-existing edge case" in decision_text
+
+
+@pytest.mark.parametrize("team_mode", ["0", "1"])
+def test_closeout_skips_fifo_deferred_without_blocking(tmp_path, team_mode):
+    env_rig = Env(tmp_path, name="def-fifo")
+    env_rig.make_task(merged=True)
+    marker_home = tmp_path / "home"
+    marker_home.mkdir()
+    run_env = dict(env_rig.env, HOME=str(marker_home), SM_TEAM_MODE=team_mode, SM_FUNES_MEMORY="0")
+    sh("bash", ROOT / "bin" / "mark-maker.sh", "--cwd", env_rig.wt, env=run_env)
+    sec_dir = env_rig.wt / ".secondmate"
+    sec_dir.mkdir()
+    os.mkfifo(str(sec_dir / "deferred.md"))
+
+    p = subprocess.run(
+        ["bash", str(SCRIPT), "--repo", str(env_rig.repo), "--task-id", env_rig.name, "--owner", "o",
+         "--token", env_rig.token, "--base", "origin/main", "--backend", "git"],
+        env=run_env, capture_output=True, text=True, timeout=15,
+    )
+    assert p.returncode == 0, f"FIFO blocked or failed close-out: {p.stdout}\n{p.stderr}"
+    assert not (env_rig.repo / ".git" / "secondmate-deferred" / "def-fifo.md").exists()

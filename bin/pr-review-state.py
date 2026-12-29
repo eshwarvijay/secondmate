@@ -93,6 +93,30 @@ def _waivers(v):
     if not (isinstance(v, list) and all(isinstance(w, dict) and isstr(w.get("finding_id")) and FID.fullmatch(w["finding_id"]) and isstr(w.get("login"))
                                         and (isint(w.get("comment_id")) or isstr(w.get("comment_id"))) and isstr(w.get("reason", "")) for w in v)): return None
     return [{"finding_id": w["finding_id"], "comment_id": w["comment_id"], "login": w["login"], "reason": w.get("reason", "")} for w in v]
+def _has_location(text):
+    if "[NOLOC]" in text:
+        return True
+    for m in re.finditer(r"[^\s:]+:\d+(?:,\d+)*", text):
+        cand = m.group(0)
+        if cand.startswith("//") or not any(c.isalpha() for c in cand):
+            continue
+        return True
+    return False
+
+def _valid_owner_decision(item):
+    if not isstr(item) or not item.strip() or len(item) > 500 or "```" in item:
+        return False
+    for ch in item:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F) or ch in ("\u2028", "\u2029") or ("\ud800" <= ch <= "\udfff"):
+            return False
+    return _has_location(item)
+
+def _owner_decisions(v):
+    if not (isinstance(v, list) and len(v) <= 20 and all(_valid_owner_decision(x) for x in v)):
+        return None
+    return list(v)
+
 def _ids(v): return v if isinstance(v, list) and all(isstr(x) for x in v) else None
 def _lens(v): return v if isinstance(v, dict) and all(isstr(k) and isinstance(x, bool) for k, x in v.items()) else None
 def _cur(v): return v if valid_cursor(v) else None
@@ -103,7 +127,7 @@ OPT = {"waived_findings": _findings, "waivers": _waivers, "lens_coverage": _lens
        "still_open_finding_ids": _ids, "superseded_finding_ids": _ids, "new_finding_ids": _ids, "base_sha": _str, "jira_key": _str, "mode": _str,
        "tests": _str, "workflow_run_id": _str, "comment_url": _str, "reason": _str, "comment_id": _int0, "parent_comment_id": _int0,
        "findings_truncated": lambda v: v if isinstance(v, bool) else None, "verdict": _in(*VALID), "final_verdict": _in(*VALID),
-       "prior_relation": _in("ancestor", "rewritten", "unknown"), "ungrounded_finding_ids": _ids, "owner_decisions": _ids}
+       "prior_relation": _in("ancestor", "rewritten", "unknown"), "ungrounded_finding_ids": _ids, "owner_decisions": _owner_decisions}
 def sanitize(state):
     """Return a fresh, fully type-checked copy of a persisted state, or None. A bad required field rejects the state;
     a bad optional field is dropped. Nothing downstream ever sees an unvalidated field."""
@@ -228,12 +252,16 @@ def final_envelope(report):
     data = json.loads(blocks[-1])
     if data.get("verdict") not in VALID or not isinstance(data.get("findings"), list):
         raise ValueError("checker report has invalid verdict/findings")
-    for key in ("resolved_finding_ids", "still_open_finding_ids", "superseded_finding_ids", "owner_decisions"):
+    for key in ("resolved_finding_ids", "still_open_finding_ids", "superseded_finding_ids"):
         if key in data and (not isinstance(data[key], list) or not all(isinstance(x, str) for x in data[key])):
             raise ValueError(f"{key} must be a list of strings")
     if "owner_decisions" in data:
-        if len(data["owner_decisions"]) > 20 or any(not x.strip() or len(x) > 500 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in x) for x in data["owner_decisions"]):
-            raise ValueError("owner_decisions entries must be bounded single-line non-empty strings")
+        clean_od = _owner_decisions(data["owner_decisions"])
+        if clean_od is None:
+            data["_bad_owner_decisions"] = True
+            data["owner_decisions"] = []
+        else:
+            data["owner_decisions"] = clean_od
     return data
 
 def finding_id(jira, finding):
@@ -241,15 +269,27 @@ def finding_id(jira, finding):
 
 def _defect_class(finding):
     low = (finding or "").lower()
-    if any(k in low for k in ("sql injection", "sqli", "command injection", "shell injection", "xss", "template injection", "redteam/injection", "argument injection", "flag injection")):
+    if any(k in low for k in (
+        "sql injection", "sqli", "command injection", "shell injection", "code injection",
+        "rce", "remote code execution", "eval(", "exec(", "shell=true", "xss", "ssti",
+        "template injection", "crlf", "header injection", "header splitting", "ldap injection",
+        "xpath injection", "nosql injection", "redteam/injection", "argument injection",
+        "flag injection", "path traversal", "directory traversal", "../", "..\\",
+        "arbitrary file", "symlink", "zip-slip", "zip slip",
+    )):
         return "injection"
-    if any(k in low for k in ("access-control", "access control", "idor", "rbac", "authz", "unauthorized", "privilege escalation", "tenant", "unauthenticated", "bypass auth")):
+    if any(k in low for k in (
+        "access-control", "access control", "idor", "rbac", "authz", "authn", "unauthorized",
+        "unauthenticated", "auth bypass", "authentication bypass", "bypass auth", "missing auth",
+        "privilege", "tenant", "jwt", "alg:none", "session fixation", "csrf",
+        "cross-site request forgery", "mass assignment", "redteam/access-control", "redteam/",
+    )):
         return "access-control"
-    if any(k in low for k in ("ssrf", "xxe", "server-side-requests", "open redirect")):
+    if any(k in low for k in ("ssrf", "xxe", "server-side-requests", "open redirect", "redteam/server-side-requests")):
         return "ssrf-xxe"
-    if any(k in low for k in ("deserializ", "pickle", "unsafe yaml", "prototype pollution")):
+    if any(k in low for k in ("deserializ", "pickle", "unsafe yaml", "prototype pollution", "redteam/deserialization")):
         return "deserialization"
-    if any(k in low for k in ("secret", "api key", "token leak", "credential", "supply-chain", "unpinned")):
+    if any(k in low for k in ("secret", "api key", "token leak", "credential", "supply-chain", "unpinned", "redteam/secrets-supply-chain")):
         return "secrets-supply-chain"
     if any(k in low for k in ("prompt injection", "prompt-injection", "redteam/llm", "untrusted prompt")):
         return "llm-security"
@@ -380,7 +420,7 @@ def render(args):
     verdict = envelope["verdict"]
     # Fail closed: the strict verdict.py result (pass|fail, anything else = error) bounds the gate. The ONLY way final is more
     # permissive than strict is: strict fail + envelope fail + >=1 blocking finding + every blocking finding waived.
-    strict = args.checker_verdict if args.checker_verdict in ("pass", "fail") else "error"
+    strict = "error" if envelope.get("_bad_owner_decisions") else (args.checker_verdict if args.checker_verdict in ("pass", "fail") else "error")
     if strict == "pass": effective = verdict
     elif strict == "fail" and verdict == "fail" and blocking and not open_findings: effective = "pass"
     else: effective = strict

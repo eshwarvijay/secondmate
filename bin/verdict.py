@@ -236,12 +236,11 @@ MAX_OWNER_DECISION_CHARS = 500
 def _valid_single_line_text(item, max_chars=MAX_OWNER_DECISION_CHARS):
     if not isinstance(item, str):
         return False
-    stripped = item.strip()
-    if not stripped or len(stripped) > max_chars:
+    if not item.strip() or len(item) > max_chars or "```" in item:
         return False
     for ch in item:
         code = ord(ch)
-        if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F) or ("\ud800" <= ch <= "\udfff"):
+        if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F) or ch in ("\u2028", "\u2029") or ("\ud800" <= ch <= "\udfff"):
             return False
     return True
 
@@ -372,11 +371,14 @@ def main(argv):
         vw_od, cd_od, env_od = read_verdict_with_envelope(od_pass)
         assert (vw_od, cd_od) == ("pass", 0) and env_od["owner_decisions"] == ["src/shipping.py:14 spec silent on boundary == 50.00"]
         assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":["[NOLOC] spec silent on retry cap"]}\n```') == ("pass", 0)
-        # Invalid owner_decisions (non-list, non-string, unlocated, newline/control chars) fails closed -> ambiguous
+        # Invalid owner_decisions (non-list, non-string, unlocated, newline/control chars, Unicode line sep, padded >500, backticks) fails closed -> ambiguous
         assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":"not-a-list"}\n```') == ("ambiguous", 2)
         assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":[123]}\n```') == ("ambiguous", 2)
         assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":["unlocated decision text"]}\n```') == ("ambiguous", 2)
         assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":["src/a.py:1 line1\\nline2"]}\n```') == ("ambiguous", 2)
+        assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":["src/a.py:1 line1\\u2028line2"]}\n```') == ("ambiguous", 2)
+        assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":["' + (" " * 50) + "src/a.py:1 " + ("x" * 460) + '"]}\n```') == ("ambiguous", 2)
+        assert rv('{"verdict":"pass","findings":[],"owner_decisions":["src/a.py:1 ```"]}') == ("ambiguous", 2)
         assert rv('{"verdict":"pass","findings":[],"owner_decisions":"bad-bare"}') == ("ambiguous", 2)
         
         # Test lens coverage
@@ -486,7 +488,6 @@ def main(argv):
             with open(tmp_path) as f:
                 lines = f.readlines()
                 assert len(lines) == 1
-                import json
                 record = json.loads(lines[0])
                 assert record["requested"] == ["redteam"]
                 assert record["covered"] == ["redteam"]
@@ -627,6 +628,26 @@ def main(argv):
             os.chdir(prev_cwd)
         assert path_from_worktree == path_from_primary, (
             f"ledger path changed with cwd: {path_from_worktree} != {path_from_primary}")
+
+        # Real CLI subprocess tests for --owner-decisions (non-empty, empty, and malformed)
+        od_cli = subprocess.run(
+            [sys.executable, __file__, "--owner-decisions"],
+            input=b'prose\n```json\n{"verdict":"pass","findings":[],"owner_decisions":["src/a.py:1 spec silent on == 50.00"]}\n```\n',
+            capture_output=True,
+        )
+        assert od_cli.returncode == 0 and json.loads(od_cli.stdout.decode()) == ["src/a.py:1 spec silent on == 50.00"], od_cli
+        od_empty_cli = subprocess.run(
+            [sys.executable, __file__, "--owner-decisions"],
+            input=b'```json\n{"verdict":"pass","findings":[]}\n```\n',
+            capture_output=True,
+        )
+        assert od_empty_cli.returncode == 0 and json.loads(od_empty_cli.stdout.decode()) == [], od_empty_cli
+        od_bad_cli = subprocess.run(
+            [sys.executable, __file__, "--owner-decisions"],
+            input=b'```json\n{"verdict":"pass","findings":[],"owner_decisions":["unlocated"]}\n```\n',
+            capture_output=True,
+        )
+        assert od_bad_cli.returncode == 2 and json.loads(od_bad_cli.stdout.decode()) == [], od_bad_cli
 
         print("ok")
         return

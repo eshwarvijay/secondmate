@@ -741,6 +741,23 @@ def _selfcheck_live():
             "batch-lens: verdict=fail findings=1 files=1 lenses=qa/coverage,risk-flagging"), (
             f"digest must surface lens_coverage's own lens names, got {brec_lens['batch'][0]['digest']!r}")
 
+        # owner_decisions=N is surfaced in batch digest ONLY when owner_decisions is non-empty
+        v_od = vdir / "od.out"
+        v_od.write_text("```json\n" +
+                         '{"verdict":"pass","findings":[],"owner_decisions":["src/a.py:3 spec silent"],'
+                         '"lens_coverage":{"qa/coverage":true}}' + "\n```\n")
+        entries_od = pathlib.Path(tmpdir) / "entries_od.json"
+        entries_od.write_text(json.dumps([
+            {"task_id": "batch-od", "checked_sha": "sha-od", "checker_verdict_path": str(v_od)},
+        ]))
+        code, bdid_od, _bdid_od_tok, _ = mk(["hold", "--task", "batch-od-1", "--q", "merge?",
+                                              "--entries-file", str(entries_od)])
+        assert code == 0
+        brec_od = next(r for r in _recs() if r["ev"] == "hold" and r["id"] == bdid_od)
+        assert brec_od["batch"][0]["digest"] == (
+            "batch-od: verdict=pass findings=0 files=0 lenses=qa/coverage owner_decisions=1"), (
+            f"digest must append owner_decisions=1 when non-empty, got {brec_od['batch'][0]['digest']!r}")
+
         # --entries-file and --sha are mutually exclusive.
         code, _, exc = _run(["hold", "--task", "t", "--q", "q", "--sha", "x",
                               "--entries-file", str(entries_file)])

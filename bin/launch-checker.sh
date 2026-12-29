@@ -25,6 +25,7 @@ export CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 
 if [ "${1:-}" = "--selfcheck" ]; then
   _mc="$(mktemp -d)"
+  trap 'unlink "$_mc/models.json" 2>/dev/null || true; rmdir "$_mc" 2>/dev/null || true' EXIT
   cat > "$_mc/models.json" <<'EOF'
 { "version": 1,
   "models": {
@@ -56,10 +57,13 @@ EOF
   echo "$out" | grep -aq 'untrusted_live_diff_'       || { echo "FAIL: live diff untrusted fence missing"; fails=1; }
   # Raw source spec / AC injection (--raw-spec / --raw-spec-text): verbatim reference before the supervisor addendum.
   echo "RAW-FILE-AC-789" > "$t/raw-ac.md"
-  out="$(SM_CHECKER_DRYRUN=1 "$0" --addendum-text "SUPERVISOR-SPEC-456" --raw-spec "$t/raw-ac.md" --raw-spec-text "RAW-INLINE-AC-123" -- -p q 2>&1)" || { echo "FAIL: dryrun errored for --raw-spec"; fails=1; }
+  echo "PRIOR-ROUND-NOTE-321" > "$t/prior.md"
+  out="$(SM_LAST_VERDICT="$t/prior.md" SM_CHECKER_DRYRUN=1 "$0" --addendum-text "SUPERVISOR-SPEC-456" --raw-spec "$t/raw-ac.md" --raw-spec-text "RAW-INLINE-AC-123" -- -p q 2>&1)" || { echo "FAIL: dryrun errored for --raw-spec"; fails=1; }
   echo "$out" | grep -aq 'RAW SOURCE SPEC'            || { echo "FAIL: raw spec header missing"; fails=1; }
   echo "$out" | grep -aq 'AC-1..AC-N'                 || { echo "FAIL: AC-1..AC-N requirement coverage instruction missing"; fails=1; }
   echo "$out" | grep -aq 'untrusted_raw_spec_'        || { echo "FAIL: raw spec untrusted fence missing"; fails=1; }
+  echo "$out" | grep -aq 'untrusted_prior_verdict_'   || { echo "FAIL: prior verdict untrusted fence missing"; fails=1; }
+  echo "$out" | grep -aq 'PRIOR-ROUND-NOTE-321'       || { echo "FAIL: prior verdict content missing"; fails=1; }
   echo "$out" | grep -aq 'RAW-FILE-AC-789'            || { echo "FAIL: --raw-spec file content not injected"; fails=1; }
   echo "$out" | grep -aq 'RAW-INLINE-AC-123'          || { echo "FAIL: --raw-spec-text content not injected"; fails=1; }
   rc=0; SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec --raw-spec /nonexistent-raw-spec-xyz -- -p q >/dev/null 2>&1 || rc=$?; [ "$rc" = 1 ] || { echo "FAIL: missing --raw-spec exit $rc (want 1)"; fails=1; }

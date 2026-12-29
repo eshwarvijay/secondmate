@@ -210,30 +210,67 @@ def _resolve_deferred_path(task_id, explicit_path=None):
     return None
 
 
+def _check_no_symlink_ancestors(path_str):
+    abs_p = os.path.abspath(path_str)
+    parts = [seg for seg in abs_p.split(os.sep) if seg]
+    cur = os.sep
+    for seg in parts:
+        cur = os.path.join(cur, seg)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            if cur in ("/var", "/tmp", "/etc"):
+                try:
+                    if os.readlink(cur) == f"private{cur}":
+                        cur = os.path.realpath(cur)
+                        continue
+                except OSError:
+                    pass
+            return False
+    return True
+
+
 def _read_deferred_safe(path_obj, required=False):
     if path_obj is None:
         return "", None
-    p_str = str(path_obj)
+    p_str = os.path.abspath(str(path_obj))
     if not os.path.lexists(p_str):
         if required:
             sys.exit(f"--deferred-file {p_str!r} does not exist")
         return "", None
-    if os.path.islink(p_str) or os.path.islink(os.path.dirname(os.path.abspath(p_str))):
+    if not _check_no_symlink_ancestors(p_str):
         sys.exit(f"refusing symlinked deferred observations path: {p_str!r}")
     try:
-        fd = os.open(p_str, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        lst = os.lstat(p_str)
+    except OSError as exc:
+        sys.exit(f"cannot stat deferred observations {p_str!r}: {exc}")
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        sys.exit(f"deferred observations path is not a regular non-symlink file: {p_str!r}")
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(p_str, flags)
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                sys.exit(f"deferred observations path is not a regular file: {p_str!r}")
-            raw = os.read(fd, 65537)
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+                sys.exit(f"deferred observations file changed or is not a regular file: {p_str!r}")
+            chunks = []
+            total = 0
+            while total <= 65536:
+                buf = os.read(fd, 65537 - total)
+                if not buf:
+                    break
+                chunks.append(buf)
+                total += len(buf)
+            raw = b"".join(chunks)
         finally:
             os.close(fd)
     except OSError as exc:
         sys.exit(f"cannot read deferred observations {p_str!r}: {exc}")
     if len(raw) > 65536 or b"\x00" in raw:
         sys.exit(f"deferred observations {p_str!r} exceeds 64 KiB cap or contains binary NUL bytes")
-    return raw.decode("utf-8", errors="replace").strip(), path_obj
+    return raw.decode("utf-8", errors="replace").strip(), (p_str, (lst.st_dev, lst.st_ino))
 
 
 def cmd_add(args):
@@ -277,8 +314,12 @@ def cmd_add(args):
         ll.atomic_write(str(path), content)
         reindex()
     if deferred_unlink is not None:
+        ul_path, ul_dev_ino = deferred_unlink
         try:
-            os.unlink(str(deferred_unlink))
+            if _check_no_symlink_ancestors(ul_path):
+                ul_st = os.lstat(ul_path)
+                if stat.S_ISREG(ul_st.st_mode) and not stat.S_ISLNK(ul_st.st_mode) and (ul_st.st_dev, ul_st.st_ino) == ul_dev_ino:
+                    os.unlink(ul_path)
         except OSError:
             pass
     print(f"wrote {path}")
@@ -906,6 +947,31 @@ def selfcheck():
         code, _ = _run(["add", "--type", "flow", "--task", "def-flow", "--date", "2026-01-03",
                          "--title", "bad", "--body-file", bf, "--deferred-file", str(def_staging)])
         assert code != 0, "--deferred-file must be rejected on --type flow"
+        # symlinked ancestor directory, FIFO, >64KiB, and NUL bytes are all rejected without unlinking external targets
+        ext_dir = pathlib.Path(tmpdir) / "outside_secret" / "sub"
+        ext_dir.mkdir(parents=True)
+        ext_secret = ext_dir / "secret.md"
+        ext_secret.write_text("TOP SECRET\n", encoding="utf-8")
+        sym_anc = pathlib.Path(tmpdir) / "sym_link"
+        os.symlink(str(ext_dir.parent), str(sym_anc))
+        code, _ = _run(["add", "--type", "decision", "--task", "def-sym", "--date", "2026-01-03",
+                         "--title", "sym", "--body-file", bf, "--deferred-file", str(sym_anc / "sub" / "secret.md")])
+        assert code != 0 and ext_secret.exists(), "symlinked ancestor must fail closed without unlinking target"
+        fifo_path = pathlib.Path(tmpdir) / "def-fifo.md"
+        os.mkfifo(str(fifo_path))
+        code, _ = _run(["add", "--type", "decision", "--task", "def-fifo", "--date", "2026-01-03",
+                         "--title", "fifo", "--body-file", bf, "--deferred-file", str(fifo_path)])
+        assert code != 0, "FIFO --deferred-file must fail closed immediately without blocking"
+        big_def = pathlib.Path(tmpdir) / "def-big.md"
+        big_def.write_bytes(b"a" * 65537)
+        code, _ = _run(["add", "--type", "decision", "--task", "def-big", "--date", "2026-01-03",
+                         "--title", "big", "--body-file", bf, "--deferred-file", str(big_def)])
+        assert code != 0 and big_def.exists(), ">64KiB --deferred-file must fail closed"
+        nul_def = pathlib.Path(tmpdir) / "def-nul.md"
+        nul_def.write_bytes(b"- a.py:1 \x00 bad\n")
+        code, _ = _run(["add", "--type", "decision", "--task", "def-nul", "--date", "2026-01-03",
+                         "--title", "nul", "--body-file", bf, "--deferred-file", str(nul_def)])
+        assert code != 0 and nul_def.exists(), "NUL-containing --deferred-file must fail closed"
 
         print("ok")
     finally:

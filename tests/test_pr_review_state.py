@@ -197,20 +197,33 @@ def test_structural_fingerprint_preserves_non_security_waiver_on_line_shift_with
 
 
 def test_security_finding_waiver_never_fuzzy_carries_across_code_shift(tmp_path):
-    sec_r1 = "src/auth.py:20 `run_query` SQL injection via unparameterized user_id filter"
-    sec_r2 = "src/auth.py:34 `run_query` SQL injection via unparameterized user_id filter"
-    assert S.finding_fingerprint("PROJ-1", sec_r1) == S.finding_fingerprint("PROJ-1", sec_r2)
-    c1 = render(tmp_path, report(tmp_path, "fail", [sec_r1]), name="s1.md")
-    st1 = S.parse_state(c1.read_text())
-    fid1 = st1["open_findings"][0]["id"]
-    waivers = write_json(tmp_path / "ws.json", [{"finding_id": fid1, "comment_id": 21, "login": "alice", "reason": "legacy"}])
-    prior1 = write_json(tmp_path / "ps.json", dict(st1, comment_id=20, prior_relation="rewritten"))
-    vout = tmp_path / "vs.txt"
-    c2 = render(tmp_path, report(tmp_path, "fail", [sec_r2]), "--prior", prior1, "--waivers", waivers, "--verdict-out", vout, name="s2.md").read_text()
-    st2 = S.parse_state(c2)
-    # Rewritten security finding MUST NOT auto-inherit old F-id waiver; requires fresh maintainer review
-    assert vout.read_text().strip() == "fail"
-    assert len(st2["open_findings"]) == 1 and st2["open_findings"][0]["id"] != fid1
+    samples = [
+        ("src/auth.py:20 `run_query` SQL injection via unparameterized user_id filter",
+         "src/auth.py:34 `run_query` SQL injection via unparameterized user_id filter"),
+        ("src/files.py:20 `read_upload` path traversal via ../ allows arbitrary file read",
+         "src/files.py:45 `read_upload` path traversal via ../ allows arbitrary file read"),
+        ("src/zip.py:20 `extract_bundle` zip-slip entry overwrites arbitrary files",
+         "src/zip.py:45 `extract_bundle` zip-slip entry overwrites arbitrary files"),
+        ("src/runner.py:20 `exec_hook` passes untrusted input to subprocess(shell=True) enabling RCE",
+         "src/runner.py:45 `exec_hook` passes untrusted input to subprocess(shell=True) enabling RCE"),
+        ("src/auth.py:20 `verify_jwt` accepts alg:none token allowing authentication bypass",
+         "src/auth.py:45 `verify_jwt` accepts alg:none token allowing authentication bypass"),
+        ("src/session.py:20 `transfer_funds` missing CSRF validation on state-changing POST endpoint",
+         "src/session.py:45 `transfer_funds` missing CSRF validation on state-changing POST endpoint"),
+    ]
+    for idx, (sec_r1, sec_r2) in enumerate(samples):
+        assert S._defect_class(sec_r1) in S.SECURITY_CLASSES, sec_r1
+        assert S.finding_fingerprint("PROJ-1", sec_r1) == S.finding_fingerprint("PROJ-1", sec_r2)
+        c1 = render(tmp_path, report(tmp_path, "fail", [sec_r1]), name=f"s1_{idx}.md")
+        st1 = S.parse_state(c1.read_text())
+        fid1 = st1["open_findings"][0]["id"]
+        waivers = write_json(tmp_path / f"ws_{idx}.json", [{"finding_id": fid1, "comment_id": 21, "login": "alice", "reason": "legacy"}])
+        prior1 = write_json(tmp_path / f"ps_{idx}.json", dict(st1, comment_id=20, prior_relation="rewritten"))
+        vout = tmp_path / f"vs_{idx}.txt"
+        c2 = render(tmp_path, report(tmp_path, "fail", [sec_r2]), "--prior", prior1, "--waivers", waivers, "--verdict-out", vout, name=f"s2_{idx}.md").read_text()
+        st2 = S.parse_state(c2)
+        assert vout.read_text().strip() == "fail", sec_r2
+        assert len(st2["open_findings"]) == 1 and st2["open_findings"][0]["id"] != fid1
 
 
 def test_owner_decisions_rendered_without_turning_pass_into_fail(tmp_path):
@@ -225,3 +238,13 @@ def test_owner_decisions_rendered_without_turning_pass_into_fail(tmp_path):
     assert vout.read_text().strip() == "pass"
     assert "### Owner decisions needed" in c and "&lt;!-- tag" in c
     assert st["owner_decisions"] == ["src/ship.py:12 spec silent on exact 50.00 threshold <!-- tag"]
+
+    # Malformed owner_decisions never crash render(), drop invalid entries, and fail closed to error
+    bad_rep = tmp_path / "od_bad.md"
+    bad_rep.write_text(
+        'prose\n```json\n{"verdict":"pass","findings":[],"owner_decisions":["unlocated item"],"diagnostic":""}\n```\n',
+        encoding="utf-8",
+    )
+    c_bad = render(tmp_path, bad_rep, "--checker-verdict", "pass", "--verdict-out", vout, name="od_bad.md").read_text()
+    st_bad = S.parse_state(c_bad)
+    assert vout.read_text().strip() == "error" and "owner_decisions" not in st_bad
