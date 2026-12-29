@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.58
+
+- Supervisor power tools (Wave 2):
+  - `bin/repo-signals.py`: deterministic stdlib git hotspot (`LOC + churn` percentile), historical co-change partner, and static caller radar reading strictly from git commit/tree objects (`-c core.fsmonitor=false -c core.hooksPath=/dev/null`), wired into `bin/build-supervisor-context.py` `overlaps()` from `--base-sha` history within hard token caps.
+  - `bin/lens-curator.py` (+ optional `--confirmed-lens` / `--rejected-lens` flags on `bin/log-round.sh`): read-only checker-lens precision & coverage curator (`noisy-candidate | watch | keep`) with multi-lens anti-contamination attribution.
+  - `bin/rule-table-sync.py`: zero-dependency stdlib `rule-table@1` verifier and SHA-256 sealer (`check`, `seal`, `impact`, `--selfcheck`) for `critical`-tier boundary/pricing/RBAC specs (`negative_controls`, `source_is_code_only`, and strict live-failing `known_violation` enforcement).
+
 ## 0.1.57
 
 - Checker & supervisor verification hardening: explicit untrusted-input prompt-injection boundary in `bin/checker-prompt.md` and nonce-delimited diff/prior-verdict/`--raw-spec` framing in `bin/launch-checker.sh`; caller-reachability counterevidence gate (`refuted by guard at <file:line>`) with explicit `redteam/*` external-boundary and client-side UI carve-outs.

@@ -18,7 +18,7 @@ def sh(args, **kw):
     return subprocess.run([str(a) for a in args], capture_output=True, text=True, **kw)
 
 
-@pytest.mark.parametrize("script", ["install-pig.sh", "install-ponytail.sh", "install-funes.sh", "install-trufflehog.sh", "init-repo-funes.sh", "preserve-worktree-traces.py", "verify-tools-integrity.sh", "run-pr-tests.sh"])
+@pytest.mark.parametrize("script", ["install-pig.sh", "install-ponytail.sh", "install-funes.sh", "install-trufflehog.sh", "init-repo-funes.sh", "preserve-worktree-traces.py", "verify-tools-integrity.sh", "run-pr-tests.sh", "repo-signals.py", "lens-curator.py", "rule-table-sync.py"])
 def test_selfchecks(script):
     r = sh([BIN / script, "--selfcheck"])
     assert r.returncode == 0 and "OK" in r.stdout + r.stderr or "SKIP" in r.stdout, (r.stdout, r.stderr)

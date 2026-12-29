@@ -5,7 +5,8 @@
 # entries (see bin/audit-log.py). Never rewrites prior lines -- same "append, never rewrite" convention.
 #
 #   log-round.sh --task ID --round N --maker claude|pi --verdict pass|fail|error|refused \
-#     [--tag TAG]... [--lesson-id ID]... [--cost N] [--duration N]
+#     [--tag TAG]... [--lesson-id ID]... [--confirmed-lens LENS]... [--rejected-lens LENS]... \
+#     [--cost N] [--duration N]
 #   log-round.sh --selfcheck
 #
 # Ledger path: $SM_METRICS_LEDGER, else ./audit/metrics.jsonl. --tag is repeatable (finding categories
@@ -159,12 +160,25 @@ EOF
   rc=0; SM_TEAM_MODE=true SM_METRICS_LEDGER="$t/bad-agg.jsonl" "$0" --task x --round 1 --maker pi --verdict pass >/dev/null 2>&1 || rc=$?
   [ "$rc" = 2 ] && [ ! -e "$t/bad-agg.jsonl" ] || { echo "FAIL: invalid SM_TEAM_MODE must be refused, not legacy-routed"; fails=1; }
 
+  # --confirmed-lens / --rejected-lens: optional additive lists omitted unless non-empty
+  L5="$t/lens-outcomes.jsonl"
+  SM_METRICS_LEDGER="$L5" "$0" --task lo --round 1 --maker pi --verdict fail \
+    --confirmed-lens qa/test-reality --rejected-lens qa/coverage >/dev/null
+  python3 - "$L5" <<'EOF' || fails=1
+import json, sys
+rec = json.loads(open(sys.argv[1]).read().strip())
+assert rec["confirmed_lenses"] == ["qa/test-reality"], rec
+assert rec["rejected_lenses"] == ["qa/coverage"], rec
+EOF
+
   rm -rf "$t"; [ "$fails" = 0 ] && echo ok; exit "$fails"
 fi
 
 task="" round="" maker="" verdict="" cost="" duration=""
 tags=()
 lesson_ids=()
+confirmed_lenses=()
+rejected_lenses=()
 while [ $# -gt 0 ]; do case "$1" in
   --task) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; task="$2"; shift 2;;
   --round) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; round="$2"; shift 2;;
@@ -172,6 +186,8 @@ while [ $# -gt 0 ]; do case "$1" in
   --verdict) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; verdict="$2"; shift 2;;
   --tag) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; tags+=("$2"); shift 2;;
   --lesson-id) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; lesson_ids+=("$2"); shift 2;;
+  --confirmed-lens) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; confirmed_lenses+=("$2"); shift 2;;
+  --rejected-lens) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; rejected_lenses+=("$2"); shift 2;;
   --cost) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; cost="$2"; shift 2;;
   --duration) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; duration="$2"; shift 2;;
   *) echo "unknown arg: $1" >&2; exit 2;;
@@ -197,15 +213,25 @@ else mkdir -p "$(dirname "$LEDGER")"; sink=("$SCRIPT_DIR/ledger-lock.py" append 
 # prefix ("${#tags[@]}") so the Python side can split the one flat trailing argv list back into two
 # lists without an ambiguous delimiter -- simpler and safer than a sentinel string, which could
 # collide with a real tag/lesson-id value.
-python3 - "$task" "$round" "$maker" "$verdict" "$cost" "$duration" "${#tags[@]}" "${tags[@]:-}" "${lesson_ids[@]:-}" <<'EOF' | "${sink[@]}"
+python3 - "$task" "$round" "$maker" "$verdict" "$cost" "$duration" \
+  "${#tags[@]}" "${#lesson_ids[@]}" "${#confirmed_lenses[@]}" \
+  "${tags[@]+"${tags[@]}"}" "${lesson_ids[@]+"${lesson_ids[@]}"}" \
+  "${confirmed_lenses[@]+"${confirmed_lenses[@]}"}" "${rejected_lenses[@]+"${rejected_lenses[@]}"}" <<'EOF' | "${sink[@]}"
 import json, sys, time
-task, round_, maker, verdict, cost, duration, n_tags, *rest = sys.argv[1:]
-n_tags = int(n_tags)
+sys.dont_write_bytecode = True
+task, round_, maker, verdict, cost, duration, n_tags, n_lessons, n_conf, *rest = sys.argv[1:]
+n_tags, n_lessons, n_conf = int(n_tags), int(n_lessons), int(n_conf)
 tags = rest[:n_tags]
-lesson_ids = rest[n_tags:]
+lesson_ids = rest[n_tags:n_tags + n_lessons]
+confirmed = [c for c in rest[n_tags + n_lessons:n_tags + n_lessons + n_conf] if c.strip()]
+rejected = [r for r in rest[n_tags + n_lessons + n_conf:] if r.strip()]
 rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "task": task, "round": int(round_),
        "maker": maker, "verdict": verdict, "tags": [t for t in tags if t],
        "lesson_ids": [l for l in lesson_ids if l]}
+if confirmed:
+    rec["confirmed_lenses"] = confirmed
+if rejected:
+    rec["rejected_lenses"] = rejected
 if cost:
     rec["cost"] = float(cost)
 if duration:

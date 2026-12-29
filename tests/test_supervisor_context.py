@@ -249,3 +249,43 @@ def test_shell_and_workflow_wiring():
     assert '--notice "$RUNNER_TEMP/context-notice.md"' in wf and '--context-report "$RUNNER_TEMP/context-report.json"' in wf
     assert '--out-report "$RUNNER_TEMP/review-context-report.json"' in wf and wf.count("JIRA_KEY: ${{ steps.context.outputs.jira_key }}") >= 3
     assert "ctx:" in ROOT.joinpath("bin", "supervisor-prompt.md").read_text() and "EVIDENCE RULE" in ROOT.joinpath("bin", "supervisor-prompt.md").read_text()
+
+
+def test_cochange_partner_attestation_promoted_from_base_history(tmp_path):
+    repo = tmp_path / "co_repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    # 3 base commits co-changing alpha/writer.py and omega/reader.py (distinct directories -> only cochange links them!)
+    for idx in range(3):
+        (repo / "alpha").mkdir(exist_ok=True)
+        (repo / "omega").mkdir(exist_ok=True)
+        (repo / "alpha" / "writer.py").write_text(f"V = {idx}\n", encoding="utf-8")
+        (repo / "omega" / "reader.py").write_text(f"R = {idx}\n", encoding="utf-8")
+        git(repo, "add", "alpha/writer.py", "omega/reader.py")
+        git(repo, "commit", "-qm", f"co-{idx}")
+    # Add base attestations: partner_att references omega/reader.py:1; unrelated_att references gamma/other.py:1
+    (repo / "audit" / "reviews").mkdir(parents=True)
+    (repo / "audit" / "reviews" / "partner.json").write_text(
+        att("OTHR-9", "partner-task", marker="PARTNER-COCHANGE-FULL", findings=["omega/reader.py:1 schema contract"]),
+        encoding="utf-8",
+    )
+    (repo / "audit" / "reviews" / "unrel.json").write_text(
+        att("OTHR-8", "unrel-task", marker="UNREL-BODY", findings=["gamma/other.py:1 unrelated"]),
+        encoding="utf-8",
+    )
+    git(repo, "add", "audit/reviews")
+    git(repo, "commit", "-qm", "add-base-attestations")
+    base = git(repo, "rev-parse", "HEAD")
+
+    # PR commit modifies ONLY alpha/writer.py
+    (repo / "alpha" / "writer.py").write_text("V = 99\n", encoding="utf-8")
+    git(repo, "add", "alpha/writer.py")
+    git(repo, "commit", "-qm", "pr-change")
+
+    r, out, _ = build(tmp_path, repo, base, name="co")
+    assert r.returncode == 0, r.stderr
+    ctx = text(out)
+    rep = json.loads(text(tmp_path / "co-report.json"))
+    assert "PARTNER-COCHANGE-FULL" in ctx
+    assert "UNREL-BODY" not in ctx
+    assert "omega/reader.py" in rep["cochange_partners"]

@@ -248,6 +248,8 @@ the MODEL tier — different from the triage "rigor tier" (`full`/`fast`) and in
 | tier | maker | checker |
 |------|-------|---------|
 | critical (access control, customer data or export, injection, privacy, infra or prod deploys) | open GLM 5.3 (zai) via pi, in small rounds: at most 3 files per round, scope the injected context to the files the round needs, kill and split a round that has no commit after about 15 minutes | frontier Sonnet 5.5 (anthropic), fail only on CONFIRMED defects with a concrete failing input; notes otherwise; at most 2 fix rounds |
+
+For `critical`-tier finite boundary/decision logic (RBAC role×action matrices, pricing/proration tiers, state transitions), seal and verify declarative `rule-table@1` specs under `audit/rules/*.table.json` with `${CLAUDE_PLUGIN_ROOT}/bin/rule-table-sync.py check --repo <wt>` (`seal` after updating paired unit tests and `negative_controls`; `impact --repo <wt> --base <base-ref>` to ensure owned code changes update their rule table).
 | normal (ordinary code) | open-weight GLM 5.3 profile | open-weight model of a DIFFERENT family (Qwen3 Coder Next) |
 | light (docs, copy, small plumbing) | GLM 5.3 (or Ergo for small tasks) | Ergo or Haiku 5.5 |
 
@@ -419,6 +421,12 @@ prompt line from the boilerplate.
 
 1. **Triage** — classify the task `ship` (produces a diff) vs `scout` (report only; skip the checker and
    the gate), and a rigor tier: `full` (checker + verify-gate + human hold) or `fast` (tests + gate only).
+   Before picking `tier` (`critical|normal|light`) and lenses, run the ready-made repository radar instead of
+   writing ad-hoc git/grep one-liners:
+   `${CLAUDE_PLUGIN_ROOT}/bin/repo-signals.py --repo <repo> [--paths <candidate-files...>] --json` — surfaces
+   top-5% LOC×churn `hotspots` (consider escalating to `tier=critical` when modifying high-churn hotspot sinks),
+   historical `cochange` partners ($\ge 3$ shared commits and ratio $\ge 0.40$ that may be missing from scope),
+   and static `callers`.
    For a reasoning-heavy question with no tools needed (root-cause, triage, plan review, pre-mortem),
    delegate a one-shot:
    `${CLAUDE_PLUGIN_ROOT}/bin/reason.sh [--model r1|gpt] [--context <file>] "question"` — read its answer, decide.
@@ -506,12 +514,14 @@ prompt line from the boilerplate.
    - **On `error` or `refused`** — do not retry via the maker. Inspect the checker output, fix the checker
      invocation (bad args, missing context) or escalate to the human. `refused` always escalates.
    - **Log the round.** After every checker verdict (pass, fail, error, or refused), append a metrics
-     record: `${CLAUDE_PLUGIN_ROOT}/bin/log-round.sh --task <id> --round <N> --maker claude|pi --verdict <verdict> [--tag <finding-category>]... [--lesson-id <id>]... [--cost <n>] [--duration <n>]`.
+     record: `${CLAUDE_PLUGIN_ROOT}/bin/log-round.sh --task <id> --round <N> --maker claude|pi --verdict <verdict> [--tag <finding-category>]... [--lesson-id <id>]... [--confirmed-lens <lens-id>]... [--rejected-lens <lens-id>]... [--cost <n>] [--duration <n>]`.
      Supply one `--tag` per recurring finding category you'd tag it with in this task's decision entry anyway
      (e.g. `real-bug`, `scope-creep`, `fake-test`, `not-committed`) — this is structured data alongside the
      prose audit trail, not a replacement for it. `--lesson-id` is optional and repeatable too, mirroring
      `--tag` — pass the lesson ids `lesson-lookup.py` actually injected this round if you have them handy,
-     for the same reason step 11 later reads the injection ledger: to know which lessons appeared. `--cost`/
+     for the same reason step 11 later reads the injection ledger: to know which lessons appeared. When you
+     adjudicated findings from specific lenses, pass `--confirmed-lens <id>` / `--rejected-lens <id>` so
+     `bin/lens-curator.py --report` gets clean per-lens precision signal. `--cost`/
      `--duration` are optional, only if already at hand (e.g. from a herdr pane's own cost/elapsed display) —
      never scrape or parse for them.
    - **Preserve every review conclusion for a future GitHub check.** Keep every per-round checker output until
@@ -602,6 +612,11 @@ prompt line from the boilerplate.
    task's lesson lookup relies on. This is your own observation of this one task, never an automated
    correlation against `audit/metrics.jsonl`, `verdict.py` output, or any other history — no such
    correlation logic exists here, and none should be built.
+   For periodic, human-owned store maintenance (strictly read-only on real data, never auto-mutating): run
+   `${CLAUDE_PLUGIN_ROOT}/bin/lesson-curator.py --report` (`retire-candidate | watch | keep` over lessons) and
+   `${CLAUDE_PLUGIN_ROOT}/bin/lens-curator.py --report [--repo <repo>]` (`noisy-candidate | watch | keep` over
+   checker lenses from `audit/lens-coverage.jsonl`, `audit/metrics.jsonl`, `audit/reviews/*.json`, and optional
+   `--pr-state`).
    When shared team memory is opted in (`SM_FUNES_MEMORY=1`), run
    `SM_FUNES_MEMORY=1 ${CLAUDE_PLUGIN_ROOT}/bin/sync-memory.sh --repo <repo> --yes` once after committing
    steps 10–11 on a solo run (in batch dispatch, run it once after the batch's approved teardowns and audit
