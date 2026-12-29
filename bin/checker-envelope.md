@@ -4,7 +4,7 @@
 End every review with a fenced JSON block. Output it on its own, as the final output:
 
 ```json
-{"verdict":"pass|fail|error|refused","findings":["..."],"diagnostic":"...","lens_coverage":{"...":true,...},"resolved_finding_ids":["F-..."],"still_open_finding_ids":["F-..."],"superseded_finding_ids":["F-..."]}
+{"verdict":"pass|fail|error|refused","findings":["..."],"owner_decisions":["..."],"diagnostic":"...","lens_coverage":{"...":true,...},"resolved_finding_ids":["F-..."],"still_open_finding_ids":["F-..."],"superseded_finding_ids":["F-..."]}
 ```
 
 - `verdict`: `pass` means no CONFIRMED defects. `fail` means at least one CONFIRMED defect.
@@ -18,6 +18,12 @@ End every review with a fenced JSON block. Output it on its own, as the final ou
   location‑less finding. A `fail` verdict with an empty findings array is invalid.
 - `diagnostic`: any environment or tool failure detail. Keep it SEPARATE from findings; use ""
   if there is none.
+- `owner_decisions`: **OPTIONAL** additive list of single-line strings (each citing `file:line` or
+  `[NOLOC]`, with no triple backticks). Use it ONLY for reachable product/behavior ambiguities where
+  two safe behaviors are both defensible and the raw spec is genuinely silent, so the supervisor can
+  escalate to a human gate instead of forcing the maker to guess. A round with zero CONFIRMED defects
+  and one or more `owner_decisions` still emits `"verdict": "pass"`. Never place security,
+  access-control, injection, data-loss defects, or concrete contract omissions in `owner_decisions`.
 - `lens_coverage`: **OPTIONAL** additive field. It lists which lenses you exercised. When
   one or more lenses were injected for this review, you are told their exact names; include
   `"lens_coverage": {"<lens‑name>": true, ...}` reporting every lens you considered. Omit it

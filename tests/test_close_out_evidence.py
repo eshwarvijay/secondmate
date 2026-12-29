@@ -464,3 +464,74 @@ def test_direct_evidence_cli_invalid_mode_no_git_or_cleanup(e, mode):
     e.kept()
     gitlog.unlink(missing_ok=True)
     assert sh(REAL_GIT, "-C", e.repo, "rev-parse", "refs/remotes/origin/main", check=False).stdout == head_before
+
+
+@pytest.mark.parametrize("team_mode", ["0", "1"])
+def test_mark_maker_deferred_observations_stay_clean_through_gate_closeout_and_audit(tmp_path, team_mode):
+    env_rig = Env(tmp_path, name="def-e2e")
+    env_rig.make_task(merged=True)
+    # Target repo has NO .gitignore; mark-maker.sh adds /.secondmate/ to .git/info/exclude
+    marker_home = tmp_path / "home"
+    marker_home.mkdir()
+    run_env = dict(env_rig.env, HOME=str(marker_home), SM_TEAM_MODE=team_mode, SM_FUNES_MEMORY="0")
+    sh("bash", ROOT / "bin" / "mark-maker.sh", "--cwd", env_rig.wt, env=run_env)
+    sec_dir = env_rig.wt / ".secondmate"
+    sec_dir.mkdir()
+    (sec_dir / "deferred.md").write_text("- f:1 — pre-existing edge case spotted while reading\n", encoding="utf-8")
+
+    # verify-gate.sh passes cleanly despite .secondmate/deferred.md inside a repo with no .gitignore
+    checked_sha = sh(REAL_GIT, "-C", env_rig.wt, "rev-parse", "HEAD", env=run_env).stdout.strip()
+    gate_args = [
+        "bash", ROOT / "bin" / "verify-gate.sh",
+        "--worktree", env_rig.wt,
+        "--base", "origin/main" if team_mode == "1" else "main",
+        "--checked-sha", checked_sha,
+        "--allow", "def-e2e.txt",
+    ]
+    # Note: make_task merged fast-forward into main before creating wt, so base for diff is HEAD~1
+    gate_args[gate_args.index("--base") + 1] = "HEAD~1"
+    gp = sh(*gate_args, env=run_env, check=False)
+    assert gp.returncode == 0, f"verify-gate failed: {gp.stdout}\n{gp.stderr}"
+
+    # close-out harvests deferred.md into <git-common-dir>/secondmate-deferred/<task>.md before removing wt
+    cp = env_rig.close(backend="git", HOME=str(marker_home), SM_TEAM_MODE=team_mode, SM_FUNES_MEMORY="0")
+    assert cp.returncode == 0, f"close-out failed: {cp.stdout}\n{cp.stderr}"
+    assert not env_rig.wt.exists()
+    harvested = env_rig.repo / ".git" / "secondmate-deferred" / "def-e2e.md"
+    assert harvested.is_file() and "pre-existing edge case" in harvested.read_text(encoding="utf-8")
+
+    # audit-log.py add --type decision --consume-deferred folds it into audit/decision/ and unlinks staging
+    body_file = tmp_path / "decision-body.md"
+    body_file.write_text("- completed main task cleanly\n", encoding="utf-8")
+    ap = sh(
+        sys.executable, ROOT / "bin" / "audit-log.py",
+        "add", "--type", "decision", "--task", "def-e2e", "--date", "2026-01-15",
+        "--title", "def-e2e: closeout", "--body-file", body_file, "--consume-deferred",
+        cwd=env_rig.repo, env=run_env, check=False,
+    )
+    assert ap.returncode == 0, f"audit-log failed: {ap.stdout}\n{ap.stderr}"
+    assert not harvested.exists()
+    decision_text = (env_rig.repo / "audit" / "decision" / "2026-01-15--def-e2e.md").read_text(encoding="utf-8")
+    assert "## Deferred Out-of-Scope Observations" in decision_text
+    assert "pre-existing edge case" in decision_text
+
+
+@pytest.mark.parametrize("team_mode", ["0", "1"])
+def test_closeout_skips_fifo_deferred_without_blocking(tmp_path, team_mode):
+    env_rig = Env(tmp_path, name="def-fifo")
+    env_rig.make_task(merged=True)
+    marker_home = tmp_path / "home"
+    marker_home.mkdir()
+    run_env = dict(env_rig.env, HOME=str(marker_home), SM_TEAM_MODE=team_mode, SM_FUNES_MEMORY="0")
+    sh("bash", ROOT / "bin" / "mark-maker.sh", "--cwd", env_rig.wt, env=run_env)
+    sec_dir = env_rig.wt / ".secondmate"
+    sec_dir.mkdir()
+    os.mkfifo(str(sec_dir / "deferred.md"))
+
+    p = subprocess.run(
+        ["bash", str(SCRIPT), "--repo", str(env_rig.repo), "--task-id", env_rig.name, "--owner", "o",
+         "--token", env_rig.token, "--base", "origin/main", "--backend", "git"],
+        env=run_env, capture_output=True, text=True, timeout=15,
+    )
+    assert p.returncode == 0, f"FIFO blocked or failed close-out: {p.stdout}\n{p.stderr}"
+    assert not (env_rig.repo / ".git" / "secondmate-deferred" / "def-fifo.md").exists()

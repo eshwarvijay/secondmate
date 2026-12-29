@@ -13,6 +13,7 @@ ones, so a stray "verdict" key buried in prose or structured data can't be mista
 Conflicting verdicts fail closed (ambiguous). The supervisor branches on the exit code, not the prose.
 """
 import json, re, sys, os, time, argparse, pathlib, contextlib, subprocess
+sys.dont_write_bytecode = True
 try:
     import fcntl
 except ImportError:  # non-Unix (e.g. Windows) -> best-effort, no locking
@@ -228,8 +229,45 @@ def _record_lens_coverage(requested, covered, missing, verdict):
         # Matching merge-ledger.jsonl's own documented precedent exactly
 
 
+MAX_OWNER_DECISIONS = 20
+MAX_OWNER_DECISION_CHARS = 500
+
+
+def _valid_single_line_text(item, max_chars=MAX_OWNER_DECISION_CHARS):
+    if not isinstance(item, str):
+        return False
+    if not item.strip() or len(item) > max_chars or "```" in item:
+        return False
+    for ch in item:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F) or ch in ("\u2028", "\u2029") or ("\ud800" <= ch <= "\udfff"):
+            return False
+    return True
+
+
+def _validate_envelope_fields(verdict_word, envelope):
+    """Validate envelope fields consistently across fenced and bare JSON paths."""
+    if envelope is not None and "owner_decisions" in envelope:
+        od = envelope.get("owner_decisions")
+        if not isinstance(od, list) or len(od) > MAX_OWNER_DECISIONS:
+            return False
+        for item in od:
+            if not _valid_single_line_text(item) or not _finding_has_location(item):
+                return False
+    if verdict_word == "fail":
+        if not envelope:
+            return False
+        findings = envelope.get("findings", [])
+        if not isinstance(findings, list) or not findings:
+            return False
+        for finding in findings:
+            if not isinstance(finding, str) or not _finding_has_location(finding):
+                return False
+    return True
+
+
 def read_verdict_with_envelope(text):
-    """Read verdict from text, validating findings for fail verdicts.
+    """Read verdict from text, validating findings for fail verdicts and optional owner_decisions.
     Returns (verdict_word, exit_code, envelope_or_none)."""
     # The checker is instructed to END with a fenced ```json envelope as its FINAL output, so the real
     # verdict is the LAST json-fenced block; example envelopes quoted earlier in the findings are ignored
@@ -241,24 +279,10 @@ def read_verdict_with_envelope(text):
             if vs:
                 if len(set(vs)) > 1:                    # one block, conflicting verdicts -> fail closed
                     return "ambiguous", EXIT["ambiguous"], None
-                # Extract envelope to validate findings for "fail" verdicts
                 verdict_word = vs[-1]
                 envelope = _extract_envelope_with_verdict(text, verdict_word)
-                if verdict_word == "fail":
-                    if not envelope:
-                        return "ambiguous", EXIT["ambiguous"], envelope
-                    # Validate findings for fail verdict
-                    findings = envelope.get("findings", [])
-                    if not isinstance(findings, list):
-                        return "ambiguous", EXIT["ambiguous"], envelope
-                    if not findings:  # empty findings array on fail verdict is invalid
-                        return "ambiguous", EXIT["ambiguous"], envelope
-                    # Validate each finding
-                    for finding in findings:
-                        if not isinstance(finding, str):
-                            return "ambiguous", EXIT["ambiguous"], envelope
-                        if not _finding_has_location(finding):
-                            return "ambiguous", EXIT["ambiguous"], envelope
+                if not _validate_envelope_fields(verdict_word, envelope):
+                    return "ambiguous", EXIT["ambiguous"], envelope
                 return verdict_word, EXIT[verdict_word], envelope
     # no fenced block at all: fall back to top-level objects; conflicting bare verdicts fail closed
     vs = _valid_verdicts(text)
@@ -266,24 +290,10 @@ def read_verdict_with_envelope(text):
         return "malformed", EXIT["malformed"], None
     if len(set(vs)) > 1:
         return "ambiguous", EXIT["ambiguous"], None
-    # Validate findings for fail verdicts from top-level objects too
     verdict_word = vs[-1]
     envelope = _extract_envelope_with_verdict(text, verdict_word)
-    if verdict_word == "fail":
-        if not envelope:
-            return "ambiguous", EXIT["ambiguous"], envelope
-        # Validate findings for fail verdict
-        findings = envelope.get("findings", [])
-        if not isinstance(findings, list):
-            return "ambiguous", EXIT["ambiguous"], envelope
-        if not findings:  # empty findings array on fail verdict is invalid
-            return "ambiguous", EXIT["ambiguous"], envelope
-        # Validate each finding
-        for finding in findings:
-            if not isinstance(finding, str):
-                return "ambiguous", EXIT["ambiguous"], envelope
-            if not _finding_has_location(finding):
-                return "ambiguous", EXIT["ambiguous"], envelope
+    if not _validate_envelope_fields(verdict_word, envelope):
+        return "ambiguous", EXIT["ambiguous"], envelope
     return verdict_word, EXIT[verdict_word], envelope
 
 
@@ -314,6 +324,7 @@ def main(argv):
     parser = argparse.ArgumentParser(description="Extract verdict from checker output")
     parser.add_argument("file", nargs="?", help="checker output file (default: stdin)")
     parser.add_argument("--lenses", help="comma-separated list of lens names to require coverage for")
+    parser.add_argument("--owner-decisions", action="store_true", help="print extracted owner_decisions JSON array to stdout")
     args = parser.parse_args(argv)
     
     if argv and argv[0] == "selfcheck":
@@ -355,6 +366,20 @@ def main(argv):
         assert rv('```json\n{"verdict":"pass"}\n```\n```json\n{"verdict":"fail"}\n```') == ("ambiguous", 2)  # fail invalid, ambiguous
         assert rv('{"verdict":"fail"} bare {"verdict":"pass"}') == ("ambiguous", 2)  # no fence + conflict -> fail closed
         assert rv('prose "{not json}" then\n```json\n{"verdict":"pass"}\n```') == ("pass", 0)  # braces in strings
+        # Optional additive owner_decisions: valid list of located single-line strings passes on both pass and fail
+        od_pass = '```json\n{"verdict":"pass","findings":[],"owner_decisions":["src/shipping.py:14 spec silent on boundary == 50.00"]}\n```'
+        vw_od, cd_od, env_od = read_verdict_with_envelope(od_pass)
+        assert (vw_od, cd_od) == ("pass", 0) and env_od["owner_decisions"] == ["src/shipping.py:14 spec silent on boundary == 50.00"]
+        assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":["[NOLOC] spec silent on retry cap"]}\n```') == ("pass", 0)
+        # Invalid owner_decisions (non-list, non-string, unlocated, newline/control chars, Unicode line sep, padded >500, backticks) fails closed -> ambiguous
+        assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":"not-a-list"}\n```') == ("ambiguous", 2)
+        assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":[123]}\n```') == ("ambiguous", 2)
+        assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":["unlocated decision text"]}\n```') == ("ambiguous", 2)
+        assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":["src/a.py:1 line1\\nline2"]}\n```') == ("ambiguous", 2)
+        assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":["src/a.py:1 line1\\u2028line2"]}\n```') == ("ambiguous", 2)
+        assert rv('```json\n{"verdict":"pass","findings":[],"owner_decisions":["' + (" " * 50) + "src/a.py:1 " + ("x" * 460) + '"]}\n```') == ("ambiguous", 2)
+        assert rv('{"verdict":"pass","findings":[],"owner_decisions":["src/a.py:1 ```"]}') == ("ambiguous", 2)
+        assert rv('{"verdict":"pass","findings":[],"owner_decisions":"bad-bare"}') == ("ambiguous", 2)
         
         # Test lens coverage
         text_with_lens = '''Some prose.
@@ -463,7 +488,6 @@ def main(argv):
             with open(tmp_path) as f:
                 lines = f.readlines()
                 assert len(lines) == 1
-                import json
                 record = json.loads(lines[0])
                 assert record["requested"] == ["redteam"]
                 assert record["covered"] == ["redteam"]
@@ -605,6 +629,26 @@ def main(argv):
         assert path_from_worktree == path_from_primary, (
             f"ledger path changed with cwd: {path_from_worktree} != {path_from_primary}")
 
+        # Real CLI subprocess tests for --owner-decisions (non-empty, empty, and malformed)
+        od_cli = subprocess.run(
+            [sys.executable, __file__, "--owner-decisions"],
+            input=b'prose\n```json\n{"verdict":"pass","findings":[],"owner_decisions":["src/a.py:1 spec silent on == 50.00"]}\n```\n',
+            capture_output=True,
+        )
+        assert od_cli.returncode == 0 and json.loads(od_cli.stdout.decode()) == ["src/a.py:1 spec silent on == 50.00"], od_cli
+        od_empty_cli = subprocess.run(
+            [sys.executable, __file__, "--owner-decisions"],
+            input=b'```json\n{"verdict":"pass","findings":[]}\n```\n',
+            capture_output=True,
+        )
+        assert od_empty_cli.returncode == 0 and json.loads(od_empty_cli.stdout.decode()) == [], od_empty_cli
+        od_bad_cli = subprocess.run(
+            [sys.executable, __file__, "--owner-decisions"],
+            input=b'```json\n{"verdict":"pass","findings":[],"owner_decisions":["unlocated"]}\n```\n',
+            capture_output=True,
+        )
+        assert od_bad_cli.returncode == 2 and json.loads(od_bad_cli.stdout.decode()) == [], od_bad_cli
+
         print("ok")
         return
     
@@ -631,7 +675,11 @@ def main(argv):
             verdict_word = "ambiguous"
             exit_code = EXIT["ambiguous"]
     
-    print(verdict_word)
+    if args.owner_decisions:
+        od_out = envelope.get("owner_decisions", []) if (envelope and exit_code in (0, 1)) else []
+        print(json.dumps(od_out))
+    else:
+        print(verdict_word)
     sys.exit(exit_code)
 
 

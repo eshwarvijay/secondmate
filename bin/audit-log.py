@@ -38,7 +38,9 @@ This is a GENERIC mechanism shipped with the plugin (skills/secondmate/SKILL.md 
 one-off fix for this repo's own two files -- it must work correctly starting from a completely fresh repo
 with zero prior audit history (both directories and INDEX.md are created on first `add`/`reindex`).
 """
-import sys, os, re, argparse, pathlib, io, contextlib, tempfile, shutil, importlib.util
+import sys, os, re, stat, subprocess, argparse, pathlib, io, contextlib, tempfile, shutil, importlib.util
+
+sys.dont_write_bytecode = True
 
 _SCRIPT_PATH = os.path.abspath(__file__)
 
@@ -188,6 +190,89 @@ def _iter_entries(kind):
         yield path, m.group(1), m.group(2)
 
 
+def _resolve_deferred_path(task_id, explicit_path=None):
+    if explicit_path:
+        return pathlib.Path(explicit_path)
+    try:
+        env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        p = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "rev-parse", "--git-common-dir"],
+            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=10,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            cdir = pathlib.Path(p.stdout.strip())
+            if not cdir.is_absolute():
+                cdir = pathlib.Path.cwd() / cdir
+            return pathlib.Path(os.path.realpath(str(cdir))) / "secondmate-deferred" / f"{task_id}.md"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _check_no_symlink_ancestors(path_str):
+    abs_p = os.path.abspath(path_str)
+    parts = [seg for seg in abs_p.split(os.sep) if seg]
+    cur = os.sep
+    for seg in parts:
+        cur = os.path.join(cur, seg)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            if cur in ("/var", "/tmp", "/etc"):
+                try:
+                    if os.readlink(cur) == f"private{cur}":
+                        cur = os.path.realpath(cur)
+                        continue
+                except OSError:
+                    pass
+            return False
+    return True
+
+
+def _read_deferred_safe(path_obj, required=False):
+    if path_obj is None:
+        return "", None
+    p_str = os.path.abspath(str(path_obj))
+    if not os.path.lexists(p_str):
+        if required:
+            sys.exit(f"--deferred-file {p_str!r} does not exist")
+        return "", None
+    if not _check_no_symlink_ancestors(p_str):
+        sys.exit(f"refusing symlinked deferred observations path: {p_str!r}")
+    try:
+        lst = os.lstat(p_str)
+    except OSError as exc:
+        sys.exit(f"cannot stat deferred observations {p_str!r}: {exc}")
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        sys.exit(f"deferred observations path is not a regular non-symlink file: {p_str!r}")
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(p_str, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+                sys.exit(f"deferred observations file changed or is not a regular file: {p_str!r}")
+            chunks = []
+            total = 0
+            while total <= 65536:
+                buf = os.read(fd, 65537 - total)
+                if not buf:
+                    break
+                chunks.append(buf)
+                total += len(buf)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        sys.exit(f"cannot read deferred observations {p_str!r}: {exc}")
+    if len(raw) > 65536 or b"\x00" in raw:
+        sys.exit(f"deferred observations {p_str!r} exceeds 64 KiB cap or contains binary NUL bytes")
+    return raw.decode("utf-8", errors="replace").strip(), (p_str, (lst.st_dev, lst.st_ino))
+
+
 def cmd_add(args):
     _team_mode()  # Before reading stdin/body files as well as before any filesystem mutation.
     if args.type not in ("flow", "decision"):
@@ -207,16 +292,36 @@ def cmd_add(args):
     else:
         sys.exit("no body supplied: pass --body-file PATH or pipe the body on stdin")
 
+    deferred_text = ""
+    deferred_unlink = None
+    if getattr(args, "consume_deferred", False) or getattr(args, "deferred_file", None):
+        if args.type != "decision":
+            sys.exit("--consume-deferred / --deferred-file is only valid with --type decision")
+        dpath = _resolve_deferred_path(args.task, getattr(args, "deferred_file", None))
+        deferred_text, deferred_unlink = _read_deferred_safe(dpath, required=bool(getattr(args, "deferred_file", None)))
+
     slug = _task_component(args.task)
     path = _entry_path(args.type, args.date, slug)
     header = f"## {args.date} — {args.title.strip()}"
-    content = header + "\n\n" + body.strip() + "\n"
+    merged_body = body.strip()
+    if deferred_text:
+        merged_body = merged_body + "\n\n## Deferred Out-of-Scope Observations\n\n" + deferred_text
+    content = header + "\n\n" + merged_body + "\n"
     with _audit_lock() as ll:  # body is read BEFORE locking: a slow stdin producer must never hold the lock
         if path.exists() and not args.force:
             sys.exit(f"{path} already exists -- refusing to overwrite (pass --force to update it)")
         path.parent.mkdir(parents=True, exist_ok=True)
         ll.atomic_write(str(path), content)
         reindex()
+    if deferred_unlink is not None:
+        ul_path, ul_dev_ino = deferred_unlink
+        try:
+            if _check_no_symlink_ancestors(ul_path):
+                ul_st = os.lstat(ul_path)
+                if stat.S_ISREG(ul_st.st_mode) and not stat.S_ISLNK(ul_st.st_mode) and (ul_st.st_dev, ul_st.st_ino) == ul_dev_ino:
+                    os.unlink(ul_path)
+        except OSError:
+            pass
     print(f"wrote {path}")
     if _team_mode():
         print(f"index view: {_index_path()} (team mode: tracked audit/INDEX.md untouched)")
@@ -827,6 +932,47 @@ def selfcheck():
                            env=dict(os.environ, SM_AUDIT_DIR=team_dir, SM_TEAM_MODE="yes"))
         assert r.returncode != 0 and "invalid SM_TEAM_MODE" in r.stderr, "invalid mode must be refused"
 
+        # --consume-deferred appends harvested observations to decision entry and unlinks staging file
+        def_staging = pathlib.Path(tmpdir) / "deferred-obs.md"
+        def_staging.write_text("- src/legacy.py:88 — unused helper noticed during review\n", encoding="utf-8")
+        with open(bf, "w") as f:
+            f.write("- primary decision note\n")
+        code, out = _run(["add", "--type", "decision", "--task", "def-task", "--date", "2026-01-03",
+                           "--title", "def-task: with deferred", "--body-file", bf, "--deferred-file", str(def_staging)])
+        assert code == 0 and not def_staging.exists(), out
+        code, shown = _run(["show", "--type", "decision", "--task", "def-task"])
+        assert code == 0 and "## Deferred Out-of-Scope Observations" in shown and "src/legacy.py:88" in shown, shown
+        # --deferred-file rejected on --type flow
+        def_staging.write_text("- x\n", encoding="utf-8")
+        code, _ = _run(["add", "--type", "flow", "--task", "def-flow", "--date", "2026-01-03",
+                         "--title", "bad", "--body-file", bf, "--deferred-file", str(def_staging)])
+        assert code != 0, "--deferred-file must be rejected on --type flow"
+        # symlinked ancestor directory, FIFO, >64KiB, and NUL bytes are all rejected without unlinking external targets
+        ext_dir = pathlib.Path(tmpdir) / "outside_secret" / "sub"
+        ext_dir.mkdir(parents=True)
+        ext_secret = ext_dir / "secret.md"
+        ext_secret.write_text("TOP SECRET\n", encoding="utf-8")
+        sym_anc = pathlib.Path(tmpdir) / "sym_link"
+        os.symlink(str(ext_dir.parent), str(sym_anc))
+        code, _ = _run(["add", "--type", "decision", "--task", "def-sym", "--date", "2026-01-03",
+                         "--title", "sym", "--body-file", bf, "--deferred-file", str(sym_anc / "sub" / "secret.md")])
+        assert code != 0 and ext_secret.exists(), "symlinked ancestor must fail closed without unlinking target"
+        fifo_path = pathlib.Path(tmpdir) / "def-fifo.md"
+        os.mkfifo(str(fifo_path))
+        code, _ = _run(["add", "--type", "decision", "--task", "def-fifo", "--date", "2026-01-03",
+                         "--title", "fifo", "--body-file", bf, "--deferred-file", str(fifo_path)])
+        assert code != 0, "FIFO --deferred-file must fail closed immediately without blocking"
+        big_def = pathlib.Path(tmpdir) / "def-big.md"
+        big_def.write_bytes(b"a" * 65537)
+        code, _ = _run(["add", "--type", "decision", "--task", "def-big", "--date", "2026-01-03",
+                         "--title", "big", "--body-file", bf, "--deferred-file", str(big_def)])
+        assert code != 0 and big_def.exists(), ">64KiB --deferred-file must fail closed"
+        nul_def = pathlib.Path(tmpdir) / "def-nul.md"
+        nul_def.write_bytes(b"- a.py:1 \x00 bad\n")
+        code, _ = _run(["add", "--type", "decision", "--task", "def-nul", "--date", "2026-01-03",
+                         "--title", "nul", "--body-file", bf, "--deferred-file", str(nul_def)])
+        assert code != 0 and nul_def.exists(), "NUL-containing --deferred-file must fail closed"
+
         print("ok")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -846,6 +992,8 @@ def main(argv):
     a.add_argument("--date", required=True)
     a.add_argument("--title", required=True)
     a.add_argument("--body-file")
+    a.add_argument("--consume-deferred", action="store_true")
+    a.add_argument("--deferred-file")
     a.add_argument("--force", action="store_true")
 
     s = sub.add_parser("show")

@@ -54,14 +54,17 @@ linked worktree, Claude or pi alike. On any validation failure it writes
 nothing and exits nonzero with a stderr message naming the first failure.
 """
 import sys
+sys.dont_write_bytecode = True
 import os
 import re
 import json
+import math
 import time
 import pathlib
 import tempfile
 import subprocess
 import contextlib
+from collections import Counter
 try:
     import fcntl
 except ImportError:  # non-Unix (e.g. Windows) -> best-effort, no locking
@@ -185,20 +188,84 @@ def tokenize(text):
     return {t for t in tokens if t}
 
 
-def score_lesson(lesson_body, tags, task_text):
-    """Score a lesson against task text by term overlap."""
-    task_tokens = tokenize(task_text)
-    body_tokens = tokenize(lesson_body)
-    tag_tokens = set()
+_BM25_STOPWORDS = frozenset({
+    'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'do', 'for', 'from',
+    'has', 'have', 'if', 'in', 'into', 'is', 'it', 'its', 'no', 'not',
+    'of', 'on', 'or', 'so', 'that', 'the', 'their', 'then', 'there',
+    'these', 'this', 'to', 'up', 'was', 'were', 'will', 'with',
+})
+_BM25_K1 = 1.5
+_BM25_B = 0.75
+_BM25_TAG_BOOST = 3.0
+
+
+def _tokenize_terms(text):
+    """Tokenize text into an ordered list of lowercase alphanumeric tokens."""
+    if not text:
+        return []
+    return [t for t in re.split(r'[^a-z0-9]+', text.lower()) if t]
+
+
+def _build_bm25_stats(lessons):
+    """Compute in-memory corpus statistics (N, avgdl, df_map) over loaded lessons."""
+    df_map = Counter()
+    total_dl = 0
+    doc_count = 0
+    for _filepath, fm, body in lessons or []:
+        body_terms = _tokenize_terms(body)
+        tag_terms = []
+        for tag in (fm or {}).get('tags', []) or []:
+            tag_terms.extend(_tokenize_terms(tag))
+        dl = len(body_terms) + len(tag_terms)
+        total_dl += dl
+        doc_count += 1
+        for term in set(body_terms) | set(tag_terms):
+            df_map[term] += 1
+    avgdl = (float(total_dl) / doc_count) if doc_count > 0 else 0.0
+    return doc_count, avgdl, df_map
+
+
+def score_lesson(lesson_body, tags, task_text, _bm25_stats=None):
+    """Score a lesson against task text using pure-stdlib BM25 (k1=1.5, b=0.75, 3x frontmatter tag boost)."""
+    raw_q = _tokenize_terms(task_text)
+    if not raw_q:
+        return 0.0
+    q_terms = [t for t in raw_q if t not in _BM25_STOPWORDS] or raw_q
+
+    body_terms = _tokenize_terms(lesson_body)
+    tag_terms = []
     for tag in tags or []:
-        tag_tokens.update(tokenize(tag))
+        tag_terms.extend(_tokenize_terms(tag))
+    dl = len(body_terms) + len(tag_terms)
+    if dl == 0:
+        return 0.0
 
-    combined = body_tokens | tag_tokens
-    if not combined:
-        return 0
+    body_tf = Counter(body_terms)
+    tag_tf = Counter(tag_terms)
+    q_counts = Counter(q_terms)
 
-    overlap = task_tokens & combined
-    return len(overlap)
+    if _bm25_stats is not None:
+        doc_n, avgdl, df_map = _bm25_stats
+        if doc_n <= 0 or avgdl <= 0.0:
+            return 0.0
+    else:
+        doc_n = 1
+        avgdl = float(dl)
+        df_map = None
+
+    norm = 1.0 - _BM25_B + _BM25_B * (float(dl) / avgdl)
+    score = 0.0
+    for term, q_weight in q_counts.items():
+        tf = float(body_tf[term]) + _BM25_TAG_BOOST * float(tag_tf[term])
+        if tf <= 0.0:
+            continue
+        df = df_map.get(term, 1) if df_map is not None else 1
+        df = max(1, min(df, doc_n))
+        # Lucene/BM25+ smoothed IDF: strictly positive even on tiny N=1..4 corpora.
+        idf = math.log(1.0 + (float(doc_n) - float(df) + 0.5) / (float(df) + 0.5))
+        score += float(q_weight) * idf * ((tf * (_BM25_K1 + 1.0)) / (tf + _BM25_K1 * norm))
+
+    return round(score, 8)
 
 
 def _counts(fm):
@@ -249,13 +316,14 @@ def select_lessons(lessons, task_text, cap=6):
     non_e4_lessons = []
     fb = feedback_counts()
     ldir = _lessons_dir()
+    bm25_stats = _build_bm25_stats(lessons)
 
     for filepath, fm, body in lessons:
         evidence = fm.get('evidence', 'E0')
         if evidence == 'E4':
             e4_lessons.append((filepath, fm, body))
         else:
-            score = score_lesson(body, fm.get('tags', []), task_text)
+            score = score_lesson(body, fm.get('tags', []), task_text, _bm25_stats=bm25_stats)
             helpful, _harmful = _effective_counts(fm, _lesson_id(filepath, ldir), fb)
             never_helpful = 1 if helpful == 0 else 0
             non_e4_lessons.append((filepath, fm, body, score, never_helpful))
@@ -1657,6 +1725,11 @@ This is an E4 lesson that must always appear.
             shutil.rmtree(tmpdir, ignore_errors=True)
             if 'SM_LESSONS_DIR' in os.environ:
                 del os.environ['SM_LESSONS_DIR']
+
+        # BM25 invariants: rare technical tag/term outranks verbose stopword overlap, stopword-only query falls back cleanly, empty docs never crash
+        assert score_lesson("short note", ["toctou"], "fix toctou race in the file") > score_lesson(" ".join(["word"] * 80) + " race", ["misc"], "fix toctou race in the file")
+        assert score_lesson("in the to", [], "in the to") > 0.0
+        assert score_lesson("", [], "toctou") == 0.0
 
     # Test 6: a lesson ever marked helpful outranks a MORE relevant lesson that never has -- bucketing
     # overrides raw relevance score, but score still governs ordering within a bucket (checked

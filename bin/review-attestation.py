@@ -13,6 +13,8 @@ and safe to commit at audit/reviews/<jira-key>--<task>.json; raw outputs stay lo
 """
 import argparse, datetime as dt, importlib.util, json, pathlib, re, sys, tempfile
 
+sys.dont_write_bytecode = True
+
 SHA = re.compile(r"^[0-9a-f]{7,64}$")
 KEY = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
 VALID = {"pass", "fail", "error", "refused"}
@@ -24,6 +26,32 @@ def _ledger_lock():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _has_location(text):
+    if "[NOLOC]" in text:
+        return True
+    for m in re.finditer(r"[^\s:]+:\d+(?:,\d+)*", text):
+        cand = m.group(0)
+        if cand.startswith("//") or not any(c.isalpha() for c in cand):
+            continue
+        return True
+    return False
+
+
+def _valid_owner_decisions_list(od):
+    if not isinstance(od, list) or len(od) > 20:
+        return False
+    for item in od:
+        if not isinstance(item, str) or not item.strip() or len(item) > 500 or "```" in item:
+            return False
+        for ch in item:
+            code = ord(ch)
+            if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F) or ch in ("\u2028", "\u2029") or ("\ud800" <= ch <= "\udfff"):
+                return False
+        if not _has_location(item):
+            return False
+    return True
 
 
 def envelope(path):
@@ -43,8 +71,15 @@ def envelope(path):
     lenses = value.get("lens_coverage", {})
     if not isinstance(lenses, dict) or not all(isinstance(k, str) and v is True for k, v in lenses.items()):
         raise ValueError(f"{path}: lens_coverage must map lens names to true")
-    return {"verdict": value["verdict"], "findings": findings,
-            "diagnostic": value.get("diagnostic", ""), "lens_coverage": lenses}
+    out = {"verdict": value["verdict"], "findings": findings,
+           "diagnostic": value.get("diagnostic", ""), "lens_coverage": lenses}
+    if "owner_decisions" in value:
+        od = value["owner_decisions"]
+        if not _valid_owner_decisions_list(od):
+            raise ValueError(f"{path}: owner_decisions must be <=20 single-line located strings (<=500 chars)")
+        if od:
+            out["owner_decisions"] = od
+    return out
 
 
 def _known_lenses(lenses_dir=None):
@@ -77,6 +112,9 @@ def validate(value, strict_lenses=False, known_lenses=None):
             if not isinstance(row, dict) or row.get("number") != expected or row.get("verdict") not in VALID:
                 errors.append("review_rounds must be consecutively numbered with valid verdicts"); break
             if not isinstance(row.get("findings"), list): errors.append("every round needs findings"); break
+            od = row.get("owner_decisions")
+            if od is not None and not _valid_owner_decisions_list(od):
+                errors.append("owner_decisions must be <=20 single-line located strings (<=500 chars)"); break
             lc = row.get("lens_coverage")
             if lc is not None and (not isinstance(lc, dict) or not all(isinstance(k, str) and k.strip() and isinstance(v, bool) for k, v in lc.items())):
                 errors.append("lens_coverage must map non-empty lens names to booleans"); break
@@ -187,6 +225,24 @@ def main(argv):
                 finally:
                     ll.release(held); os.environ.pop("SM_LEDGER_LOCK_TIMEOUT")
                 assert not (d / "audit/reviews/EAD-2--demo2.json").exists()
+                # owner_decisions preserved when valid and rejected when unlocated or multiline
+                od_rep = d / "od.md"
+                od_rep.write_text('report\n```json\n{"verdict":"pass","findings":[],"owner_decisions":["src/x.py:9 spec silent on rounding"],"diagnostic":"","lens_coverage":{"qa/coverage":true}}\n```\n')
+                od_out = d / "audit/reviews/EAD-5--od.json"
+                create(argparse.Namespace(task="od", jira_key="EAD-5", base_sha="a" * 40, checked_sha="b" * 40, checker_harness="pi", checker_provider="p", checker_model="m", round_output=["1:" + str(od_rep)], test=[], flow=None, decision=None, out=str(od_out), force=False))
+                od_att = json.loads(od_out.read_text())
+                assert od_att["review_rounds"][0]["owner_decisions"] == ["src/x.py:9 spec silent on rounding"]
+                assert validate(od_att, strict_lenses=True) == []
+                od_att_bad = json.loads(od_out.read_text())
+                od_att_bad["review_rounds"][0]["owner_decisions"] = ["unlocated decision"]
+                assert validate(od_att_bad, strict_lenses=True) != []
+                bad_od_rep = d / "badod.md"
+                bad_od_rep.write_text('report\n```json\n{"verdict":"pass","findings":[],"owner_decisions":["unlocated"],"diagnostic":"","lens_coverage":{"qa/coverage":true}}\n```\n')
+                try:
+                    create(argparse.Namespace(task="badod", jira_key="EAD-6", base_sha="a" * 40, checked_sha="b" * 40, checker_harness="pi", checker_provider="p", checker_model="m", round_output=["1:" + str(bad_od_rep)], test=[], flow=None, decision=None, out=str(d / "audit/reviews/EAD-6--badod.json"), force=False))
+                    raise AssertionError("create accepted unlocated owner_decisions")
+                except ValueError as exc:
+                    assert "owner_decisions" in str(exc), exc
             print("ok")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr); return 2

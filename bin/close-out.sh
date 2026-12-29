@@ -218,6 +218,58 @@ if [ -n "$wt_path" ] && [ -d "$wt_path" ]; then
                 --repo "$repo_abs" --worktree "$wt_path" >/dev/null \
                 || echo "WARNING: preserve-worktree-traces failed for ${wt_path} (continuing teardown)" >&2
         fi
+        # Harvest optional maker deferred out-of-scope observations (<wt>/.secondmate/deferred.md)
+        # into <git-common-dir>/secondmate-deferred/<task-id>.md before worktree removal.
+        if [ -f "$wt_path/.secondmate/deferred.md" ] && [ ! -L "$wt_path" ] && [ ! -L "$wt_path/.secondmate" ] && [ ! -L "$wt_path/.secondmate/deferred.md" ]; then
+            WT_PATH="$wt_path" REPO_ABS="$repo_abs" TASK_ID="$task_id" PYTHONDONTWRITEBYTECODE=1 python3 -B -c '
+import os, re, stat, subprocess, sys
+sys.dont_write_bytecode = True
+tid = os.environ.get("TASK_ID", "")
+wt = os.environ.get("WT_PATH", "")
+repo = os.environ.get("REPO_ABS", "")
+if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", tid):
+    src = os.path.join(wt, ".secondmate", "deferred.md")
+    lst = os.lstat(src)
+    if stat.S_ISREG(lst.st_mode) and not stat.S_ISLNK(lst.st_mode):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(src, flags)
+        try:
+            fst = os.fstat(fd)
+            if stat.S_ISREG(fst.st_mode) and (fst.st_dev, fst.st_ino) == (lst.st_dev, lst.st_ino):
+                chunks = []
+                tot = 0
+                while tot <= 65536:
+                    buf = os.read(fd, 65537 - tot)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                    tot += len(buf)
+                data = b"".join(chunks)
+            else:
+                data = b""
+        finally:
+            os.close(fd)
+        if 0 < len(data) <= 65536 and b"\x00" not in data:
+            p = subprocess.run(["git", "-C", repo, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+            if p.returncode == 0 and p.stdout.strip():
+                cdir = p.stdout.strip()
+                if not os.path.isabs(cdir):
+                    cdir = os.path.join(repo, cdir)
+                cdir = os.path.realpath(cdir)
+                ddir = os.path.join(cdir, "secondmate-deferred")
+                if not os.path.islink(ddir):
+                    os.makedirs(ddir, mode=0o700, exist_ok=True)
+                    dst = os.path.join(ddir, tid + ".md")
+                    if not os.path.islink(dst):
+                        tmp = os.path.join(ddir, f".tmp-{os.getpid()}-{tid}.md")
+                        wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                        try:
+                            os.write(wfd, data)
+                        finally:
+                            os.close(wfd)
+                        os.replace(tmp, dst)
+' 2>/dev/null || echo "WARNING: deferred observations harvest failed for ${wt_path} (continuing teardown)" >&2
+        fi
         ws_id=$(herdr workspace list 2>/dev/null | WT_PATH="$wt_path" python3 -B -c "
 import sys, json, os
 try:
