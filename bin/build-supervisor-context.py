@@ -29,6 +29,8 @@ import argparse, importlib.util, json, os, pathlib, re, subprocess, sys, tempfil
 sys.dont_write_bytecode = True
 _spec = importlib.util.spec_from_file_location("review_attestation", pathlib.Path(__file__).with_name("review-attestation.py"))
 att = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(att)
+_sig_spec = importlib.util.spec_from_file_location("repo_signals", pathlib.Path(__file__).with_name("repo-signals.py"))
+repo_signals = importlib.util.module_from_spec(_sig_spec); _sig_spec.loader.exec_module(repo_signals)
 
 BYTES_PER_TOKEN = 3
 DEFAULT_TOKENS, MIN_TOKENS, MAX_TOKENS = 350000, 3000, 800000   # documented once, in README's "Context caps" table
@@ -74,8 +76,17 @@ def fit(text, limit, label):
     cut = cut.decode("utf-8", "ignore")
     return cut + ("" if cut.endswith("\n") or not cut else "\n") + marker(len(data) - len(cut.encode())), len(data) - len(cut.encode())
 
+_SCRUB_GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS")
+
 def git(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=True).stdout
+    env = {k: v for k, v in os.environ.items() if k not in _SCRUB_GIT_ENV}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["LC_ALL"] = "C"
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args],
+        capture_output=True, check=True, env=env, stdin=subprocess.DEVNULL,
+    ).stdout
 
 def listing(names, what, limit):
     shown = []
@@ -114,9 +125,9 @@ def att_paths(value):
                 if isinstance(f, str): toks.update(m.group(1) for m in PATHTOK.finditer(f))
     return toks
 
-def overlaps(value, changed):
+def overlaps(value, changed, co_partners=frozenset()):
     parents = {c.rsplit("/", 1)[0] for c in changed if "/" in c}
-    return any(t in changed or (t.rsplit("/", 1)[0] in parents and t.count("/") <= 3) for t in att_paths(value))
+    return any(t in changed or t in co_partners or (t.rsplit("/", 1)[0] in parents and t.count("/") <= 3) for t in att_paths(value))
 
 def split_review(text):
     """-> chunks [("fixed", text) | ("comment", id, text) | ("unchanged", text)] in file order."""
@@ -158,13 +169,19 @@ def build(a):
     R = min(20000, cap // 8)                                  # the notice is bounded by R
     rd = lambda p: pathlib.Path(p).read_text(encoding="utf-8", errors="replace") if p and pathlib.Path(p).exists() else ""
     review, prior = rd(a.review_context), rd(a.prior_md).rstrip()
-    changed = [x for x in git(a.repo, "diff", "--name-only", "-z", f"{a.base_sha}...HEAD").decode("utf-8", "replace").split("\0") if x]
-    parts = split_diff(git(a.repo, "diff", "--no-ext-diff", "--unified=20", f"{a.base_sha}...HEAD", "--", ".", *EXCLUDES))
+    changed = [x for x in git(a.repo, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", f"{a.base_sha}...HEAD").decode("utf-8", "replace").split("\0") if x]
+    parts = split_diff(git(a.repo, "diff", "--no-ext-diff", "--no-textconv", "--unified=20", f"{a.base_sha}...HEAD", "--", ".", *EXCLUDES))
     total = sum(len(c) for _, c in parts)
     items, skipped, beyond = base_attestations(a.repo, a.base_sha, a.jira_key)
     cset = set(changed)
+    co_partners = set()
+    if cset and any(i["ok"] and not i["mine"] for i in items):
+        try:
+            co_partners = repo_signals.cochange_partners(a.repo, cset, base_sha=a.base_sha, max_commits=500, git_runner=git) - cset
+        except (OSError, ValueError, subprocess.SubprocessError):
+            co_partners = set()
     mine = [i for i in items if i["mine"] and i["ok"]]
-    ovl = sorted([i for i in items if i["ok"] and not i["mine"] and overlaps(i["value"], cset)], key=lambda i: i["name"])
+    ovl = sorted([i for i in items if i["ok"] and not i["mine"] and overlaps(i["value"], cset, co_partners)], key=lambda i: i["name"])
     ovl.sort(key=lambda i: str(i["value"].get("reviewed_at", "")), reverse=True)
     chunks = split_review(review)
     cuts, named = [], {}            # named: category -> list of omitted ids/names
@@ -268,6 +285,7 @@ def build(a):
         "diff": {"total_bytes": total, "included_bytes": used, "files": len(parts), "omitted_files": len(omitted), "omitted_names": ids(omitted)},
         "delivered_ids": delivered[:DELIVERED_CAP], "delivered_ids_truncated": len(delivered) > DELIVERED_CAP or rep.get("delivered_ids_truncated") is True,
         "changed_paths": changed[:DELIVERED_CAP], "changed_paths_truncated": len(changed) > DELIVERED_CAP,
+        "cochange_partners": ids(sorted(co_partners)),
         "cuts": len(lines), "cap_bytes": cap, "context_bytes": len(data), "context_tokens_est": est_tokens(len(data))})
     if a.report_out: pathlib.Path(a.report_out).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
     print(f"context: bytes={len(data)} tokens_est={est_tokens(len(data))} cap={cap} cap_tokens={est_tokens(cap)} diff_total={total} diff_included={used} "
