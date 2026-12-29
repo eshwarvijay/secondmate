@@ -88,6 +88,7 @@ a rejected task-id's claim stays open for rework, by construction, since this sc
 claim-ledger.py at all.
 """
 import json, stat, sys, os, time, argparse, pathlib, hashlib, contextlib, io, tempfile, shutil, re, subprocess
+sys.dont_write_bytecode = True
 try:
     import fcntl
 except ImportError:  # non-Unix (e.g. Windows) -> best-effort, no locking
@@ -351,8 +352,10 @@ def _build_digest(task_id, envelope):
     files = _distinct_finding_files(findings)
     lens_coverage = envelope.get("lens_coverage")
     lenses = sorted(lens_coverage.keys()) if isinstance(lens_coverage, dict) else []
+    od = envelope.get("owner_decisions")
+    od_suffix = f" owner_decisions={len(od)}" if isinstance(od, list) and len(od) > 0 else ""
     return (f"{task_id}: verdict={verdict} findings={n} files={len(files)} "
-            f"lenses={','.join(lenses) if lenses else 'none'}")
+            f"lenses={','.join(lenses) if lenses else 'none'}{od_suffix}")
 
 
 def _append(rec):

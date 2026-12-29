@@ -13,6 +13,8 @@ and safe to commit at audit/reviews/<jira-key>--<task>.json; raw outputs stay lo
 """
 import argparse, datetime as dt, importlib.util, json, pathlib, re, sys, tempfile
 
+sys.dont_write_bytecode = True
+
 SHA = re.compile(r"^[0-9a-f]{7,64}$")
 KEY = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
 VALID = {"pass", "fail", "error", "refused"}
@@ -43,8 +45,15 @@ def envelope(path):
     lenses = value.get("lens_coverage", {})
     if not isinstance(lenses, dict) or not all(isinstance(k, str) and v is True for k, v in lenses.items()):
         raise ValueError(f"{path}: lens_coverage must map lens names to true")
-    return {"verdict": value["verdict"], "findings": findings,
-            "diagnostic": value.get("diagnostic", ""), "lens_coverage": lenses}
+    out = {"verdict": value["verdict"], "findings": findings,
+           "diagnostic": value.get("diagnostic", ""), "lens_coverage": lenses}
+    if "owner_decisions" in value:
+        od = value["owner_decisions"]
+        if not isinstance(od, list) or not all(isinstance(x, str) and x.strip() for x in od):
+            raise ValueError(f"{path}: owner_decisions must be a list of non-empty strings")
+        if od:
+            out["owner_decisions"] = od
+    return out
 
 
 def _known_lenses(lenses_dir=None):
@@ -77,6 +86,9 @@ def validate(value, strict_lenses=False, known_lenses=None):
             if not isinstance(row, dict) or row.get("number") != expected or row.get("verdict") not in VALID:
                 errors.append("review_rounds must be consecutively numbered with valid verdicts"); break
             if not isinstance(row.get("findings"), list): errors.append("every round needs findings"); break
+            od = row.get("owner_decisions")
+            if od is not None and (not isinstance(od, list) or not all(isinstance(x, str) and x.strip() for x in od)):
+                errors.append("owner_decisions must be a list of non-empty strings"); break
             lc = row.get("lens_coverage")
             if lc is not None and (not isinstance(lc, dict) or not all(isinstance(k, str) and k.strip() and isinstance(v, bool) for k, v in lc.items())):
                 errors.append("lens_coverage must map non-empty lens names to booleans"); break

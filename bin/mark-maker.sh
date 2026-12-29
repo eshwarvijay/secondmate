@@ -103,6 +103,16 @@ fi
 root="$(_git -C "$cwd" rev-parse --show-toplevel)" || { echo "git rev-parse --show-toplevel failed" >&2; exit 1; }
 root="$(cd "$root" && pwd -P)"  # physical/realpath -- must match scope-guard.py's os.path.realpath
 
+# Keep local maker scratch state (<wt>/.secondmate/round-state.md, feature-list.json, deferred.md)
+# invisible to git status in target repos whose tracked .gitignore does not list .secondmate/,
+# without touching any tracked file in the target repository.
+if [ ! -L "$common_dir/info" ] && [ ! -L "$common_dir/info/exclude" ]; then
+  mkdir -p "$common_dir/info"
+  if ! grep -qxF '/.secondmate/' "$common_dir/info/exclude" 2>/dev/null; then
+    printf '\n/.secondmate/\n' >> "$common_dir/info/exclude"
+  fi
+fi
+
 marker="$(python3 "$SCRIPT_DIR/scope-guard.py" markerpath "$root")"
 mkdir -p "$(dirname "$marker")"
 printf 'root=%s\n' "$root" > "$marker"

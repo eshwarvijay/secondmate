@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.57
+
+- Checker & supervisor verification hardening: explicit untrusted-input prompt-injection boundary in `bin/checker-prompt.md` and nonce-delimited diff/prior-verdict/`--raw-spec` framing in `bin/launch-checker.sh`; caller-reachability counterevidence gate (`refuted by guard at <file:line>`) with explicit `redteam/*` external-boundary and client-side UI carve-outs.
+- Line-agnostic structural fingerprints (`SF-...`) alongside exact v1 `F-...` finding IDs in `bin/pr-review-state.py`, preserving maintainer waivers across rebases/line shifts without cross-bug or rewritten-security-sink collisions.
+- Structured `AC-1..AC-N` ticket requirement coverage when `--raw-spec` / `--raw-spec-text` is supplied, plus optional additive `owner_decisions` envelope support across `bin/checker-envelope.md`, `bin/verdict.py`, `bin/review-attestation.py`, `bin/pr-review-state.py`, and `bin/hold.py`.
+- Pure-stdlib BM25 ($k_1=1.5, b=0.75$, $3\times$ frontmatter tag boost, non-negative smoothed IDF) in `bin/lesson-lookup.py`, new `bin/lenses/architecture/{ROUTER,coupling,boundaries}.md` review role, 3 anti-brittle test checks in `bin/lenses/qa/test-reality.md`, root-cause fix grouping on `fail` rounds, and non-dirtying maker deferred observations (`.secondmate/deferred.md` -> `audit-log.py add --consume-deferred`).
+
 ## 0.1.56
 
 - Opt-in team workflow: immutable shared events, clone-local generated views, evidence-backed lesson feedback/proposals, shared task ownership guidance, and declared scope. Legacy mode remains the default.

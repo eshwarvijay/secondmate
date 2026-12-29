@@ -160,3 +160,68 @@ def test_history_orders_and_appends_current(tmp_path):
             "--trusted-login", "github-actions[bot]", "--current-comment", cur, "--out", out); assert r.returncode == 0, r.stderr
     h = json.loads(out.read_text())
     assert [s["review_version"] for s in h] == [0, 1, 1] and h[-1]["verdict"] == "pass"
+
+
+def test_structural_fingerprint_preserves_non_security_waiver_on_line_shift_without_cross_bug_collision(tmp_path):
+    f_round1 = "src/billing.py:42 `calc_discount` rounds half-down instead of half-even on negative cents"
+    f_round2_shifted = "src/billing.py:57 `calc_discount` rounds half-down instead of half-even on negative cents"
+    f_same_file_other = "src/billing.py:91 `format_invoice` omits currency prefix when locale is empty"
+    fp1 = S.finding_fingerprint("PROJ-1", f_round1)
+    fp2 = S.finding_fingerprint("PROJ-1", f_round2_shifted)
+    fp_other = S.finding_fingerprint("PROJ-1", f_same_file_other)
+    assert fp1 is not None and fp1 == fp2 and fp1 != fp_other
+    assert S.finding_fingerprint("PROJ-1", "[NOLOC] missing AC-4 export endpoint") is None
+
+    # Round 1: fail on f_round1; maintainer waives its F-id
+    c1 = render(tmp_path, report(tmp_path, "fail", [f_round1]), name="fp1.md")
+    st1 = S.parse_state(c1.read_text())
+    fid1 = st1["open_findings"][0]["id"]
+    waivers = write_json(tmp_path / "w.json", [{"finding_id": fid1, "comment_id": 11, "login": "alice", "reason": "tracked"}])
+
+    # Round 2 (rewritten rebase + line shift 42 -> 57): waiver carries cleanly via 1-to-1 SF fingerprint
+    prior1 = write_json(tmp_path / "p1.json", dict(st1, comment_id=10, prior_relation="rewritten"))
+    vout = tmp_path / "v_fp.txt"
+    c2 = render(tmp_path, report(tmp_path, "fail", [f_round2_shifted]), "--prior", prior1, "--waivers", waivers, "--verdict-out", vout, name="fp2.md").read_text()
+    st2 = S.parse_state(c2)
+    assert vout.read_text().strip() == "pass"
+    assert st2["open_findings"] == [] and st2["waived_findings"][0]["id"] == fid1
+
+    # Round 3 (another line shift + a brand-new distinct bug in the same file): old bug stays waived, new bug blocks!
+    prior2 = write_json(tmp_path / "p2.json", dict(st2, comment_id=12, prior_relation="ancestor"))
+    f_round3_shifted = "src/billing.py:63 `calc_discount` rounds half-down instead of half-even on negative cents"
+    c3 = render(tmp_path, report(tmp_path, "fail", [f_round3_shifted, f_same_file_other]), "--prior", prior2, "--waivers", waivers, "--verdict-out", vout, name="fp3.md").read_text()
+    st3 = S.parse_state(c3)
+    assert vout.read_text().strip() == "fail"
+    assert len(st3["waived_findings"]) == 1 and st3["waived_findings"][0]["id"] == fid1
+    assert len(st3["open_findings"]) == 1 and "format_invoice" in st3["open_findings"][0]["text"]
+
+
+def test_security_finding_waiver_never_fuzzy_carries_across_code_shift(tmp_path):
+    sec_r1 = "src/auth.py:20 `run_query` SQL injection via unparameterized user_id filter"
+    sec_r2 = "src/auth.py:34 `run_query` SQL injection via unparameterized user_id filter"
+    assert S.finding_fingerprint("PROJ-1", sec_r1) == S.finding_fingerprint("PROJ-1", sec_r2)
+    c1 = render(tmp_path, report(tmp_path, "fail", [sec_r1]), name="s1.md")
+    st1 = S.parse_state(c1.read_text())
+    fid1 = st1["open_findings"][0]["id"]
+    waivers = write_json(tmp_path / "ws.json", [{"finding_id": fid1, "comment_id": 21, "login": "alice", "reason": "legacy"}])
+    prior1 = write_json(tmp_path / "ps.json", dict(st1, comment_id=20, prior_relation="rewritten"))
+    vout = tmp_path / "vs.txt"
+    c2 = render(tmp_path, report(tmp_path, "fail", [sec_r2]), "--prior", prior1, "--waivers", waivers, "--verdict-out", vout, name="s2.md").read_text()
+    st2 = S.parse_state(c2)
+    # Rewritten security finding MUST NOT auto-inherit old F-id waiver; requires fresh maintainer review
+    assert vout.read_text().strip() == "fail"
+    assert len(st2["open_findings"]) == 1 and st2["open_findings"][0]["id"] != fid1
+
+
+def test_owner_decisions_rendered_without_turning_pass_into_fail(tmp_path):
+    rep = tmp_path / "od_rep.md"
+    rep.write_text(
+        'prose\n```json\n{"verdict":"pass","findings":[],"owner_decisions":["src/ship.py:12 spec silent on exact 50.00 threshold <!-- tag"],"diagnostic":""}\n```\n',
+        encoding="utf-8",
+    )
+    vout = tmp_path / "vod.txt"
+    c = render(tmp_path, rep, "--checker-verdict", "pass", "--verdict-out", vout, name="od.md").read_text()
+    st = S.parse_state(c)
+    assert vout.read_text().strip() == "pass"
+    assert "### Owner decisions needed" in c and "&lt;!-- tag" in c
+    assert st["owner_decisions"] == ["src/ship.py:12 spec silent on exact 50.00 threshold <!-- tag"]

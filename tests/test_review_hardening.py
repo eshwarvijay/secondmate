@@ -321,3 +321,42 @@ def test_review_attestation_create_enforces_strict_lenses_by_default_with_opt_ou
 
     r4 = subprocess.run([*base_cmd, "--round-output", f"1:{good_report}", "--out", str(tmp_path / "a4.json")], capture_output=True, text=True)
     assert r4.returncode == 0, r4.stderr
+
+
+def test_architecture_lenses_exist_registered_and_loadable(tmp_path):
+    router = (BIN / "lenses" / "architecture" / "ROUTER.md").read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert (BIN / "lenses" / "architecture" / "coupling.md").is_file()
+    assert (BIN / "lenses" / "architecture" / "boundaries.md").is_file()
+    assert "coupling" in router and "boundaries" in router
+    assert "architecture" in readme and "coupling" in readme and "boundaries" in readme
+    known = ATT._known_lenses()
+    assert "architecture/coupling" in known and "architecture/boundaries" in known
+    r = subprocess.run(
+        [
+            "bash",
+            str(BIN / "launch-checker.sh"),
+            "--lens",
+            "architecture/coupling,architecture/boundaries",
+            "--addendum-text",
+            "spec",
+            "--",
+            "-p",
+            "review",
+        ],
+        env=_launch_env(tmp_path),
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "named lens 'architecture/coupling'" in r.stdout
+    assert "named lens 'architecture/boundaries'" in r.stdout
+
+
+def test_checker_prompt_reachability_and_test_reality_sharp_rules():
+    cp = (BIN / "checker-prompt.md").read_text(encoding="utf-8")
+    sp = (BIN / "supervisor-prompt.md").read_text(encoding="utf-8")
+    tr = (BIN / "lenses" / "qa" / "test-reality.md").read_text(encoding="utf-8")
+    assert "UNTRUSTED INPUT BOUNDARY" in cp and "refuted by guard at" in cp and "redteam/*" in cp
+    assert "REACHABILITY RULE" in sp and "refuted by guard at" in sp
+    assert "Formula repetition" in tr and "Test-only production surface" in tr and "Testing the past" in tr
