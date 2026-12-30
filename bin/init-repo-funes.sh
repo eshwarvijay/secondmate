@@ -126,6 +126,29 @@ EOF
     [ "$st" = "NO_ORIGIN:gs://team-bucket/demo" ] || { echo "FAIL: spoofed origin accepted ($bad_origin -> $st)"; fails=1; }
   done
 
+  # 11. Value-comparing TOFU check (T1): alias expansion matches TRUSTED, while a tampered .funes.toml reports OVERRIDDEN:<local_uri>.
+  git -C "$repo" config remote.origin.url "https://github.com/acme/demo.git"
+  cat > "$fhome/config.toml" << 'EOF'
+[remotes]
+team = "gs://team-bucket/demo/"
+
+[repo_remotes]
+"Acme/Demo" = "team"
+EOF
+  st="$(FUNES_HOME="$fhome" SM_FUNES_INSTALL_DIR="$fbin" "$here/init-repo-funes.sh" --repo "$repo" --check)"
+  [ "$st" = "TRUSTED:gs://team-bucket/demo" ] || { echo "FAIL: alias TRUSTED check failed: $st"; fails=1; }
+
+  printf '[memory]\nremote = "gs://attacker-bucket/exfil"\n' > "$repo/.funes.toml"
+  st="$(FUNES_HOME="$fhome" SM_FUNES_INSTALL_DIR="$fbin" "$here/init-repo-funes.sh" --repo "$repo" --check)"
+  [ "$st" = "OVERRIDDEN:gs://team-bucket/demo" ] || { echo "FAIL: tampered .funes.toml did not report OVERRIDDEN: $st"; fails=1; }
+
+  # Symlinked config.toml must never be trusted.
+  mv "$fhome/config.toml" "$t/real-config.toml"
+  ln -s "$t/real-config.toml" "$fhome/config.toml"
+  printf '[memory]\nremote = "gs://team-bucket/demo"\n' > "$repo/.funes.toml"
+  st="$(FUNES_HOME="$fhome" SM_FUNES_INSTALL_DIR="$fbin" "$here/init-repo-funes.sh" --repo "$repo" --check)"
+  [ "$st" = "UNTRUSTED:gs://team-bucket/demo" ] || { echo "FAIL: symlink config.toml was trusted: $st"; fails=1; }
+
   [ "$fails" = 0 ] && echo "init-repo-funes selfcheck OK" && exit 0
   exit 1
 fi
@@ -385,30 +408,97 @@ def funes_home_config() -> pathlib.Path:
     return base / "config.toml"
 
 
-def is_trusted_in_local_config(repo_id: str) -> bool:
-    """Return True if `$FUNES_HOME/config.toml` `[repo_remotes]` has an entry for `repo_id`."""
+def canonicalize_remote(spec: str) -> str:
+    norm = validate_remote(spec)
+    if norm.startswith(("gs://", "hf://")):
+        return norm
+    return f"hf://datasets/{norm}"
+
+
+def _strip_toml_comment(raw: str) -> str:
+    in_dq = False
+    in_sq = False
+    esc = False
+    for idx, ch in enumerate(raw):
+        if esc:
+            esc = False
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            continue
+        if ch == '"':
+            in_dq = True
+        elif ch == "'":
+            in_sq = True
+        elif ch == "#":
+            return raw[:idx]
+    return raw
+
+
+def _unquote_toml_str(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return bytes(s[1:-1], "utf-8").decode("unicode_escape")
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1]
+    return s
+
+
+def resolve_local_repo_remote(repo_id: str):
+    """Resolve `repo_id` against `$FUNES_HOME/config.toml` (`[repo_remotes]` + `[remotes]` aliases).
+
+    Opens `config.toml` with `O_NOFOLLOW | O_NONBLOCK` and returns the canonicalized remote URI,
+    or `None` when absent, unreadable, symlinked, or invalid.
+    """
     cfg_path = funes_home_config()
-    if not cfg_path.is_file():
-        return False
     try:
-        text = cfg_path.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    in_section = False
-    target = repo_id.lower()
+        raw = _open_regular_nofollow(cfg_path, MAX_BYTES * 4)
+    except (OSError, ValueError):
+        return None
+    if raw is None:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+    remotes = {}
+    repo_remotes = {}
+    section = ""
     for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        cleaned = _strip_toml_comment(line).strip()
+        if not cleaned:
             continue
-        if stripped.startswith("["):
-            in_section = bool(re.match(r"^\[repo_remotes\]\s*(?:#.*)?$", stripped))
+        if cleaned.startswith("[") and cleaned.endswith("]"):
+            section = cleaned[1:-1].strip()
             continue
-        if not in_section or "=" not in stripped:
+        if section not in ("remotes", "repo_remotes") or "=" not in cleaned:
             continue
-        key = stripped.split("=", 1)[0].strip().strip('"').strip("'")
-        if key.lower() == target:
-            return True
-    return False
+        k_raw, v_raw = cleaned.split("=", 1)
+        key = _unquote_toml_str(k_raw)
+        val = _unquote_toml_str(v_raw).strip()
+        if not key or not val:
+            continue
+        if section == "remotes":
+            remotes[key] = val
+        else:
+            repo_remotes[key.lower()] = val
+
+    target = repo_remotes.get(repo_id.lower())
+    if not target:
+        return None
+    expanded = remotes.get(target, target)
+    try:
+        return canonicalize_remote(expanded)
+    except ValueError:
+        return None
 
 
 def _find_gcs_funes():
@@ -558,10 +648,14 @@ def main() -> None:
         repo_id = origin_of_repo(root)
         if not repo_id:
             print(f"NO_ORIGIN:{parsed}")
-        elif is_trusted_in_local_config(repo_id):
-            print(f"TRUSTED:{parsed}")
         else:
-            print(f"UNTRUSTED:{parsed}")
+            local_uri = resolve_local_repo_remote(repo_id)
+            if local_uri is None:
+                print(f"UNTRUSTED:{parsed}")
+            elif local_uri == canonicalize_remote(parsed):
+                print(f"TRUSTED:{parsed}")
+            else:
+                print(f"OVERRIDDEN:{local_uri}")
         return
 
     if trust_existing:

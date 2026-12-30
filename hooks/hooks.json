@@ -21,6 +21,12 @@
                         "command": "bash \"${CLAUDE_PLUGIN_ROOT}/bin/session-staleness.sh\"",
                         "timeout": 10,
                         "statusMessage": "secondmate: checking plugin staleness..."
+                    },
+                    {
+                        "type": "command",
+                        "command": "python3 -B -S \"${CLAUDE_PLUGIN_ROOT}/bin/auto-sync-memory.py\" --hook claude-session-start",
+                        "timeout": 5,
+                        "statusMessage": "secondmate: checking shared memory sync..."
                     }
                 ]
             }
@@ -32,6 +38,28 @@
                     {
                         "type": "command",
                         "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/scope-guard.py\"",
+                        "timeout": 5
+                    }
+                ]
+            }
+        ],
+        "Stop": [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "python3 -B -S \"${CLAUDE_PLUGIN_ROOT}/bin/auto-sync-memory.py\" --hook claude-stop",
+                        "timeout": 5
+                    }
+                ]
+            }
+        ],
+        "SubagentStop": [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "python3 -B -S \"${CLAUDE_PLUGIN_ROOT}/bin/auto-sync-memory.py\" --hook claude-stop",
                         "timeout": 5
                     }
                 ]

@@ -3,17 +3,19 @@
 # worktree traces + coding-agent spools locally in funes, push the current repository's traces
 # to its per-repo remote (e.g., GCS), and print a Sync & Attribution Receipt.
 #
-# Opt-in: requires SM_FUNES_MEMORY=1 (or explicit --force) so legacy Secondmate setups stay
-# 100% undisrupted. Invalid SM_FUNES_MEMORY values fail closed (exit 2).
+# Opt-in / Auto-enabled: runs automatically when the target repo is trusted in
+# $FUNES_HOME/config.toml [repo_remotes] (and SM_FUNES_MEMORY != 0), or when SM_FUNES_MEMORY=1 / --force.
+# Invalid SM_FUNES_MEMORY values fail closed (exit 2).
 #
 # Usage:
-#   SM_FUNES_MEMORY=1 bin/sync-memory.sh [--repo DIR] [--source git|worktree] [--ref REF]
-#                                        [--local-only] [--audit-only] [--yes] [--force]
+#   bin/sync-memory.sh [--repo DIR] [--source git|worktree] [--ref REF]
+#                      [--local-only] [--audit-only] [--yes] [--force]
+#   bin/sync-memory.sh --status [--repo DIR] [--json]
 set -euo pipefail
 die() { echo "sync-memory: $*" >&2; exit "${2:-1}"; }
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo="." source="git" ref="HEAD" local_only=0 audit_only=0 yes_flag=0 force=0
+repo="." source="git" ref="HEAD" local_only=0 audit_only=0 yes_flag=0 force=0 status_mode=0 json_flag=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -24,18 +26,40 @@ while [ $# -gt 0 ]; do
     --audit-only) audit_only=1; shift ;;
     --yes)        yes_flag=1; shift ;;
     --force)      force=1; shift ;;
+    --status)     status_mode=1; shift ;;
+    --json)       json_flag=1; shift ;;
     -h|--help)
-      echo "usage: SM_FUNES_MEMORY=1 sync-memory.sh [--repo DIR] [--source git|worktree] [--ref REF] [--local-only] [--audit-only] [--yes] [--force]"
+      echo "usage: sync-memory.sh [--repo DIR] [--source git|worktree] [--ref REF] [--local-only] [--audit-only] [--yes] [--force] [--status [--json]]"
       exit 0 ;;
     *) die "unknown argument: $1" 2 ;;
   esac
 done
 
+if [ "$status_mode" -eq 1 ]; then
+  st_args=(--status --repo "$repo")
+  [ "$json_flag" -eq 1 ] && st_args+=(--json)
+  exec python3 -B -S "$script_dir/auto-sync-memory.py" "${st_args[@]}"
+fi
+
 case "${SM_FUNES_MEMORY:-}" in
-  ""|0)
+  0)
     if [ "$force" -ne 1 ]; then
       echo "sync-memory: SM_FUNES_MEMORY is not enabled (set SM_FUNES_MEMORY=1 or pass --force); skipping." >&2
       exit 0
+    fi ;;
+  "")
+    if [ "$force" -ne 1 ]; then
+      auto_trusted="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -S "$script_dir/auto-sync-memory.py" --status --repo "$repo" --json 2>/dev/null \
+        | PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+    print("1" if d.get("trust_state") in ("TRUSTED","BOUND_SAFE") else "0")
+except Exception:
+    print("0")' 2>/dev/null || echo "0")"
+      if [ "$auto_trusted" != "1" ]; then
+        echo "sync-memory: SM_FUNES_MEMORY is not enabled (set SM_FUNES_MEMORY=1 or pass --force); skipping." >&2
+        exit 0
+      fi
     fi ;;
   1) ;;
   *) die "invalid SM_FUNES_MEMORY='${SM_FUNES_MEMORY}' (expected unset, 0, or 1)" 2 ;;
@@ -112,8 +136,56 @@ if [ "$files" -gt 0 ]; then
   fi
 fi
 
-# 2. Index preserved linked-worktree traces (<git-common-dir>/secondmate-funes-traces/).
-if [ -n "$traces_dir" ] && has_funes_jsonl "$traces_dir"; then
+# 2. Harvest live linked worktrees (--keep-live-cwd) and index unindexed preserved traces.
+fhome="${FUNES_HOME:-$HOME/.funes}"
+if [ "$audit_only" -eq 0 ] && [ -n "$common_dir" ] && [ -d "$common_dir" ]; then
+  primary_for_wt="$(_git_clean -C "$repo" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ "$(basename "$common_dir")" = ".git" ] && [ -d "$(dirname "$common_dir")" ]; then
+    primary_for_wt="$(dirname "$common_dir")"
+  fi
+  if [ -n "$primary_for_wt" ] && [ -d "$primary_for_wt" ]; then
+    while IFS= read -r -d '' wt_rec; do
+      case "$wt_rec" in
+        "worktree "*)
+          wt_cand="${wt_rec#worktree }"
+          if [ -d "$wt_cand" ] && [ "$wt_cand" != "$primary_for_wt" ]; then
+            PYTHONDONTWRITEBYTECODE=1 python3 -B -S "$script_dir/preserve-worktree-traces.py" \
+              --repo "$primary_for_wt" --worktree "$wt_cand" --funes-home "$fhome" \
+              --keep-live-cwd --force --json >/dev/null 2>&1 || true
+          fi ;;
+      esac
+    done < <(_git_clean -C "$primary_for_wt" worktree list --porcelain -z 2>/dev/null || true)
+  fi
+fi
+
+has_unindexed_traces() {
+  local d="$1" fh="$2"
+  has_funes_jsonl "$d" || return 1
+  SM_TDIR="$d" SM_FHOME="$fh" PYTHONDONTWRITEBYTECODE=1 python3 -B -c '
+import json, os, pathlib, sys
+tdir = pathlib.Path(os.environ["SM_TDIR"])
+sfile = pathlib.Path(os.environ["SM_FHOME"]) / "state.json"
+sources = {}
+if sfile.is_file() and not sfile.is_symlink():
+    try:
+        doc = json.loads(sfile.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(doc, dict) and isinstance(doc.get("sources"), dict):
+            sources = doc["sources"]
+    except Exception:
+        pass
+for ent in os.scandir(str(tdir)):
+    if not ent.name.endswith(".funes.jsonl") or ent.is_symlink() or not ent.is_file(follow_symlinks=False):
+        continue
+    st = ent.stat(follow_symlinks=False)
+    sig = f"{st.st_size}:{st.st_mtime_ns // 1_000_000_000}.{st.st_mtime_ns % 1_000_000_000:09d}:{st.st_ino}"
+    rec = sources.get(os.path.realpath(ent.path)) or sources.get(ent.path)
+    if not isinstance(rec, dict) or rec.get("file_sig") != sig or str(rec.get("level") or "") not in ("ToolResult", "tool_result"):
+        sys.exit(0)
+sys.exit(1)
+' 2>/dev/null
+}
+
+if [ -n "$traces_dir" ] && has_unindexed_traces "$traces_dir" "$fhome"; then
   t_args=(index "$traces_dir")
   [ "$yes_flag" -eq 1 ] && t_args+=(--yes)
   t_rc=0
@@ -126,7 +198,6 @@ if [ -n "$traces_dir" ] && has_funes_jsonl "$traces_dir"; then
 fi
 
 # 3. Drain non-empty coding-agent spools unless --audit-only.
-fhome="${FUNES_HOME:-$HOME/.funes}"
 if [ "$audit_only" -eq 0 ]; then
   for h_id in claude pi agy; do
     if has_funes_jsonl "$fhome/spool/$h_id"; then
@@ -231,6 +302,8 @@ def resolve_remote_label() -> str:
                 return val
             if state == "UNTRUSTED":
                 return f"{val} (untrusted)"
+            if state == "OVERRIDDEN":
+                return f"{val} (overridden in .funes.toml)"
     except Exception:
         pass
     cfg = fhome / "config.toml"
