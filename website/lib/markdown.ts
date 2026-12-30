@@ -9,7 +9,8 @@ import { renderMermaidToSvg } from "./mermaid-ssr";
  * - Wraps tables in `.table-wrap` and code blocks in `.codeblock` so narrow `320px`
  *   viewports scroll cleanly inside the block with zero page-level overflow.
  * - Rewrites repo-relative links (`README.md`, `docs/REFERENCE.md`,
- *   `docs/ARCHITECTURE.md`, `CHANGELOG.md`) cleanly with `NEXT_PUBLIC_BASE_PATH`.
+ *   `docs/ARCHITECTURE.md`, `CHANGELOG.md`) cleanly with `NEXT_PUBLIC_BASE_PATH`
+ *   and neutralizes non-http(s)/mailto schemes (`javascript:`, `data:`, `vbscript:`).
  */
 
 export interface TocEntry {
@@ -18,7 +19,9 @@ export interface TocEntry {
   slug: string;
 }
 
-const BASE_PATH = (process.env.NEXT_PUBLIC_BASE_PATH ?? "").replace(/\/$/, "");
+function getBasePath(): string {
+  return (process.env.NEXT_PUBLIC_BASE_PATH ?? "").replace(/\/+$/, "");
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -44,33 +47,51 @@ function splitHrefAndHash(raw: string): { pathPart: string; hashPart: string } {
   return { pathPart: raw.slice(0, hashIdx), hashPart: raw.slice(hashIdx) };
 }
 
-function rewriteHref(rawHref: string): { href: string; external: boolean } {
-  if (/^https?:\/\//i.test(rawHref)) return { href: rawHref, external: true };
-  if (rawHref.startsWith("#") || rawHref.startsWith("mailto:")) {
-    return { href: rawHref, external: false };
+export function rewriteHref(
+  rawHref: string,
+  basePathOverride?: string,
+): { href: string; external: boolean } {
+  const trimmed = rawHref.trim();
+  if (!trimmed) return { href: "#", external: false };
+  if (trimmed.startsWith("#")) return { href: trimmed, external: false };
+
+  // Explicit URI scheme check: allow only http(s) and mailto; neutralize executable schemes.
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) || trimmed.startsWith("//")) {
+    if (/^https?:\/\//i.test(trimmed)) return { href: trimmed, external: true };
+    if (/^mailto:/i.test(trimmed)) return { href: trimmed, external: false };
+    return { href: "#", external: false };
   }
 
-  const { pathPart, hashPart } = splitHrefAndHash(rawHref);
+  const basePath =
+    basePathOverride !== undefined
+      ? basePathOverride.replace(/\/+$/, "")
+      : getBasePath();
+
+  const { pathPart, hashPart } = splitHrefAndHash(trimmed);
   const clean = pathPart.replace(/^\.\//, "");
 
   if (clean === "README.md" || clean === "../README.md") {
-    return { href: `${BASE_PATH}/${hashPart}`, external: false };
+    return { href: `${basePath}/${hashPart}`, external: false };
   }
-  if (clean === "docs/REFERENCE.md" || clean === "REFERENCE.md" || clean === "../docs/REFERENCE.md") {
-    return { href: `${BASE_PATH}/reference/${hashPart}`, external: false };
+  if (
+    clean === "docs/REFERENCE.md" ||
+    clean === "REFERENCE.md" ||
+    clean === "../docs/REFERENCE.md"
+  ) {
+    return { href: `${basePath}/reference/${hashPart}`, external: false };
   }
   if (
     clean === "docs/ARCHITECTURE.md" ||
     clean === "ARCHITECTURE.md" ||
     clean === "../docs/ARCHITECTURE.md"
   ) {
-    return { href: `${BASE_PATH}/architecture/${hashPart}`, external: false };
+    return { href: `${basePath}/architecture/${hashPart}`, external: false };
   }
   if (clean === "CHANGELOG.md" || clean === "../CHANGELOG.md") {
-    return { href: `${BASE_PATH}/changelog/${hashPart}`, external: false };
+    return { href: `${basePath}/changelog/${hashPart}`, external: false };
   }
 
-  const ghPath = clean.replace(/^\.\.\//, "");
+  const ghPath = clean.replace(/^(?:\.\.\/)+/, "");
   return {
     href: `https://github.com/eshwarvijay/secondmate/blob/main/${ghPath}${hashPart}`,
     external: true,
@@ -91,6 +112,18 @@ export function createMd(collectToc = false): {
     linkify: true,
     typographer: false,
   });
+
+  // Strict link scheme allowlist (blocks data:image/svg+xml, javascript:, vbscript:, file:).
+  md.validateLink = (url: string): boolean => {
+    const u = url.trim();
+    if (!u) return false;
+    if (u.startsWith("#")) return true;
+    if (u.startsWith("//")) return false;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u)) {
+      return /^https?:\/\//i.test(u) || /^mailto:/i.test(u);
+    }
+    return true;
+  };
 
   md.renderer.rules.heading_open = (tokens, idx) => {
     const inline = tokens[idx + 1];
@@ -158,4 +191,9 @@ export async function renderMarkdown(
     html = html.replace(`<!--mermaid-block-${i}-->`, svg ?? fallback);
   }
   return { html, toc };
+}
+
+export function renderInline(source: string): string {
+  const { md } = createMd(false);
+  return md.renderInline(source);
 }

@@ -9,7 +9,15 @@ import path from "node:path";
  * Zero external network calls (`fetch`) ever fire at build time.
  */
 
-const REPO_ROOT = path.resolve(process.cwd(), "..");
+function resolveRepoRoot(): string {
+  const cwd = process.cwd();
+  if (fs.existsSync(path.join(cwd, ".claude-plugin", "plugin.json"))) {
+    return cwd;
+  }
+  return path.resolve(cwd, "..");
+}
+
+const REPO_ROOT = resolveRepoRoot();
 
 export function repoPath(...segments: string[]): string {
   return path.join(REPO_ROOT, ...segments);
@@ -133,4 +141,16 @@ export function getBinScriptCount(): number {
     throw new Error(`website: expected bin/ scripts, found ${count}`);
   }
   return count;
+}
+
+/** Fail fast when a parser expected a marker that no longer exists in a source doc. */
+export function requireMarker(haystack: string, marker: string, where: string): number {
+  const idx = haystack.indexOf(marker);
+  if (idx === -1) {
+    throw new Error(
+      `website: could not find marker ${JSON.stringify(marker)} in ${where}. ` +
+        `The source doc changed shape — update website/lib/parse.ts to match.`,
+    );
+  }
+  return idx;
 }

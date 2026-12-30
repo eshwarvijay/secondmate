@@ -15,7 +15,7 @@ export interface RepoDoc {
   bodyMarkdown: string;
 }
 
-function splitLeadingH1(md: string, fallbackTitle: string): RepoDoc {
+export function splitLeadingH1(md: string, fallbackTitle: string): RepoDoc {
   const trimmed = md.trimStart();
   const match = /^#\s+([^\n]+)\n+/.exec(trimmed);
   if (!match) {

@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
+    "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/website.test.js",
     "start": "npx serve out"
   },
   "dependencies": {
