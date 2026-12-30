@@ -499,6 +499,8 @@ def _validate_turn(turn: Dict[str, Any]) -> None:
             raise PreserveError(f"invalid block_type: {blk.get('block_type')!r}")
         if not isinstance(blk.get("text"), str):
             raise PreserveError("Block text must be string")
+        if "is_error" in blk and not isinstance(blk["is_error"], bool):
+            raise PreserveError("Block is_error must be bool")
 
 
 def _flatten_tool_result_text(content: Any) -> str:
@@ -632,14 +634,19 @@ def _convert_claude_records(
                     blocks.append(blk)
                 elif btype == "tool_result":
                     rtxt = _flatten_tool_result_text(item.get("content") if "content" in item else None)
+                    is_err = item.get("is_error") is True
+                    if is_err and _is_blank(rtxt):
+                        rtxt = "[error]"
                     if not _is_blank(rtxt):
                         tuid = item.get("tool_use_id") if isinstance(item.get("tool_use_id"), str) else None
-                        if answered and tuid is not None and tuid in asked_ids:
+                        if answered and tuid is not None and tuid in asked_ids and not is_err:
                             blocks.append({"block_type": "text", "text": rtxt})
                         else:
                             rblk: Dict[str, Any] = {"block_type": "tool_result", "text": rtxt}
                             if tuid is not None:
                                 rblk["tool_use_id"] = tuid
+                            if is_err:
+                                rblk["is_error"] = True
                             blocks.append(rblk)
 
         if not blocks:
@@ -748,12 +755,29 @@ def _convert_pi_records(
                     blocks.append(blk)
         elif native_role == "toolResult":
             rtxt = _flatten_tool_result_text(content)
+            is_err = (
+                msg.get("isError") is True
+                or msg.get("is_error") is True
+                or rec.get("isError") is True
+                or (
+                    isinstance(content, list)
+                    and any(
+                        isinstance(part, dict)
+                        and (part.get("isError") is True or part.get("is_error") is True)
+                        for part in content
+                    )
+                )
+            )
+            if is_err and _is_blank(rtxt):
+                rtxt = "[error]"
             if not _is_blank(rtxt):
                 rblk: Dict[str, Any] = {"block_type": "tool_result", "text": rtxt}
                 if isinstance(msg.get("toolName"), str):
                     rblk["tool_name"] = msg["toolName"]
                 if isinstance(msg.get("toolCallId"), str):
                     rblk["tool_use_id"] = msg["toolCallId"]
+                if is_err:
+                    rblk["is_error"] = True
                 blocks.append(rblk)
 
         if not blocks:
@@ -788,7 +812,30 @@ def _agy_step_text(step: Dict[str, Any]) -> Optional[str]:
         val = step.get(key)
         if isinstance(val, str) and not _is_blank(val):
             return val
+    err = step.get("error")
+    if isinstance(err, dict) and err:
+        return json.dumps(err, ensure_ascii=False, separators=(",", ":"))
     return None
+
+
+def _agy_step_is_error(step: Dict[str, Any]) -> bool:
+    if step.get("is_error") is True or step.get("isError") is True:
+        return True
+    err = step.get("error")
+    if isinstance(err, str) and not _is_blank(err):
+        return True
+    if isinstance(err, dict) and bool(err):
+        return True
+    status = step.get("status")
+    if isinstance(status, str) and status.strip().upper() in (
+        "ERROR",
+        "FAILED",
+        "FAILURE",
+        "CANCELED",
+        "CANCELLED",
+    ):
+        return True
+    return False
 
 
 def _convert_agy_records(
@@ -852,11 +899,16 @@ def _convert_agy_records(
             staged.append((step, "assistant", blocks))
         elif stype == "GENERIC":
             stxt = _agy_step_text(step)
+            is_err = _agy_step_is_error(step)
+            if is_err and stxt is None:
+                stxt = "[error]"
             blocks = []
             if stxt is not None:
                 blk = {"block_type": "tool_result", "text": stxt}
                 if pending_tool is not None:
                     blk["tool_name"] = pending_tool
+                if is_err:
+                    blk["is_error"] = True
                 blocks.append(blk)
             staged.append((step, "tool", blocks))
         else:
@@ -1527,7 +1579,8 @@ def _selfcheck() -> int:
             (cdir / "projects" / munged).mkdir(parents=True)
             (cdir / "projects" / munged / "sess-c1.jsonl").write_text(
                 json.dumps({"type": "user", "cwd": f"{wt_real}/sub", "uuid": "u1", "timestamp": "2026-12-01T10:00:00Z", "message": {"role": "user", "content": "fix bug"}}) + "\n"
-                + json.dumps({"type": "assistant", "cwd": f"{wt_real}/sub", "uuid": "u2", "parentUuid": "u1", "timestamp": "2026-12-01T10:00:05+00:00", "message": {"role": "assistant", "content": [{"type": "text", "text": "fixed"}]}}) + "\n",
+                + json.dumps({"type": "assistant", "cwd": f"{wt_real}/sub", "uuid": "u2", "parentUuid": "u1", "timestamp": "2026-12-01T10:00:05+00:00", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_err", "name": "Edit", "input": {"file_path": "a.txt"}}]}} ) + "\n"
+                + json.dumps({"type": "user", "cwd": f"{wt_real}/sub", "uuid": "u3", "parentUuid": "u2", "timestamp": "2026-12-01T10:00:06Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_err", "is_error": True, "content": "old_string not found"}]}}) + "\n",
                 encoding="utf-8",
             )
             # Sibling worktree wt-alpha-2 must NOT be captured when tearing down wt-alpha!
@@ -1544,7 +1597,7 @@ def _selfcheck() -> int:
                 json.dumps({"type": "session", "id": "ignored", "cwd": wt_real}) + "\n"
                 + json.dumps({"type": "message", "id": "m1", "timestamp": "2026-12-01T10:01:00Z", "message": {"role": "user", "content": [{"type": "text", "text": "pi prompt"}]}}) + "\n"
                 + json.dumps({"type": "message", "id": "m2", "parentId": "m1", "timestamp": 1796119265000, "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "tc1", "name": "bash", "arguments": {"cmd": "pytest"}}]}}) + "\n"
-                + json.dumps({"type": "message", "id": "m3", "parentId": "m2", "timestamp": "2026-12-01T10:01:06Z", "message": {"role": "toolResult", "toolName": "bash", "toolCallId": "tc1", "content": "1 passed"}}) + "\n",
+                + json.dumps({"type": "message", "id": "m3", "parentId": "m2", "timestamp": "2026-12-01T10:01:06Z", "message": {"role": "toolResult", "toolName": "bash", "toolCallId": "tc1", "isError": True, "content": "1 failed"}}) + "\n",
                 encoding="utf-8",
             )
 
@@ -1557,7 +1610,7 @@ def _selfcheck() -> int:
             (alog_dir / "transcript_full.jsonl").write_text(
                 json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-01T10:02:00Z", "content": "<USER_REQUEST>\nagy task\n</USER_REQUEST>\nextra"}) + "\n"
                 + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-01T10:02:03Z", "thinking": "plan", "content": "done", "tool_calls": [{"name": "read_file", "args": {"Path": "/x"}}]}) + "\n"
-                + json.dumps({"step_index": 2, "type": "GENERIC", "created_at": "2026-12-01T10:02:04Z", "content": "file body"}) + "\n",
+                + json.dumps({"step_index": 2, "type": "GENERIC", "created_at": "2026-12-01T10:02:04Z", "error": "read failed"}) + "\n",
                 encoding="utf-8",
             )
 
@@ -1589,10 +1642,15 @@ def _selfcheck() -> int:
             assert len(out_files) == 3
             for of in out_files:
                 assert stat.S_IMODE(of.stat().st_mode) == 0o600
+                has_err_blk = False
                 for line in _split_jsonl_lines(of.read_text(encoding="utf-8")):
                     t = json.loads(line)
                     _validate_turn(t)
                     assert t["cwd"] == primary_real
+                    for blk in t["blocks"]:
+                        if blk.get("block_type") == "tool_result" and blk.get("is_error") is True:
+                            has_err_blk = True
+                assert has_err_blk, f"expected is_error=True preserved in {of.name}" 
 
             rewritten_turn = json.loads(_split_jsonl_lines(spool_file.read_text(encoding="utf-8"))[0])
             assert rewritten_turn["cwd"] == primary_real

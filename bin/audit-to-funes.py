@@ -685,7 +685,25 @@ def _convert_event(
         f"Path: {rel_path}",
         f"Timestamp: {ts}",
     ]
-    for key in ("task", "task_id", "ev", "verdict", "lesson_id", "outcome", "title", "q", "a", "reason", "evidence"):
+    for key in (
+        "task",
+        "task_id",
+        "ev",
+        "verdict",
+        "lesson_id",
+        "outcome",
+        "title",
+        "q",
+        "a",
+        "reason",
+        "evidence",
+        "action",
+        "target",
+        "previous_owner",
+        "active_owner",
+        "status",
+        "inherited_sha",
+    ):
         val = rec.get(key)
         if isinstance(val, str) and val.strip():
             lines.append(f"{key}: {val.strip()}")
@@ -973,7 +991,7 @@ def _selfcheck() -> int:
             (repo / "audit" / "decision").mkdir(parents=True)
             (repo / "audit" / "flow").mkdir(parents=True)
             (repo / "audit" / "reviews").mkdir(parents=True)
-            for kind in ("hold", "metrics", "merge", "lens-coverage", "lesson-proposal", "lesson-feedback"):
+            for kind in ("hold", "metrics", "merge", "lens-coverage", "lesson-proposal", "lesson-feedback", "handover"):
                 (repo / "audit" / "events" / kind).mkdir(parents=True)
 
             (repo / "audit" / "decision" / "2026-10-01--pick-gcs.md").write_text(
@@ -1012,6 +1030,17 @@ def _selfcheck() -> int:
                 "lens-coverage": {"event_id": "20261001T121500Z-mac-44444444444444444444444444444444", "event_kind": "lens-coverage", "timestamp": 1790856900.5, "lenses": ["qa/coverage"]},
                 "lesson-proposal": {"event_id": "20261001T122000Z-mac-55555555555555555555555555555555", "event_kind": "lesson-proposal", "task_id": "pick-gcs", "title": "Always filter push"},
                 "lesson-feedback": {"event_id": "20261001T122500Z-mac-66666666666666666666666666666666", "event_kind": "lesson-feedback", "lesson_id": "x", "outcome": "helpful"},
+                "handover": {
+                    "event_id": "20261001T123000Z-mac-77777777777777777777777777777777--pick-gcs",
+                    "event_kind": "handover",
+                    "action": "activated",
+                    "target": "pick-gcs",
+                    "previous_owner": "alice@example.com",
+                    "active_owner": "bob@example.com",
+                    "status": "active",
+                    "inherited_sha": "b" * 40,
+                    "reason": "shift handover",
+                },
             }
             for kind, rec in sample_events.items():
                 (repo / "audit" / "events" / kind / f"{rec['event_id']}.json").write_text(
@@ -1030,7 +1059,7 @@ def _selfcheck() -> int:
                 explicit_cwd=None,
                 require_repo=True,
             )
-            assert res1["files"] == 9 and res1["turns"] == 11 and res1["written"] == 9, res1
+            assert res1["files"] == 10 and res1["turns"] == 12 and res1["written"] == 10, res1
 
             # Idempotency check: second run rewrites 0 files.
             res2 = convert(
@@ -1042,7 +1071,19 @@ def _selfcheck() -> int:
                 explicit_cwd=None,
                 require_repo=True,
             )
-            assert res2["written"] == 0 and res2["unchanged"] == 9, res2
+            assert res2["written"] == 0 and res2["unchanged"] == 10, res2
+
+            ho_turn = json.loads(next(out1.glob("*handover*.funes.jsonl")).read_text(encoding="utf-8").splitlines()[0])
+            ho_text = ho_turn["blocks"][0]["text"]
+            for expected_hdr in (
+                "action: activated",
+                "target: pick-gcs",
+                "previous_owner: alice@example.com",
+                "active_owner: bob@example.com",
+                "status: active",
+                f"inherited_sha: {'b' * 40}",
+            ):
+                assert expected_hdr in ho_text, (expected_hdr, ho_text)
 
             # Verify no turn uses role='user' (avoids is_scaffolding on '##') and all ts end in 'Z'.
             for p in sorted(out1.glob("*.funes.jsonl")):
