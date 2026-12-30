@@ -1334,6 +1334,23 @@ _funes_memory_enabled() {
   esac
 }
 
+_os_sandbox_enabled() {
+  case "${SM_OS_SANDBOX:-}" in
+    ""|0) return 1 ;;
+    1)    return 0 ;;
+    *)    echo "doctor: invalid SM_OS_SANDBOX='${SM_OS_SANDBOX}' (expected unset, 0, or 1)" >&2; exit 2 ;;
+  esac
+}
+
+_detect_os_sandbox_companion() {
+  _os_sandbox_enabled || return 0
+  if [ -x "$script_dir/os-sandbox.sh" ] && "$script_dir/os-sandbox.sh" --probe >/dev/null 2>&1; then
+    add OK "os-sandbox kernel write confinement" companion ""
+  else
+    add MISSING "os-sandbox kernel write confinement (unavailable or nested-blocked)" companion ""
+  fi
+}
+
 _funes_has_gcs() {
   have funes && funes config --help >/dev/null 2>&1
 }
@@ -1474,6 +1491,7 @@ _warn_funes_path_shadowing() {
 
 detect() {
   _funes_memory_enabled || true  # fail closed immediately on invalid SM_FUNES_MEMORY
+  _os_sandbox_enabled || true    # fail closed immediately on invalid SM_OS_SANDBOX
   local h="${SM_CHECKER_HARNESS:-pi}"
   h="$(printf '%s' "$h" | tr '\n\r|' '   ')"   # finding #9: no newline/pipe can inject/forge rows before JSON encoding
   # CORE — the loop's non-model machinery
@@ -1489,6 +1507,8 @@ detect() {
 
   # FUNES TEAM MEMORY COMPANIONS (opt-in via SM_FUNES_MEMORY=1; zero legacy disruption when unset/0)
   _detect_funes_companions
+  # OS KERNEL SANDBOX COMPANION (opt-in via SM_OS_SANDBOX=1; zero legacy disruption when unset/0)
+  _detect_os_sandbox_companion
 
   # --- Bedrock model override checks ---
   # Notes:

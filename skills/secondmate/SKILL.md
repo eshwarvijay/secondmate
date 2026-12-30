@@ -186,16 +186,17 @@ Invoke `/adhd` as a Claude sub-agent; save its winning branch to `.secondmate/pl
 
 **0b — multi-model planners (`--mode plan-of-3` middle gear or `--mode full` 6-model committee):**
 ```
-${CLAUDE_PLUGIN_ROOT}/bin/plan-committee.sh --mode plan-of-3 --task "<task description>" [--timeout 300]
+${CLAUDE_PLUGIN_ROOT}/bin/plan-committee.sh --mode plan-of-3 --task "<task description>" [--timeout 300] [--repo-map]
 # or --mode full for critical / cross-cutting architectural changes
 ```
 `--mode plan-of-3` spawns 3 orthogonal headless lenses in parallel (*Minimalist*, *Adversarial Security &
 Concurrency*, *Boundary/Zero-Overlap*), shuffles candidate order into blind `Candidate 1..3` labels to
 eliminate position bias, and runs a blind Judge synthesis emitting `hybrid_grafts` into
 `.secondmate/planning/judge.json` and `.secondmate/planning/synthesis.md`. `--mode full` spawns all 6 headless pi planners in parallel
-(resolved via `models.py resolve-slot --kind planner --slot <label>`). Fatal provider cutoffs (`403` /
+(resolved via `models.py resolve-slot --kind planner --slot <label>`). Automatically injects a bounded, nonce-fenced codebase skeleton map from
+`${CLAUDE_PLUGIN_ROOT}/bin/repo-map.py` (cached under `<git-common-dir>/secondmate-repomap/`, disable with `--no-repo-map` or `SM_COMMITTEE_REPOMAP=0`) so `--no-tools` planners see real repository symbols and routes. Fatal provider cutoffs (`403` /
 `AccessDeniedException` / `ValidationException`, `committee-output.py` exit `3`) fast-fail in `<2s` without
-retry storms. Outputs: `.secondmate/planning/<label>.md`.
+retry storms. Outputs: `.secondmate/planning/<label>.md`. You can also invoke `${CLAUDE_PLUGIN_ROOT}/bin/repo-map.py --repo <repo> [--focus <paths...>] --max-tokens 4000 --cache` directly during probe resolution.
 
 **0c — synthesize (you, the supervisor):**
 Read all `.secondmate/planning/` files in order:
@@ -518,6 +519,7 @@ prompt line from the boilerplate.
      any maker agent in this worktree (finding #5 fix) — otherwise scope-guard.py won't activate.
      **Must call `${CLAUDE_PLUGIN_ROOT}/bin/caffeinate-guard.sh start`** to prevent system sleep during the session (default 8-hour ceiling via -t).
      **Must call `sync-worktree-skills.sh`** too: project-local `.claude/skills/` is commonly gitignored, so neither `git worktree add` (used internally by `herdr worktree create`) nor `herdr worktree create` itself ever brings it into a fresh worktree on their own.
+     **Optional kernel-level write confinement (`bin/os-sandbox.sh`):** for headless maker commands or local verification steps, wrap execution with `${CLAUDE_PLUGIN_ROOT}/bin/os-sandbox.sh --worktree "$wt" [--allow-git-commit] [--best-effort] -- <cmd>` (macOS Seatbelt `sandbox-exec` / Linux `bwrap`) to enforce OS-kernel write confinement strictly to `"$wt"` and `/tmp` while write-protecting `<git-common-dir>/{hooks,config,info}`, `<wt>/.git`, and `~/.secondmate-markers` behind `scope-guard.py`.
 
 3. **Guard the round** — wrap each maker/checker invocation and track loop health:
    - `${CLAUDE_PLUGIN_ROOT}/bin/run-round.sh --label <id> -- <cmd>` (wall-clock timeout, idle watchdog, audit record even on kill).
@@ -549,14 +551,19 @@ prompt line from the boilerplate.
      save the checker's output to `$SM_LAST_VERDICT` (default `$SM_LOOP_STATE/last-verdict.md`); `launch-checker.sh` auto-injects it the
      next round as "prior verdict — resolve or re-confirm", giving the checker round-to-round memory. Put this round's one-line focus
      (what you just changed, what to hammer now) in `--live-text`. Set the addendum ONCE per task; refresh `--diff-base` / `--live-text` / the saved verdict EACH round.
-   - **Pick specialized lenses by task — load only what the diff touches.** Beyond the base correctness
-     discipline, choose the role(s) that fit: `redteam` (security-sensitive), `qa` (tests/behavior),
+   - **Pick specialized lenses by task — load only what the diff touches (deterministic router + manual override).** Run
+     `${CLAUDE_PLUGIN_ROOT}/bin/route-lenses.py --repo <wt> --base <base-ref> --json` (or pass `--auto-lenses [--auto-tier] [--write-lenses <file>]` directly to `launch-checker.sh`) to deterministically route changed paths, diff hunks, and `repo-signals.py` hotspots across all specialist lenses (`redteam/ci-workflows`, `redteam/access-control`, `redteam/injection`, `redteam/llm`, `qa/concurrency-races`, `qa/migration-compat`, `qa/test-reality`, `architecture/boundaries`, etc.), merging and deduplicating cleanly with any explicit `--lens` flags. Beyond the base correctness
+     discipline, choose the role(s) that fit: `redteam` (security-sensitive, CI workflows), `qa` (tests/behavior, concurrency races, rolling-deploy migration compatibility),
      `architecture` (structural coupling, module/layer boundaries, dependency direction),
      `reverse-engineer` (unfamiliar/obfuscated/third-party code), `research` (novel/uncertain design, possible
      hallucinated APIs). Read that role's router `${CLAUDE_PLUGIN_ROOT}/bin/lenses/<role>/ROUTER.md` to select
      the specific sub-lenses the diff can reach, then inject them:
-     `launch-checker.sh --lens redteam/injection --lens qa/coverage --lens qa/test-reality -- -p "..."`. Whenever a change adds or edits code or tests, include `qa/test-reality` alongside `qa/coverage` (and add `qa/integration-seams` or `architecture/boundaries` / `architecture/coupling` when changes span module, API, CLI, layer, or storage boundaries). Do NOT dump a whole role;
+     `launch-checker.sh --auto-lenses --write-lenses /tmp/sm-lenses.csv --diff-base <base-ref> --repo <wt> -- -p "..."` (or explicit `--lens redteam/injection --lens qa/coverage --lens qa/test-reality`). Whenever a change adds or edits code or tests, include `qa/test-reality` alongside `qa/coverage` (and add `qa/integration-seams` or `architecture/boundaries` / `architecture/coupling` when changes span module, API, CLI, layer, or storage boundaries). Do NOT dump a whole role;
      load only the sub-lenses that apply — focused context is the point.
+   - **Pre-check / pre-hold deterministic power verifiers (use instead of inventing ad-hoc scripts):**
+     - *API, schema & CLI contract diff:* `${CLAUDE_PLUGIN_ROOT}/bin/contract-diff.py --repo <wt> --base <base-ref> --json [--fail-on-breaking]` — classifies OpenAPI/Swagger, Python (`BaseModel`/`@dataclass`/public functions/`argparse`), and TypeScript (`export interface`/`type`/`function`) changes as `BREAKING` vs `ADDITIVE`; disclose every `BREAKING` item in Step 6's human hold and feed it into `--live-text`.
+     - *Diff-scoped negative-control micro-mutants (`critical` tier / non-vacuous test proof):* `${CLAUDE_PLUGIN_ROOT}/bin/diff-mutants.py --repo <wt> --base <base-ref> --test-cmd "<cmd>" [--max-mutants 5] --json` — copies `<wt>` to an isolated `0700` temp dir (never mutating `<wt>`), confirms baseline tests pass, mutates changed conditions/operators in `<base-ref>..HEAD`, and reports `killed` vs `survived` mutants (`survived` = missing assertion gap).
+     - *Read-only live browser & fault-injection guard (UI verification via Playwright / CDP):* `${CLAUDE_PLUGIN_ROOT}/bin/live-verify-guard.py --render-init-script --target-url http://127.0.0.1:<port> [--allow-read-post <regex>] [--fault '<json>']` — renders CSP-safe `bin/browser-guard.js` (zero `eval`) for `addInitScript` / `Page.addScriptToEvaluateOnNewDocument`, blocking mutating `fetch`/`XHR`/`sendBeacon`/form `POST`s and cross-host calls while logging `window.__smGuardLog`.
    - **Scoped Round 2+ re-review & zero-diff artifact mode:** On Round 2+ fix commits, pass
      `--scoped-rereview --fix-base <prev-checked-sha>` to `launch-checker.sh` so the checker focuses on
      `FIX_BASE..HEAD` + open prior findings (`ADDRESSED | NOT ADDRESSED | New Breakage in Fix Diff`) and
@@ -698,10 +705,13 @@ prompt line from the boilerplate.
    correlation against `audit/metrics.jsonl`, `verdict.py` output, or any other history — no such
    correlation logic exists here, and none should be built.
    For periodic, human-owned store maintenance (strictly read-only on real data, never auto-mutating): run
-   `${CLAUDE_PLUGIN_ROOT}/bin/lesson-curator.py --report` (`retire-candidate | watch | keep` over lessons) and
+   `${CLAUDE_PLUGIN_ROOT}/bin/lesson-curator.py --report` (`retire-candidate | watch | keep` over lessons),
    `${CLAUDE_PLUGIN_ROOT}/bin/lens-curator.py --report [--repo <repo>]` (`noisy-candidate | watch | keep` over
    checker lenses from `audit/lens-coverage.jsonl`, `audit/metrics.jsonl`, `audit/reviews/*.json`, and optional
-   `--pr-state`).
+   `--pr-state`), and `${CLAUDE_PLUGIN_ROOT}/bin/distill-lessons.py --repo <repo> [--propose]` (mines recurring
+   confirmed defects across `audit/reviews/*.json` and `audit/decision/*.md`, stages `mint`-compatible candidate
+   drafts outside `bin/lessons/` for human review via `lesson-lookup.py mint`, and flags syntactic patterns for
+   static lint/Semgrep promotion — never auto-activating lessons).
    When shared team memory is opted in (`SM_FUNES_MEMORY=1`), run
    `SM_FUNES_MEMORY=1 ${CLAUDE_PLUGIN_ROOT}/bin/sync-memory.sh --repo <repo> --yes` once after committing
    steps 10–11 on a solo run (in batch dispatch, run it once after the batch's approved teardowns and audit
@@ -739,13 +749,13 @@ Make ONE Agent-tool call carrying exactly 1 tool-use block, launching a **FRESH*
 `fork` (which inherits the dispatcher's own conversation context; the sub-supervisor needs a clean,
 unpolluted one). **Name the Agent-tool call `sm-<task-id>`** — never leave `name` unset. Instruct it to:
 
-1. Claim first (`bin/claim-ledger.py claim --task-id <task-id> --owner sm-<task-id>`), never `--steal`
-   itself; abort with `SM_REFUSED:claim-failed` on failure. Immediately after a successful claim, record
+1. Claim first (`bin/claim-ledger.py claim --task-id <task-id> --owner sm-<task-id> [--intents "<path_or_symbol:op,...>"]`), never `--steal`
+   itself; abort with `SM_REFUSED:claim-failed` on failure (`--intents` emits advisory overlap warnings on stderr while still exiting 0). Immediately after a successful claim, record
    the checkpoint: `bin/progress-ledger.py record --task-id <task-id> --owner sm-<task-id> --phase claimed
    --still-achievable {yes,no} [--note "..."]` (derived from the claim/triage decision that just judged
    this task-id feasible to take on) and `[--cost <n>] [--tokens <n>] [--duration-seconds <n>]` when
    already at hand (optional, same posture as the log-round.sh bullet above — never estimate; omit
-   instead).
+   instead), and refresh `bin/claim-ledger.py heartbeat --task-id <task-id> --owner sm-<task-id>` alongside round checkpoints.
 2. Derive every downstream name deterministically from `<task-id>` (`sm/<task-id>` branch,
    `sm-<task-id>`/`sm-pi-<task-id>` agent name, `root_pane` from `herdr worktree create`).
 3. Run the existing solo SOP completely untouched — plan-committee, maker routing, checker rounds,
@@ -830,7 +840,7 @@ practically negligible; it is not a structural guarantee, and this is deliberate
 **Each sub-supervisor's prompt must instruct it to, in this order:**
 
 a. **Claim first, as its literal first action, then record it.** Run `bin/claim-ledger.py claim --task-id
-   <task-id> --owner sm-<task-id>` before anything else. If the claim fails, abort immediately and emit
+   <task-id> --owner sm-<task-id> [--intents "<path_or_symbol:op,...>"]` before anything else (`--intents` logs advisory collisions on stderr without failing the claim). If the claim fails, abort immediately and emit
    `SM_REFUSED:claim-failed` as its final output — do not proceed, do not retry, do not fall back to
    `--steal`. `--steal` is a human-supervised override and stays exactly that under this pattern too: a
    sub-supervisor must never call it itself. Immediately after a successful claim, run
@@ -838,7 +848,7 @@ a. **Claim first, as its literal first action, then record it.** Run `bin/claim-
    <batch-id> --still-achievable {yes,no} [--note "..."]` (derived from the claim/triage decision that
    just judged this task-id feasible to take on) and `[--cost <n>] [--tokens <n>]
    [--duration-seconds <n>]` when already at hand (optional, same posture as the log-round.sh bullet
-   above — never estimate; omit instead).
+   above — never estimate; omit instead), and refresh `bin/claim-ledger.py heartbeat --task-id <task-id> --owner sm-<task-id>` each round.
 
 b. **Derive every downstream name deterministically from `<task-id>`, using this repo's own existing
    convention — never invent a new one:**
@@ -993,6 +1003,10 @@ bin/progress-ledger.py stale --threshold-seconds <N> --task-id <task-id-1> [--ta
 # exit 1, one JSON line per hit -> {"task_id":..., "status":"no_progress_recorded"} (never even reported
 #   its first "claimed" checkpoint) or {"task_id":..., "status":"stale", "phase":..., "last_ts":...,
 #   "age_seconds":...} (hasn't advanced past that phase in over N seconds).
+
+bin/claim-ledger.py reap --stale-after <N>s [--json]
+# read-only advisory check over open claims + sidecar heartbeats (exits 1 if stale claims exist, 0 if clean,
+# 3 UNKNOWN on corrupt ledger; NEVER modifies claims.jsonl or auto-releases).
 
 bin/pane-reaper.py observe
 # appends one observation row per herdr pane to pane-reaper's own ledger, on this SAME cadence. `quiet`

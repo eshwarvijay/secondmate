@@ -477,9 +477,9 @@ actually progresses — a same-process tracking aid local to its own run, distin
   awaiting the next patch. Separately, there's a **symlink TOCTOU**: this hook approves a call *before* the
   tool's actual file operation runs, with no way to atomically bind the check to that later operation — a
   symlink that resolves in-root at check time could be swapped to point outside the worktree before the
-  tool opens the file. All of the above need OS-level sandboxing (chroot/seccomp/containers) to close for
-  real, which is out of scope for this hook by design — documented here, not chased with more
-  pattern-matching. What this hook *does* raise is the cost of accidental or unsophisticated scope
+  tool opens the file. Closing those at the kernel boundary uses `bin/os-sandbox.sh` (macOS Seatbelt `sandbox-exec` /
+  Linux `bwrap` write confinement around `<wt>`), while this hook intentionally stays a fast heuristic guardrail
+  rather than chasing more pattern-matching. What this hook *does* raise is the cost of accidental or unsophisticated scope
   violations — the incident it actually defends against — not completeness against an adversarial command line.
 
   > **Shell whitespace variations:** The tokenization heuristic only splits on plain spaces; tabs/other whitespace
@@ -557,8 +557,9 @@ the top-level dispatcher a way to detect (never recover from) a sub-supervisor t
   double-check, not real proof, since any caller can repeat another caller's label string. `steal` is a
   **human-supervised override only** — it requires a non-empty `--reason`, needs no token itself,
   unconditionally closes whatever is open, and appends a distinct `stolen` event so the ledger's history
-  stays honest about what really happened. There is deliberately **no**
-  automated liveness/heartbeat/TTL check anywhere in the script: each real sub-agent runtime (a `herdr agent`,
+  stays honest about what really happened. Sidecar `heartbeat` timestamps and read-only `reap --stale-after`
+  exist solely as advisory staleness visibility for human/dispatcher watchdogs — there is deliberately **no**
+  automated TTL expiry or auto-release anywhere in the script: each real sub-agent runtime (a `herdr agent`,
   an Agent-tool background agent) already has its own liveness mechanism, and a raw OS PID isn't even a
   meaningful concept from this script's vantage point for some of those runtimes. The calling dispatch loop
   is responsible for checking real liveness *before* ever invoking `--steal`. `status` and `steal` share one
@@ -915,6 +916,13 @@ writes, automatic ledger conflict resolution, audit followups and direct integra
 | `bin/repo-signals.py` | deterministic stdlib git hotspot (`loc + churn` rank/percentile), co-change partner (`>= 3` shared commits and ratio `>= 0.40`), and static caller analyzer reading strictly from git commit/tree objects (`100644`/`100755` blobs, `-c core.fsmonitor=false -c core.hooksPath=/dev/null`, `--` before pathspecs) |
 | `bin/lesson-curator.py` + `bin/lens-curator.py` | read-only curation-signal advisors over maker lessons (`retire-candidate \| watch \| keep`) and checker lenses (`noisy-candidate \| watch \| keep` across `lens-coverage`, `metrics`, `reviews`, and `--pr-state`, isolating multi-lens untagged findings); zero writes, zero locks, human-owned decisions |
 | `bin/rule-table-sync.py` | zero-dependency stdlib `rule-table@1` verifier and SHA-256 sealer (`check`, `seal`, `impact`, `--selfcheck`) for `critical`-tier RBAC/pricing/state tables (`audit/rules/*.table.json`), enforcing `negative_controls`, `source_is_code_only`, and live-failing `known_violation` (`xfail(strict=True)` / `it.fails`) under `O_NOFOLLOW` repo confinement |
+| `bin/route-lenses.py` | deterministic specialist checker lens & tier router (`--repo`, `--base`, `--paths`, `--csv`, `--json`, `--selfcheck`), wired into `bin/launch-checker.sh --auto-lenses [--auto-tier] [--write-lenses FILE]` with non-evictable `redteam/*` priority |
+| `bin/repo-map.py` | pure-stdlib AST/signature codebase skeleton map (`--repo`, `--focus`, `--max-tokens`, `--cache`, `--json`, `--selfcheck`) cached under `<git-common-dir>/secondmate-repomap/` and wired into `bin/plan-committee.sh` |
+| `bin/contract-diff.py` | blob-only hardened `git` breaking-vs-additive contract comparator across OpenAPI/Swagger JSON, Python `BaseModel`/`@dataclass`/public callables/`argparse` flags, and TypeScript exported interfaces/types/functions |
+| `bin/diff-mutants.py` | isolated `0700` temp-copy diff-scoped micro-mutant verifier (`--repo`, `--base`, `--test-cmd`, `--max-mutants`, `--timeout`, `--json`, `--selfcheck`) — never mutates `--repo` in place |
+| `bin/browser-guard.js` + `bin/live-verify-guard.py` | CSP-safe, zero-`eval` write-blocking & fault-injection preload script and config validator/renderer for Playwright/CDP live verification |
+| `bin/distill-lessons.py` | read-only recurring defect miner over `audit/reviews/*.json` and `audit/decision/*.md` staging `lesson-lookup.py mint`-compatible candidate drafts outside `bin/lessons/` + `V1036.003` lint/Semgrep promotion hints |
+| `bin/os-sandbox.sh` | defense-in-depth Seatbelt `sandbox-exec` / Linux `bwrap` kernel write-confinement wrapper around `<wt>` protecting `<git-common-dir>/{hooks,config,info}`, `<wt>/.git`, and `~/.secondmate-markers` (with opt-in `SM_OS_SANDBOX=1` check in `bin/doctor.sh`) |
 | `bin/install-funes.sh` + `bin/install-trufflehog.sh` + `bin/audit-to-funes.py` + `bin/sync-memory.sh` | opt-in (`SM_FUNES_MEMORY=1`, unset/`0` = off leaving legacy `decisions.jsonl`/`audit/` setups 100% untouched; invalid values fail closed exit 2) team memory integration with `eshwarvijay/funes` (GCS `gs://` fork). `install-funes.sh` and `install-trufflehog.sh` follow `install-pig.sh`'s fail-closed SHA-256-pinned contract (`bin/pins/funes-<V>.sha256`, `bin/pins/trufflehog-<V>.sha256`, private `0700` staging copy before hashing, hash verified strictly before `chmod +x` or `--version` / `config --help`) and are wired into `bin/doctor.sh` only when `SM_FUNES_MEMORY=1`. `audit-to-funes.py` (stdlib-only) converts `audit/{decision,flow,reviews,events}` from reviewed git blobs by default into strict `format: 1` `.funes.jsonl` under gitignored `.secondmate/funes-audit/` with content-addressed deterministic IDs, UTC `event_id` timestamps, non-`user` roles, and symlink/FIFO/size-cap refusal; `sync-memory.sh` chains convert → `funes index` → `funes push --current-repo` |
 
 | `bin/handover.py` + `bin/preserve-worktree-traces.py` + `bin/init-repo-funes.sh` | governed cross-teammate session handover (`list`, `claim`, `verify`, `prepare-and-verify`, `activate`, `status`, `complete`, `release`, `--selfcheck`) across plain coding-agent sessions (Mode A) and multi-session Secondmate task clusters (Mode B). Resolves trusted per-repo remotes via `init-repo-funes.sh --check` (failing closed `exit 3` on offline degradation), folds `secondmate-handover` turns + single-line `audit/events/handover/<eid>--<slug>.json` records in `(event_id, turn_uuid)` order with post-push arbitration and `--reassign --reason` override, preserves `is_error: true` on failed `claude`/`pi`/`agy` tool results, extracts post-commit unpushed edits read-only without mutating `<repo>`, runs optional `--test-cmd` in an ephemeral detached `$TMPDIR` worktree, and gates `activate` on an answered `hold.py` verification record (`approve-handover`) scoped outside `<repo>/decisions.jsonl` |
