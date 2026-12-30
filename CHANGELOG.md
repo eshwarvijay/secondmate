@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.60
+
+- Governed cross-teammate session handover (`bin/handover.py`, `/secondmate-handover`, `skills/secondmate-handover/SKILL.md`) across `claude`, `pi`, and `agy` over shared Funes memory (`funes` v1.17.0 and `pushed_by`-attributed v1.19.0+): `list`, `claim`, `verify`, `prepare-and-verify`, `activate`, `status`, `complete`, `release`, and `--selfcheck`.
+- Live cross-laptop ownership coordination (`secondmate-handover` turns + single-line `0644` `audit/events/handover/<eid>--<slug>.json` records + local `claim-ledger.py`) with duplicate-claim refusal, explicit `--reassign --reason` override, post-push read-after-write race arbitration, exact compensating `rollback_event_id` pairs, and fail-closed remote reachability enforcement.
+- Strictly read-only verification pack (`HANDOVER_VERIFICATION.md` + `unpushed-edits.md` under `<git-common-dir>/secondmate-handover/<slug>/`) supporting both Mode A plain sessions and Mode B multi-session Secondmate task clusters (exact stage detection, ephemeral `$TMPDIR` detached-worktree `--test-cmd` execution, `<untrusted-handover-data>` prompt-injection neutralization, high-risk instruction/hook path warnings, and `[FAILED/REJECTED]` tool-call filtering) gated by a mandatory SHA+bundle-bound `hold.py` human approval before `activate`.
+- Companion hardening: `bin/preserve-worktree-traces.py` preserves `is_error: true` on failed `claude`, `pi`, and `agy` `tool_result` blocks; `bin/audit-to-funes.py` surfaces handover event metadata headers; `bin/doctor.sh --selfcheck` isolates ambient `SM_FUNES_MEMORY` / `SM_TEAM_MODE`.
+
 ## 0.1.59
 
 - Wave 4 Adaptive Supervisor Control Plane & Eval-Bench: composable 8-preset supervisor control plane (`surgical`, `repro-first`, `spike`, `audit-only`, `standard`, `codemod`, `hotfix`, `critical`) backed by `bin/gate-kernel.py` outside-worktree `<git-common-dir>/secondmate-state/<task-id>/` (`0700`/`0600`, `O_NOFOLLOW`), post-diff risk escalation (`verify-diff` with Andon-style net hunk sink growth, mode `120000` symlinks, binary swaps, `intent-drift`, and Python AST `slop` signals), `verify-inherited` takeover reconciliation, `SM_AGENT_ROLE` child-session fences, and credential-scrubbed `verify-gate.sh --test` subshells.

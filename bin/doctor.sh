@@ -1645,6 +1645,7 @@ heal() {
 
 # --- selfcheck (no installs) ---
 if [ "${1:-}" = "--selfcheck" ]; then
+  unset SM_FUNES_MEMORY SM_TEAM_MODE
   # assert version line is present and non-empty
   [ -n "$version_line" ] || { echo "FAIL: version line is empty or missing"; exit 1; }
   out="$("$0" --json)" || { echo "FAIL: --json errored"; exit 1; }

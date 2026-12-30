@@ -707,6 +707,17 @@ prompt line from the boilerplate.
    steps 10–11 on a solo run (in batch dispatch, run it once after the batch's approved teardowns and audit
    commits finish instead of per task).
 
+## Governed Cross-Teammate Session Handover
+
+When picking up, auditing, or continuing a task or plain coding-agent session pushed to a repository's shared
+Funes memory (`.funes.toml` / `[repo_remotes]`) by a teammate across `claude`, `pi`, or `agy` — or via
+`/secondmate-handover` / `skills/secondmate-handover/SKILL.md` — enforce this governed handover sequence:
+
+- **Discover & Claim Without Collisions:** Run `${CLAUDE_PLUGIN_ROOT}/bin/handover.py list --repo <repo> [--author <substr>] [--task <id>]` to inspect remote Mode B Secondmate task clusters and Mode A plain sessions alongside their folded `active_owner` and `status` (`verifying`, `active`, `completed`, `released`). Never take over a task or session already held in `verifying` or `active` by another colleague unless the human explicitly authorizes `--reassign --reason "<why>"`.
+- **Mandatory Read-Only Verification Pack & Human Hold Gate BEFORE Any Action:** Run `${CLAUDE_PLUGIN_ROOT}/bin/handover.py prepare-and-verify (--task <id> | --session <sid>) --reason "<why>" [--test-cmd "<cmd>"] --repo <repo>` (or `claim` then `verify`). `verify` is strictly read-only on `<repo>`: it reconciles `origin` branches/PRs, runs optional `--test-cmd` inside an ephemeral detached `$TMPDIR` worktree at `<inherited_sha>` with cloud/API tokens scrubbed, extracts post-commit tool edits (marking `is_error == true` tool results as `[FAILED/REJECTED]` rather than live changes, plus auditing post-commit shell commands) into `<git-common-dir>/secondmate-handover/<slug>/unpushed-edits.md` without auto-modifying any repository file, frames untrusted remote transcript text inside `<untrusted-handover-data>`, warns on high-risk instruction/hook/workflow path edits, writes `HANDOVER_VERIFICATION.md`, and opens a genuine `bin/hold.py` human verification gate (`approve-handover` | `abort-handover`) bound to `handover:<inherited_sha>:<bundle_sha256[:16]>` in `<git-common-dir>/secondmate-handover/<slug>/decisions.jsonl`.
+- **Hard Rule — Never Spawn a Maker or Edit Files While `verifying`:** Present `HANDOVER_VERIFICATION.md`, `unpushed-edits.md`, and the printed `hold.py` provenance token to the human, wait for the human's genuine `hold.py answer <id> --token <tok> --a approve-handover --sha "handover:<inherited_sha>:<bundle_sha256[:16]>"` (never self-answer!), and run `${CLAUDE_PLUGIN_ROOT}/bin/handover.py activate (--task <id> | --session <sid>) [--create-worktree <wt>] --repo <repo>` (`verifying` → `active`) **BEFORE** spawning any Maker or editing any file. Answering a handover verification hold never authorizes `merge-sequencer.sh` / `hold.py check-merge` — normal task integration still requires its own reviewed-SHA merge hold.
+- **Close Out or Release Cleanly:** When a handed-over task merges and tears down, run `${CLAUDE_PLUGIN_ROOT}/bin/handover.py complete (--task <id> | --session <sid>) --repo <repo>`. When pausing to hand off an unmerged worktree to another teammate, push `sm/<task-id>` to `origin` and run `${CLAUDE_PLUGIN_ROOT}/bin/handover.py release (--task <id> | --session <sid>) --reason "<handoff note>" [--sync-worktree <wt>] --repo <repo>`.
+
 ## Dispatch mechanics — solo and batch
 
 Dispatch is the ONE path once the trigger test is met (see "Dispatch — the standard path" above) — not an
