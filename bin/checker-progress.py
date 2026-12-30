@@ -20,6 +20,7 @@ Key behaviors:
   - Exit code propagation: the filter always exits 0; pi's exit code is preserved via pipefail
 """
 import json, sys, io
+sys.dont_write_bytecode = True
 from typing import Optional
 
 
@@ -134,7 +135,13 @@ def _process_line(line: str, out_file, err_file, text_start_printed: list):
                 text_start_printed[0] = True
     
     elif event_type == "agent_end":
-        final_text = _extract_final_text(obj.get("messages", []))
+        msgs = obj.get("messages", [])
+        for msg in reversed(msgs):
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                if msg.get("stopReason") == "error" and msg.get("errorMessage"):
+                    print(f"checker: error -- {msg.get('errorMessage')}", file=err_file, flush=True)
+                break
+        final_text = _extract_final_text(msgs)
         # Print when we found an assistant message (even if text is empty string)
         # This matches pi's --mode text behavior: it prints a newline for each text part
         if final_text is not None:

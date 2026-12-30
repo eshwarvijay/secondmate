@@ -96,7 +96,11 @@ import shlex
 import subprocess
 import sys
 
+sys.dont_write_bytecode = True
+
 PATH_FIELD = {"Read": "file_path", "Edit": "file_path", "Write": "file_path", "NotebookEdit": "notebook_path"}
+_SUBAGENT_TOOLS = {"Task", "Agent", "invoke_subagent", "swarm", "define_subagent"}
+_SUPERVISOR_ONLY_SCRIPTS = ("spawn-sub-sup.sh", "merge-sequencer.sh", "plan-committee.sh", "verify-gate.sh", "close-out.sh")
 
 
 def _marker_root():
@@ -350,8 +354,17 @@ def check_bash(command, cwd, root, _depth=0):
 
 
 def decide(tool_name, tool_input, cwd, root):
+    if tool_name in _SUBAGENT_TOOLS:
+        return False, f"child/maker session cannot invoke subagent orchestration tool '{tool_name}'"
+    if os.environ.get("SM_AGENT_ROLE") in ("checker", "researcher") and tool_name in ("Edit", "Write", "NotebookEdit"):
+        return False, f"read-only role SM_AGENT_ROLE={os.environ.get('SM_AGENT_ROLE')} cannot invoke '{tool_name}'"
     if tool_name == "Bash":
-        return check_bash(tool_input.get("command", ""), cwd, root)
+        cmd_str = tool_input.get("command", "")
+        if isinstance(cmd_str, str):
+            for sup_script in _SUPERVISOR_ONLY_SCRIPTS:
+                if re.search(r"(?:^|[\s/\"'])" + re.escape(sup_script) + r"(?:$|[\s\"'])", cmd_str):
+                    return False, f"maker/child session cannot invoke supervisor-only script '{sup_script}'"
+        return check_bash(cmd_str, cwd, root)
     field = PATH_FIELD.get(tool_name)
     if field:
         return check_path(tool_input.get(field, ""), cwd, root)
@@ -381,6 +394,11 @@ def main(argv):
     cwd = payload.get("cwd") or os.getcwd()
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input") or {}
+    role = os.environ.get("SM_AGENT_ROLE", "").strip()
+    if role in ("maker", "checker", "researcher") and tool_name in _SUBAGENT_TOOLS:
+        return _deny(f"SM_AGENT_ROLE={role} cannot spawn subagents via '{tool_name}'", tool_name)
+    if role in ("checker", "researcher") and tool_name in ("Edit", "Write", "NotebookEdit"):
+        return _deny(f"read-only SM_AGENT_ROLE={role} cannot mutate files via '{tool_name}'", tool_name)
     root = is_maker_worktree(cwd)
     if root is None:
         return 0  # not a marked maker session (e.g. the supervisor's primary checkout) -- no-op

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.59
+
+- Wave 4 Adaptive Supervisor Control Plane & Eval-Bench: composable 8-preset supervisor control plane (`surgical`, `repro-first`, `spike`, `audit-only`, `standard`, `codemod`, `hotfix`, `critical`) backed by `bin/gate-kernel.py` outside-worktree `<git-common-dir>/secondmate-state/<task-id>/` (`0700`/`0600`, `O_NOFOLLOW`), post-diff risk escalation (`verify-diff` with Andon-style net hunk sink growth, mode `120000` symlinks, binary swaps, `intent-drift`, and Python AST `slop` signals), `verify-inherited` takeover reconciliation, `SM_AGENT_ROLE` child-session fences, and credential-scrubbed `verify-gate.sh --test` subshells.
+- Unified model resolution & `Plan-of-3`: `bin/models.py resolve-slot` (`--kind planner|reason`) + fail-closed `check-fallback` (`R1: maker.family != checker.family`, `R2: critical -> frontier`); `bin/committee-output.py` exit `3` (`FATAL_PROVIDER_ERROR`) vs exit `4` (`TRANSIENT_THROTTLE`) with `<2s` fast-fail and `--mode full|plan-of-3` blind shuffled synthesis (`hybrid_grafts`) in `bin/plan-committee.sh`; `/dev/urandom` nonce-fenced `O_NOFOLLOW` stdin context streaming in `bin/reason.sh`.
+- Multi-layer loop guards & forward-commit escape pivot: 5-layer deterministic `bin/worker-loop-guard.py` (including label-stripped `0.1`-rounded `A-B-A-B` stale-call detector and number-masked `tool_error_streak` `[Repeated failure]` steering) and `bin/loop-controller.py` (`reverify`-style pinned `ESTABLISHED`/`KNOWN FALSE` negative-memory ledger, root-file-safe `Makefile:10` 1-to-1 lineage, `A->B->A` `git patch-id --stable` / `tree_sha` oscillation tripwires, 1-shot de-anchored `+1`-tier `PERMIT_ROUND_4_CLEANUP`, Path E3a Non-Relaxing Andon Hold vs Path E3b forward clean-slate commit `git read-tree --empty && git read-tree <base-sha>`).
+- Scoped re-review, per-side quote grounding & zero-diff artifact sink: `bin/launch-checker.sh --scoped-rereview --fix-base <sha>` and `--artifact <file>` (`bin/checker-research-prompt.md`) emitting `SM_DONE_REPORT:<id>` (exit `6` in `bin/dispatch-report.py` and `bin/spawn-sub-sup.sh`), plus `\x00`-sentinel per-side `QuoteGrounder`, fail-open empty-grounding refutation rejection, and incomplete cutoff guard in `bin/verdict.py`.
+- 3-tier behavioral eval & benchmark harness (`bin/eval-bench.py` + `tests/eval_corpus/`): `--offline` (`<5s`, `$0` deterministic replay across 20 curated cases), `--live` (8 seeded defects + 4 benign controls, honest `PROVIDER_UNAVAILABLE` exit `3` when cut off), and `scorecard` (`$0` passive `asset_pin_sha256` + precision/escape telemetry).
+
 ## 0.1.58
 
 - Supervisor power tools (Wave 2):

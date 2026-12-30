@@ -42,6 +42,7 @@ Run the mandatory sequence:
 6. Release its claim on every terminal path (`bin/claim-ledger.py release --task-id {{TASK_ID}} --owner
    {{OWNER}} --token <token>`).
 7. Emit exactly one completion tag, on its own line, as its literal final output: `SM_DONE_MERGED:<sha>`,
+   `SM_DONE_REPORT:<id>` (zero-diff `spike` / `audit-only` runs verified via `launch-checker.sh --artifact`),
    `SM_STUCK_NEED_HUMAN:<reason>`, or `SM_REFUSED:<reason>`.
 
 

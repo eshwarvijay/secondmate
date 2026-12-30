@@ -14,7 +14,7 @@
 set -euo pipefail
 
 GATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-worktree="" base="main" checked_sha="" test_cmd="" selfcheck=0
+worktree="" base="main" checked_sha="" test_cmd="" verdict_file="" selfcheck=0
 allow_paths=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -22,12 +22,24 @@ while [ $# -gt 0 ]; do
     --base) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; base="$2"; shift 2;;
     --checked-sha) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; checked_sha="$2"; shift 2;;
     --test) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; test_cmd="$2"; shift 2;;
+    --verdict-file) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; verdict_file="$2"; shift 2;;
     --allow) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; allow_paths+=("$2"); shift 2;;
     --selfcheck) selfcheck=1; shift;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
 case "${SM_TEAM_MODE:-}" in 0|1|'') ;; *) echo "invalid SM_TEAM_MODE: $SM_TEAM_MODE (want 0 or 1)" >&2; exit 2;; esac
+if [ "$selfcheck" -ne 1 ]; then
+  case "${SM_AGENT_ROLE:-}" in
+    ""|supervisor) ;;
+    maker|checker|researcher)
+      echo "REFUSE: child session role '$SM_AGENT_ROLE' cannot invoke supervisor verify-gate.sh" >&2
+      exit 2;;
+    *)
+      echo "invalid SM_AGENT_ROLE: $SM_AGENT_ROLE (want supervisor|maker|checker|researcher)" >&2
+      exit 2;;
+  esac
+fi
 
 # _wt_status <wt> -> sets ST (porcelain text) and returns git's own exit status. An unreadable status
 # (corrupt index, git failure) must REFUSE -- it must never collapse into an empty string == "clean".
@@ -106,17 +118,41 @@ gate() {  # gate <worktree> <base> <checked_sha> <test_cmd> [allow...] ; prints 
       *) fail+=("scope check UNKNOWN (exit $src2) -- not a pass: $(printf '%s\n' "$sout" | grep -m1 '^UNKNOWN:\|^need\|--allow')");;
     esac
   fi
-  # #3c: re-run the test against the current head. --test is a TRUSTED, supervisor-supplied command by
-  # design (it's "run this test"); run it via `bash -c`. THEN re-read HEAD: if the test moved it (e.g. it
-  # committed), the exact-SHA approval is now stale -> refuse (finding #10).
+  # Optional --verdict-file check: verifies a passing cross-model checker envelope BEFORE running --test.
+  if [ -n "${verdict_file:-}" ]; then
+    if [ -L "$verdict_file" ] || [ ! -f "$verdict_file" ]; then
+      fail+=("verdict file missing or symlink: $verdict_file")
+    else
+      local vword="" vrc=0
+      vword="$(python3 -B "$GATE_DIR/verdict.py" "$verdict_file" 2>/dev/null)" || vrc=$?
+      if [ "$vrc" -ne 0 ] || [ "$vword" != "pass" ]; then
+        fail+=("checker verdict is not pass (got '${vword:-unknown}' exit $vrc) -- run checker BEFORE verify-gate --test")
+      fi
+    fi
+  fi
+  # #3c: re-run the test against the current head inside an env-scrubbed subshell (GH_TOKEN, GITHUB_TOKEN,
+  # AWS_*, *_API_KEY, *_TOKEN, *_SECRET, SSH_AUTH_SOCK, GIT_ASKPASS stripped so untrusted conftest/__init__
+  # edits cannot exfiltrate host credentials). Only run --test when HEAD matches --checked-sha (if given)
+  # and no checker verdict check failed, so unreviewed commits never execute on the host.
   if [ -n "$tcmd" ]; then
-    ( cd "$wt" && bash -c "$tcmd" ) >/dev/null 2>&1 || fail+=("test failed against current head: $tcmd")
-    local head_after; head_after="$(git -C "$wt" rev-parse --verify 'HEAD^{commit}' 2>/dev/null)" || head_after="?"
-    [ "$head_after" = "$head" ] || fail+=("--test moved HEAD ($head -> $head_after) — approval is stale (RE-RUN THE CHECKER)")
-    # finding #4: a test that writes non-ignored artifacts leaves the tree dirty; don't report PASS: clean.
-    local ST2="" s2rc=0; _wt_status "$wt" && ST2="$ST" || s2rc=$?
-    if [ "$s2rc" -ne 0 ]; then fail+=("cannot read working-tree status after --test -- unknown, refusing")
-    elif [ -n "$ST2" ]; then fail+=("--test left the worktree dirty (uncommitted artifacts) — gitignore them or clean up"); fi
+    if [ "${#fail[@]}" -eq 0 ]; then
+      (
+        cd "$wt" && python3 -B -c '
+import os, re, sys
+scrub = re.compile(r"^(?:GH_TOKEN|GITHUB_TOKEN|SSH_AUTH_SOCK|GIT_ASKPASS|SSH_ASKPASS|GOOGLE_APPLICATION_CREDENTIALS|AWS_.*|.*_API_KEY|.*_TOKEN|.*_SECRET|.*_PASSWORD|CLOUDSDK_AUTH_.*)$", re.I)
+for k in list(os.environ):
+    if scrub.match(k):
+        os.environ.pop(k, None)
+os.execvp("bash", ["bash", "-c", sys.argv[1]])
+' "$tcmd"
+      ) >/dev/null 2>&1 || fail+=("test failed against current head: $tcmd")
+      local head_after; head_after="$(git -C "$wt" rev-parse --verify 'HEAD^{commit}' 2>/dev/null)" || head_after="?"
+      [ "$head_after" = "$head" ] || fail+=("--test moved HEAD ($head -> $head_after) — approval is stale (RE-RUN THE CHECKER)")
+      # finding #4: a test that writes non-ignored artifacts leaves the tree dirty; don't report PASS: clean.
+      local ST2="" s2rc=0; _wt_status "$wt" && ST2="$ST" || s2rc=$?
+      if [ "$s2rc" -ne 0 ]; then fail+=("cannot read working-tree status after --test -- unknown, refusing")
+      elif [ -n "$ST2" ]; then fail+=("--test left the worktree dirty (uncommitted artifacts) — gitignore them or clean up"); fi
+    fi
   fi
   if [ "${#fail[@]}" -eq 0 ]; then
     local sc="scope-unchecked"; [ "${#allow[@]}" -gt 0 ] && sc="scope-ok"
@@ -134,6 +170,13 @@ if [ "$selfcheck" -eq 1 ]; then
   git -C "$tmp" checkout -qb feat; echo b >> "$tmp/f"; git -C "$tmp" commit -qam c2
   head2="$(git -C "$tmp" rev-parse HEAD)"
   gate "$tmp" main "$head2" "true" >/dev/null       && echo "selfcheck: clean+matching -> PASS ok"      || { echo "selfcheck FAIL: should have passed"; exit 1; }
+  # Env scrubbing: ambient credentials must NOT reach --test subshell
+  GH_TOKEN=secret GITHUB_TOKEN=secret AWS_SECRET_ACCESS_KEY=secret OPENAI_API_KEY=secret MY_CUSTOM_TOKEN=secret SSH_AUTH_SOCK=/tmp/sock GIT_ASKPASS=/bin/echo \
+    gate "$tmp" main "$head2" '[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${AWS_SECRET_ACCESS_KEY:-}${OPENAI_API_KEY:-}${MY_CUSTOM_TOKEN:-}${SSH_AUTH_SOCK:-}${GIT_ASKPASS:-}" ]' >/dev/null \
+    && echo "selfcheck: credential env scrub -> PASS ok" || { echo "selfcheck FAIL: credential env leaked into --test"; exit 1; }
+  # Child-session role guard: SM_AGENT_ROLE=maker must exit 2
+  rc_role=0; SM_AGENT_ROLE=maker "$0" --worktree "$tmp" --base main --checked-sha "$head2" >/dev/null 2>&1 || rc_role=$?
+  [ "$rc_role" -eq 2 ] && echo "selfcheck: child-role guard -> REFUSE ok" || { echo "selfcheck FAIL: SM_AGENT_ROLE=maker not refused ($rc_role)"; exit 1; }
   echo c >> "$tmp/f"; git -C "$tmp" commit -qam c3   # head moves -> stale checked-sha
   gate "$tmp" main "$head2" "true" >/dev/null        && { echo "selfcheck FAIL: stale sha should refuse"; exit 1; } || echo "selfcheck: stale-sha -> REFUSE ok"
   echo dirty >> "$tmp/f"                              # dirty tree
