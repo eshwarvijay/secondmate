@@ -836,9 +836,14 @@ ext({{
     assert call_ext(wt, "checker", "bash", {"command": "rm -f src/app.py"})["block"] is True
     assert call_ext(wt, "maker", "bash", {"command": "echo hi"})["block"] is True  # frozen!
 
-    # 2. Mark the worktree: maker subagent 'task' MUST block, BUT supervisor read-only bash MUST be allowed (no self-lockout!)
+    # 2. Mark the worktree:
+    # - un-roled (SM_AGENT_ROLE="") 'task' subagent MUST block via marked-worktree decide()!
+    # - supervisor out-of-worktree read ('/etc/passwd') MUST block (proving is_maker_worktree + decide() actually ran!)
+    # - supervisor in-worktree read-only bash ('git status -s') MUST be allowed despite frozen_sha (no self-lockout!)
     subprocess.run(["bash", str(BIN / "mark-maker.sh"), "--cwd", str(wt)], env={**os.environ, "SM_MARKER_ROOT": str(marker_root)}, check=True)
-    assert call_ext(wt, "maker", "task", {"prompt": "spawn"})["block"] is True
+    assert call_ext(wt, "", "task", {"prompt": "spawn"})["block"] is True
+    assert call_ext(wt, "", "read", {"path": "/etc/passwd"})["block"] is True
+    assert call_ext(wt, "supervisor", "read", {"path": "/etc/passwd"})["block"] is True
     assert call_ext(wt, "supervisor", "bash", {"command": "git status -s"})["block"] is False
 
     # Also verify Python scope-guard.py allows supervisor Bash inside marked frozen worktree (no self-lockout)

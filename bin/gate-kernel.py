@@ -408,7 +408,7 @@ def _classify_path_risk(path: str) -> Tuple[str, List[str], List[str]]:
 def _unquote_git_header_path(raw_val: str) -> str:
     """Decode git diff ---/+++ path header: handles both C-quoted paths (\"b/src/\\316\\273/x.py\")
     and unquoted paths with optional trailing '\\t<timestamp>' (e.g. space-containing 'b/src/my pkg/a.py\\t')."""
-    s = raw_val.strip()
+    s = raw_val.strip("\r\n").lstrip(" ")
     if s.startswith('"'):
         # Parse closing quote (ignoring escaped \") so any trailing \t timestamp after closing " is discarded
         out = bytearray()

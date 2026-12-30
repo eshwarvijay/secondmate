@@ -285,7 +285,7 @@ class QuoteGrounder:
 
     @staticmethod
     def _unquote_diff_hdr(raw_val):
-        s = str(raw_val or "").strip()
+        s = str(raw_val or "").strip("\r\n").lstrip(" ")
         if s.startswith('"'):
             out = bytearray()
             i = 1

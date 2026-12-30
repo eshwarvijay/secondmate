@@ -29,7 +29,9 @@
  */
 
 import { execFileSync as _nodeExecFileSync } from "child_process";
+import * as _nodeCrypto from "crypto";
 import * as _nodeFs from "fs";
+import * as _nodeOs from "os";
 import * as _nodePath from "path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -48,34 +50,34 @@ const _EMBEDDED_PATH_RE = /~?\/[^\s'"()]+|~[^\s'"()]*/g;
 // Resolve symlinks like Python's os.path.realpath: follow symlinks through existing path
 // components, and for non-existent components, pass them through unresolved.
 function resolveSymlinks(filepath: string, baseDir: string): string {
-  const resolved = require("path").resolve(baseDir, filepath);
-  const parts = resolved.split(require("path").sep).filter(p => p);
+  const resolved = _nodePath.resolve(baseDir, filepath);
+  const parts = resolved.split(_nodePath.sep).filter(p => p);
 
   if (parts.length === 0) {
-    return resolved.startsWith(require("path").sep) ? resolved : "/";
+    return resolved.startsWith(_nodePath.sep) ? resolved : "/";
   }
 
   // Start with the root
-  const sep = require("path").sep;
+  const sep = _nodePath.sep;
   let current = resolved.startsWith(sep) ? sep : "/";
 
   for (const part of parts) {
-    const candidate = require("path").join(current, part);
+    const candidate = _nodePath.join(current, part);
 
     try {
       // Use lstat to check if it's a symlink without following it
-      const stat = require("fs").lstatSync(candidate);
+      const stat = _nodeFs.lstatSync(candidate);
 
       if (stat.isSymbolicLink()) {
         // Resolve the symlink target
-        const target = require("fs").readlinkSync(candidate);
-        const resolvedTarget = require("path").isAbsolute(target) ? target : require("path").join(current, target);
+        const target = _nodeFs.readlinkSync(candidate);
+        const resolvedTarget = _nodePath.isAbsolute(target) ? target : _nodePath.join(current, target);
 
         // Now we need to continue with the resolved target + remaining parts
         const remainingParts = parts.slice(parts.indexOf(part) + 1);
         if (remainingParts.length > 0) {
-          const remainingPath = require("path").join(...remainingParts);
-          const fullPath = require("path").join(resolvedTarget, remainingPath);
+          const remainingPath = _nodePath.join(...remainingParts);
+          const fullPath = _nodePath.join(resolvedTarget, remainingPath);
           // Recursively resolve the full path
           return resolveSymlinks(fullPath, "/");
         } else {
@@ -88,7 +90,7 @@ function resolveSymlinks(filepath: string, baseDir: string): string {
     } catch (e) {
       // Component doesn't exist yet, or some other error
       // Just continue building the path (this handles new files that don't exist yet)
-      current = require("path").join(current, part);
+      current = _nodePath.join(current, part);
     }
   }
 
@@ -100,8 +102,7 @@ function _marker_root(): string {
 }
 
 function _marker_path_for(root: string): string {
-  const crypto = require("crypto");
-  const key = crypto.createHash("sha256").update(root).digest("hex");
+  const key = _nodeCrypto.createHash("sha256").update(root).digest("hex");
   return `${_marker_root()}/${key}.marker`;
 }
 
@@ -135,10 +136,10 @@ function _has_unresolvable_ref(tok: string): boolean {
 function _resolve_token(tok: string, cwd: string): string {
   let t = tok;
   if (t.startsWith("~")) {
-    t = require("os").homedir() + t.slice(1);
+    t = _nodeOs.homedir() + t.slice(1);
   }
   if (t.includes("$HOME")) {
-    t = t.replace("$HOME", process.env.HOME || process.env.USERPROFILE || require("os").homedir());
+    t = t.replace("$HOME", process.env.HOME || process.env.USERPROFILE || _nodeOs.homedir());
   }
   if (!t.startsWith("/")) {
     t = `${cwd}/${t}`;
@@ -151,12 +152,12 @@ function _within_root(path: string, root: string): boolean {
   // Resolve both paths to their real values (follows symlinks like macOS /tmp -> /private/tmp)
   // Use resolveSymlinks-like logic to handle non-existent paths gracefully
   try {
-    const realPath = require("fs").realpathSync(path);
-    const realRoot = require("fs").realpathSync(root);
-    return realPath === realRoot || realPath.startsWith(realRoot + require("path").sep);
+    const realPath = _nodeFs.realpathSync(path);
+    const realRoot = _nodeFs.realpathSync(root);
+    return realPath === realRoot || realPath.startsWith(realRoot + _nodePath.sep);
   } catch {
     // If realpath fails (e.g., path doesn't exist), fall back to simpler comparison
-    return path === root || path.startsWith(root + require("path").sep);
+    return path === root || path.startsWith(root + _nodePath.sep);
   }
 }
 
@@ -197,7 +198,7 @@ function _embedded_code_violation(code: string | undefined, cwd: string, root: s
 
 function _interpreter_inline_code_violation(tokens: string[], cwd: string, root: string): string | null {
   for (let i = 0; i < tokens.length; i++) {
-    const flag = _INTERPRETER_CODE_FLAG[require("path").basename(tokens[i])];
+    const flag = _INTERPRETER_CODE_FLAG[_nodePath.basename(tokens[i])];
     if (!flag) continue;
     for (let j = i + 1; j < tokens.length; j++) {
       if (tokens[j] === flag && j + 1 < tokens.length) {
@@ -224,8 +225,8 @@ function _pipeline_into_shell(tokens: string[]): string | null {
   segments.push(current);
   if (segments.length < 2) return null;
   const last = segments[segments.length - 1];
-  if (last.length > 0 && _SHELL_INTERPRETERS.includes(require("path").basename(last[0]))) {
-    return `pipeline's final stage is a shell interpreter ('${require("path").basename(last[0])}') -- denied by default (what a piped-in script will do can't be verified without executing it)`;
+  if (last.length > 0 && _SHELL_INTERPRETERS.includes(_nodePath.basename(last[0]))) {
+    return `pipeline's final stage is a shell interpreter ('${_nodePath.basename(last[0])}') -- denied by default (what a piped-in script will do can't be verified without executing it)`;
   }
   return null;
 }
@@ -233,7 +234,7 @@ function _pipeline_into_shell(tokens: string[]): string | null {
 function _nested_command_violation(tokens: string[], cwd: string, root: string, depth: number): string | null {
   if (depth >= _MAX_NESTED_DEPTH) return null;
   for (let i = 0; i < tokens.length; i++) {
-    const name = require("path").basename(tokens[i]);
+    const name = _nodePath.basename(tokens[i]);
     let nested_code: string | undefined, label: string | undefined;
     if (_SHELL_C_WRAPPERS.includes(name)) {
       for (let j = i + 1; j < tokens.length; j++) {
@@ -453,21 +454,20 @@ function decide(
 
 function is_maker_worktree(cwd: string): string | null {
   try {
-    const { execFileSync } = require("child_process");
     // Use argv array instead of shell string to avoid shell metacharacter interpretation
     // (e.g., quotes in cwd causing parse errors, leading to fail-OPEN security bypass)
-    const top = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+    const top = _nodeExecFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
       encoding: "utf-8",
       timeout: 3000,
     }).trim();
     if (!top) return null;
-    const root = require("path").resolve(top);
+    const root = _nodePath.resolve(top);
 
     const marker_path = _marker_path_for(root);
-    if (!require("fs").existsSync(marker_path)) return null;
+    if (!_nodeFs.existsSync(marker_path)) return null;
 
     // Defensive: marker must be outside worktree
-    if (_within_root(require("path").resolve(marker_path), root)) return null;
+    if (_within_root(_nodePath.resolve(marker_path), root)) return null;
 
     return root;
   } catch {
