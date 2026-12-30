@@ -1,79 +1,97 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { cn } from "@/lib/utils";
 
+/**
+ * Zero-CLS 1-cell CSS Grid copy button.
+ * Both `Copy` and `Copied` states occupy `grid-area: 1 / 1` simultaneously,
+ * crossfading via `opacity` + `filter: blur(2px)` so button width and height
+ * never change by even 0.1px on interaction.
+ */
 export function CopyButton({
   text,
-  label = "Copy to clipboard",
-  variant,
+  label = "Copy",
   copiedText = "Copied",
+  ariaLabel,
+  className,
 }: {
   text: string;
   label?: string;
-  /** "primary" renders a full labelled button (hero CTA); omit for the small icon-only button. */
-  variant?: "primary";
   copiedText?: string;
+  ariaLabel?: string;
+  className?: string;
 }) {
   const [copied, setCopied] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
-      if (timer.current) clearTimeout(timer.current);
+      if (timerRef.current) clearTimeout(timerRef.current);
     };
   }, []);
 
-  const onClick = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      // Clipboard API unavailable (permissions / non-secure context) — select-free
-      // fallback isn't worth it here; the text is already selectable in the block.
-      return;
-    }
+  const handleCopy = () => {
     setCopied(true);
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => setCopied(false), 1600);
-  };
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      setCopied(false);
+    }, 1600);
 
-  if (variant === "primary") {
-    return (
-      <button
-        type="button"
-        className="button button-primary copy-button-primary"
-        data-copied={copied}
-        onClick={onClick}
-      >
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-          {copied ? (
-            <path d="m3 8.5 3.5 3.5L13 4.5" />
-          ) : (
-            <>
-              <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
-              <path d="M10.5 3.5v-1a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 2.5v5A1.5 1.5 0 0 0 4 9h1" />
-            </>
-          )}
-        </svg>
-        {copied ? copiedText : label}
-      </button>
-    );
-  }
+    try {
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(text).catch(() => {
+          // Restricted clipboard context
+        });
+      }
+    } catch {
+      // Restricted clipboard context
+    }
+  };
 
   return (
     <button
       type="button"
-      className="copy-button"
-      aria-label={label}
-      data-copied={copied}
-      onClick={onClick}
+      className={cn("sm-copy-btn", className)}
+      data-copied={copied ? "true" : "false"}
+      aria-label={ariaLabel ?? `${label} command`}
+      onClick={handleCopy}
     >
-      <svg className="icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
-        <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
-        <path d="M10.5 3.5v-1a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 2.5v5A1.5 1.5 0 0 0 4 9h1" />
-      </svg>
-      <svg className="icon-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-        <path d="m3 8.5 3.5 3.5L13 4.5" />
-      </svg>
+      <span className="sm-copy-grid">
+        <span className="sm-copy-layer sm-copy-idle" aria-hidden={copied}>
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+            <path d="M10.5 3.5v-1A1.5 1.5 0 0 0 9 1H3.5A1.5 1.5 0 0 0 2 2.5V8a1.5 1.5 0 0 0 1.5 1.5h1" />
+          </svg>
+          <span>{label}</span>
+        </span>
+        <span className="sm-copy-layer sm-copy-done" aria-hidden={!copied}>
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.75"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m3 8.5 3.2 3.2L13 4.8" />
+          </svg>
+          <span>{copiedText}</span>
+        </span>
+      </span>
     </button>
   );
 }

@@ -1,25 +1,28 @@
 import type { Metadata } from "next";
-import { DocsToc } from "@/components/DocsToc";
-import { getArchitecture } from "@/lib/parse";
+import { DocsPageShell } from "@/components/DocsPageShell";
 import { renderMarkdown } from "@/lib/markdown";
+import { getArchitectureDoc } from "@/lib/parse";
+import { getPluginMeta } from "@/lib/repo";
 
 export const metadata: Metadata = {
   title: "Architecture",
-  description: "How secondmate turns a single coding agent into a maker/checker crew.",
+  description:
+    "How secondmate turns a single coding agent into an isolated, cross-model maker/checker control plane.",
 };
 
-/* The whole page below is docs/ARCHITECTURE.md rendered at build time. */
-
-const arch = getArchitecture();
-const { html, toc } = await renderMarkdown(arch.markdown);
+const plugin = getPluginMeta();
+const doc = getArchitectureDoc();
+const { html, toc } = await renderMarkdown(doc.bodyMarkdown);
 
 export default function ArchitecturePage() {
   return (
-    <div className="container docs-layout">
-      <aside>
-        <DocsToc entries={toc} />
-      </aside>
-      <article className="prose" dangerouslySetInnerHTML={{ __html: html }} />
-    </div>
+    <DocsPageShell
+      kicker="Architecture"
+      title={doc.title}
+      subtitle="Design invariants, stage-by-stage state machines, scope-guard boundaries, and opt-in multi-clone team mode."
+      version={plugin.version}
+      toc={toc}
+      html={html}
+    />
   );
 }

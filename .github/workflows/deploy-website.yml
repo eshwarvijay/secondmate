@@ -5,6 +5,13 @@ on:
     branches: [main]
     paths:
       - "website/**"
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "assets/**"
+      - ".claude-plugin/plugin.json"
+      - ".github/badge-clones.json"
+      - ".github/clone-history.json"
       - ".github/workflows/deploy-website.yml"
   workflow_dispatch:
 

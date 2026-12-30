@@ -2,13 +2,14 @@ import MarkdownIt from "markdown-it";
 import { renderMermaidToSvg } from "./mermaid-ssr";
 
 /**
- * markdown-it configuration for rendering the repo's own docs at build time.
- * - Headings get stable slug ids (and are collected for the docs-page TOC).
- * - ```mermaid fences become placeholder comments that renderMarkdown
- *   replaces with build-time-rendered inline SVG (lib/mermaid-ssr.ts).
- * - Fences get a small language label; tables get a horizontal-scroll wrapper.
- * - Relative links into the repo (docs/…) are rewritten to site routes and
- *   internal links are prefixed with the export base path.
+ * Build-time markdown renderer for `/reference/`, `/architecture/`, and `/changelog/`.
+ * - Generates GitHub-compatible heading slugs (handling apostrophes, `&`, and duplicates)
+ *   and collects H2/H3 entries for desktop + mobile Tables of Contents.
+ * - Replaces ```mermaid fences with build-time SSR inline SVGs.
+ * - Wraps tables in `.table-wrap` and code blocks in `.codeblock` so narrow `320px`
+ *   viewports scroll cleanly inside the block with zero page-level overflow.
+ * - Rewrites repo-relative links (`README.md`, `docs/REFERENCE.md`,
+ *   `docs/ARCHITECTURE.md`, `CHANGELOG.md`) cleanly with `NEXT_PUBLIC_BASE_PATH`.
  */
 
 export interface TocEntry {
@@ -17,7 +18,7 @@ export interface TocEntry {
   slug: string;
 }
 
-const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
+const BASE_PATH = (process.env.NEXT_PUBLIC_BASE_PATH ?? "").replace(/\/$/, "");
 
 function escapeHtml(text: string): string {
   return text
@@ -31,44 +32,79 @@ export function slugify(text: string): string {
   return text
     .toLowerCase()
     .replace(/<[^>]+>/g, "")
-    .replace(/[`*_]/g, "")
-    .replace(/[^\p{L}\p{N}]+/gu, "-")
-    .replace(/^-+|-+$/g, "");
+    .replace(/[`*_'’]/g, "")
+    .replace(/[^\p{L}\p{N}\s-]/gu, "")
+    .trim()
+    .replace(/ /g, "-");
 }
 
-function rewriteHref(href: string): { href: string; external: boolean } {
-  if (/^https?:\/\//i.test(href)) return { href, external: true };
-  if (href.startsWith("#") || href.startsWith("mailto:")) return { href, external: false };
-  // Repo-relative doc links → site routes.
-  if (/^docs\/ARCHITECTURE\.md/.test(href)) {
-    return { href: `${BASE_PATH}/architecture/`, external: false };
+function splitHrefAndHash(raw: string): { pathPart: string; hashPart: string } {
+  const hashIdx = raw.indexOf("#");
+  if (hashIdx === -1) return { pathPart: raw, hashPart: "" };
+  return { pathPart: raw.slice(0, hashIdx), hashPart: raw.slice(hashIdx) };
+}
+
+function rewriteHref(rawHref: string): { href: string; external: boolean } {
+  if (/^https?:\/\//i.test(rawHref)) return { href: rawHref, external: true };
+  if (rawHref.startsWith("#") || rawHref.startsWith("mailto:")) {
+    return { href: rawHref, external: false };
   }
-  if (/^README\.md/.test(href)) return { href: `${BASE_PATH}/`, external: false };
-  // Anything else repo-relative points back at GitHub.
+
+  const { pathPart, hashPart } = splitHrefAndHash(rawHref);
+  const clean = pathPart.replace(/^\.\//, "");
+
+  if (clean === "README.md" || clean === "../README.md") {
+    return { href: `${BASE_PATH}/${hashPart}`, external: false };
+  }
+  if (clean === "docs/REFERENCE.md" || clean === "REFERENCE.md" || clean === "../docs/REFERENCE.md") {
+    return { href: `${BASE_PATH}/reference/${hashPart}`, external: false };
+  }
+  if (
+    clean === "docs/ARCHITECTURE.md" ||
+    clean === "ARCHITECTURE.md" ||
+    clean === "../docs/ARCHITECTURE.md"
+  ) {
+    return { href: `${BASE_PATH}/architecture/${hashPart}`, external: false };
+  }
+  if (clean === "CHANGELOG.md" || clean === "../CHANGELOG.md") {
+    return { href: `${BASE_PATH}/changelog/${hashPart}`, external: false };
+  }
+
+  const ghPath = clean.replace(/^\.\.\//, "");
   return {
-    href: `https://github.com/eshwarvijay/secondmate/blob/main/${href}`,
+    href: `https://github.com/eshwarvijay/secondmate/blob/main/${ghPath}${hashPart}`,
     external: true,
   };
 }
 
-export function createMd(collectToc = false): { md: MarkdownIt; toc: TocEntry[]; mermaidBlocks: string[] } {
+export function createMd(collectToc = false): {
+  md: MarkdownIt;
+  toc: TocEntry[];
+  mermaidBlocks: string[];
+} {
   const toc: TocEntry[] = [];
   const mermaidBlocks: string[] = [];
+  const slugCounts = new Map<string, number>();
+
   const md = new MarkdownIt({
     html: false,
     linkify: true,
     typographer: false,
   });
 
-  md.renderer.rules.heading_open = (tokens, idx, _opts, env: { toc?: TocEntry[] }) => {
+  md.renderer.rules.heading_open = (tokens, idx) => {
     const inline = tokens[idx + 1];
-    const text = (inline?.content ?? "").replace(/[`*_]/g, "");
-    const slug = slugify(inline?.content ?? "");
+    const rawContent = inline?.content ?? "";
+    const text = rawContent.replace(/[`*_]/g, "").trim();
+    const baseSlug = slugify(rawContent) || "section";
+    const seen = slugCounts.get(baseSlug) ?? 0;
+    slugCounts.set(baseSlug, seen + 1);
+    const slug = seen === 0 ? baseSlug : `${baseSlug}-${seen}`;
     const depth = Number(tokens[idx].tag.slice(1));
+
     if (collectToc && (depth === 2 || depth === 3)) {
       toc.push({ depth, text, slug });
     }
-    void env;
     return `<h${depth} id="${escapeHtml(slug)}">`;
   };
 
@@ -76,9 +112,8 @@ export function createMd(collectToc = false): { md: MarkdownIt; toc: TocEntry[];
     const token = tokens[idx];
     const lang = token.info.trim().split(/\s+/)[0] ?? "";
     if (lang === "mermaid") {
-      // Marker replaced with the rendered SVG by renderMarkdown below.
-      const idx = mermaidBlocks.push(token.content) - 1;
-      return `<div class="mermaid"><!--mermaid-block-${idx}--></div>`;
+      const blockIdx = mermaidBlocks.push(token.content) - 1;
+      return `<div class="mermaid"><!--mermaid-block-${blockIdx}--></div>`;
     }
     return (
       `<div class="codeblock"${lang ? ` data-lang="${escapeHtml(lang)}"` : ""}>` +
@@ -92,6 +127,7 @@ export function createMd(collectToc = false): { md: MarkdownIt; toc: TocEntry[];
   const defaultLinkOpen =
     md.renderer.rules.link_open ??
     ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+
   md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
     const hrefIdx = tokens[idx].attrIndex("href");
     if (hrefIdx >= 0) {
@@ -109,10 +145,11 @@ export function createMd(collectToc = false): { md: MarkdownIt; toc: TocEntry[];
   return { md, toc, mermaidBlocks };
 }
 
-/** Unique id for every diagram on the site, so embedded <style> stays scoped. */
 let mermaidSeq = 0;
 
-export async function renderMarkdown(source: string): Promise<{ html: string; toc: TocEntry[] }> {
+export async function renderMarkdown(
+  source: string,
+): Promise<{ html: string; toc: TocEntry[] }> {
   const { md, toc, mermaidBlocks } = createMd(true);
   let html = md.render(source);
   for (const [i, blockSource] of mermaidBlocks.entries()) {
@@ -121,9 +158,4 @@ export async function renderMarkdown(source: string): Promise<{ html: string; to
     html = html.replace(`<!--mermaid-block-${i}-->`, svg ?? fallback);
   }
   return { html, toc };
-}
-
-export function renderInline(source: string): string {
-  const { md } = createMd(false);
-  return md.renderInline(source);
 }
