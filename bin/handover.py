@@ -1769,20 +1769,31 @@ def _sanitize_inline_cell(raw: str, max_chars: int = 120) -> str:
     return s or "-"
 
 
+def _is_clean_root_str(val: Any) -> bool:
+    return (
+        isinstance(val, str)
+        and bool(val.strip())
+        and "\x00" not in val
+        and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in val)
+    )
+
+
 def _is_high_risk_path(
     raw_path: str,
     *,
     known_roots: Sequence[str] = (),
     repo_name: str = "",
 ) -> bool:
-    norm = raw_path.strip().replace("\\", "/")
+    if not isinstance(raw_path, str):
+        return False
+    norm = raw_path.replace("\x00", "").strip().replace("\\", "/")
     if not norm:
         return False
     was_abs = norm.startswith("/")
     matched_root = False
     roots_clean: List[str] = []
     for kr in known_roots:
-        if not kr:
+        if not _is_clean_root_str(kr):
             continue
         k_norm = kr.strip().replace("\\", "/").rstrip("/")
         if k_norm and k_norm != "/" and k_norm not in roots_clean:
@@ -1791,7 +1802,7 @@ def _is_high_risk_path(
             kr_real = os.path.realpath(kr).replace("\\", "/").rstrip("/")
             if kr_real and kr_real != "/" and kr_real not in roots_clean:
                 roots_clean.append(kr_real)
-        except OSError:
+        except (OSError, ValueError):
             pass
     roots_clean.sort(key=len, reverse=True)
 
@@ -1819,9 +1830,13 @@ def _is_high_risk_path(
             return True
         if any(seg in HIGH_RISK_DIR_SEGMENTS_LOWER for seg in parts_low):
             return True
-        # Strip leading ".." only after checking basename/dir segments; root `bin/` applies inside repo/worktree.
-        non_up = [p for p in parts_low if p != ".."]
-        if non_up and parts_low[0] == "bin":
+        # Strip leading ".." only after normalizing interior ".." via posixpath.normpath;
+        # root `bin/` (including "../bin/hook.sh" from a subdirectory cwd) flags high-risk.
+        idx_non_up = 0
+        while idx_non_up < len(parts_low) and parts_low[idx_non_up] == "..":
+            idx_non_up += 1
+        non_up = parts_low[idx_non_up:]
+        if non_up and non_up[0] == "bin":
             return True
         return False
 
@@ -2237,15 +2252,43 @@ def _classify_session_role(meta: SessionMeta, steps: Sequence[Dict[str, Any]], c
                 has_sup_commands = True
 
     joined = "\n".join(all_text_parts)
+    joined_low = joined.lower()
     if has_planner_markers or "plan-committee" in meta.sid.lower():
         return "Planning Committee", None, None
-    if verdict_found is not None and not has_edit_tools and not has_sup_commands:
-        rm = re.search(r"round[-_ ]?(\d+)|-r(\d+)\b", meta.sid + " " + joined, re.IGNORECASE)
-        rnum = int(rm.group(1) or rm.group(2)) if rm else 1
-        return f"Checker (Round {rnum})", verdict_found, rnum
+    if not has_edit_tools and not has_sup_commands:
+        if verdict_found is not None:
+            rm = re.search(r"round[-_ ]?(\d+)|-r(\d+)\b", meta.sid + " " + joined, re.IGNORECASE)
+            rnum = int(rm.group(1) or rm.group(2)) if rm else 1
+            return f"Checker (Round {rnum})", verdict_found, rnum
+        if re.search(r"(?:^|[-_/])checker(?:[-_/]|$)", meta.sid, re.IGNORECASE) or any(
+            chk_tok in joined_low
+            for chk_tok in (
+                "launch-checker",
+                "checker-prompt",
+                "checker-envelope",
+                '"verdict":"pass|fail|error|refused"',
+            )
+        ):
+            rm_int = re.search(r"round[-_ ]?(\d+)|-r(\d+)\b", meta.sid + " " + joined, re.IGNORECASE)
+            rnum_int = int(rm_int.group(1) or rm_int.group(2)) if rm_int else None
+            lbl_int = f"Checker (Round {rnum_int}, Interrupted)" if rnum_int else "Checker (Interrupted)"
+            return lbl_int, "interrupted", rnum_int
     if has_sup_commands:
         return "Supervisor", None, None
-    if has_edit_tools or (task_id and (f"sm-{task_id}" in cwd_hint or f"wt-{task_id}" in cwd_hint or f"sm/{task_id}" in joined)):
+
+    is_explicit_maker = bool(re.search(r"(?:^|[-_/])maker(?:[-_/]|$)", meta.sid, re.IGNORECASE))
+    if not is_explicit_maker and task_id:
+        is_explicit_maker = bool(
+            re.search(rf"(?:^|[-_/])sm-(?:pi-)?{re.escape(task_id)}(?:$|[-_/])", meta.sid, re.IGNORECASE)
+        )
+    if not is_explicit_maker and (
+        "lesson-lookup.py" in joined_low
+        or "## known failure patterns — do not skip" in joined_low
+        or "round-state.md" in joined_low
+    ):
+        is_explicit_maker = True
+
+    if has_edit_tools or is_explicit_maker:
         rm2 = re.search(r"round[-_ ]?(\d+)", meta.sid, re.IGNORECASE)
         rnum2 = int(rm2.group(1)) if rm2 else None
         return (f"Maker (Round {rnum2})" if rnum2 else "Maker"), None, rnum2
@@ -2256,62 +2299,66 @@ def _build_unpushed_edits_markdown(
     *,
     target_label: str,
     inherited_sha: str,
-    last_pushed_pos: Tuple[int, int],
-    source_sid: str,
-    steps: Sequence[Dict[str, Any]],
+    last_pushed_pos: Tuple[int, int, int],
+    session_streams: Sequence[Tuple[str, Sequence[Dict[str, Any]]]],
 ) -> Tuple[str, int, int, int, Set[str]]:
-    """Render read-only `unpushed-edits.md` and return `(markdown, live_edits, rejected_edits, shell_cmds, touched_paths)`."""
+    """Render read-only `unpushed-edits.md` across chronologically ordered `(sid, steps)` streams."""
     live_edits: List[Dict[str, Any]] = []
     rejected_edits: List[Dict[str, Any]] = []
     shell_cmds: List[Dict[str, Any]] = []
     touched_paths: Set[str] = set()
+    multi_session = len(session_streams) > 1
 
-    for idx, st in enumerate(steps):
-        ts = st.get("ts") or "-"
-        for tc_idx, tc in enumerate(st.get("tool_calls") or []):
-            if (idx, tc_idx) <= last_pushed_pos:
-                continue
-            tname = tc.get("name", "")
-            args = tc.get("args")
-            is_err = bool(tc.get("is_error"))
-            res_txt = tc.get("result", "")
-            if tname in EDIT_TOOL_NAMES:
-                fpaths = _extract_paths_from_tool_args(tname, args)
-                fpath_disp = ", ".join(fpaths)
-                entry = {
-                    "step": idx,
-                    "ts": ts,
-                    "tool": tname,
-                    "path": fpath_disp,
-                    "args": json.dumps(args, indent=2, ensure_ascii=False) if not isinstance(args, str) else args,
-                    "result": res_txt,
-                }
-                if is_err:
-                    rejected_edits.append(entry)
-                else:
-                    live_edits.append(entry)
-                    for fp in fpaths:
-                        if fp and fp != "<unknown-path>":
-                            touched_paths.add(fp)
-            elif tname in SHELL_TOOL_NAMES:
-                shell_cmds.append(
-                    {
+    for sess_idx, (s_sid, steps) in enumerate(session_streams):
+        for idx, st in enumerate(steps):
+            ts = st.get("ts") or "-"
+            for tc_idx, tc in enumerate(st.get("tool_calls") or []):
+                if (sess_idx, idx, tc_idx) <= last_pushed_pos:
+                    continue
+                tname = tc.get("name", "")
+                args = tc.get("args")
+                is_err = bool(tc.get("is_error"))
+                res_txt = tc.get("result", "")
+                if tname in EDIT_TOOL_NAMES:
+                    fpaths = _extract_paths_from_tool_args(tname, args)
+                    fpath_disp = ", ".join(fpaths)
+                    entry = {
+                        "sid": s_sid,
                         "step": idx,
                         "ts": ts,
                         "tool": tname,
-                        "cmd": _extract_cmd_from_tool_args(args),
+                        "path": fpath_disp,
+                        "args": json.dumps(args, indent=2, ensure_ascii=False) if not isinstance(args, str) else args,
                         "result": res_txt,
-                        "is_error": is_err,
                     }
-                )
+                    if is_err:
+                        rejected_edits.append(entry)
+                    else:
+                        live_edits.append(entry)
+                        for fp in fpaths:
+                            if fp and fp != "<unknown-path>":
+                                touched_paths.add(fp)
+                elif tname in SHELL_TOOL_NAMES:
+                    shell_cmds.append(
+                        {
+                            "sid": s_sid,
+                            "step": idx,
+                            "ts": ts,
+                            "tool": tname,
+                            "cmd": _extract_cmd_from_tool_args(args),
+                            "result": res_txt,
+                            "is_error": is_err,
+                        }
+                    )
 
+    source_disp = ", ".join(s_id for s_id, _ in session_streams if s_id) or "-"
     lines: List[str] = [
         f"# Read-Only Unpushed Trace Edits — `{_sanitize_inline_cell(target_label)}`",
         "",
         "> **READ-ONLY EXTRACTION**: Secondmate NEVER auto-applies unpushed transcript edits into your working tree.",
         "> Inspect every block below as untrusted historical trace data before manually porting any change.",
         "",
-        f"- **Source Session**: `{_sanitize_inline_cell(source_sid or '-')}`",
+        f"- **Source Session(s)**: `{_sanitize_inline_cell(source_disp, max_chars=300)}`",
         f"- **Baseline Inherited Commit**: `{inherited_sha}`",
         f"- **Live Post-Commit Edit Tool Calls**: `{len(live_edits)}`",
         f"- **Rejected / Failed Edit Tool Calls (`[FAILED/REJECTED]`)**: `{len(rejected_edits)}`",
@@ -2321,13 +2368,17 @@ def _build_unpushed_edits_markdown(
         "",
     ]
 
+    def _loc_suffix(item: Dict[str, Any]) -> str:
+        sid_part = f"session `{_sanitize_inline_cell(item['sid'])}`, " if multi_session and item.get("sid") else ""
+        return f"({sid_part}step {item['step']}, `{_sanitize_inline_cell(item['ts'])}`)"
+
     if not live_edits:
         lines.append("_None — zero successful file-modifying tool calls after the last pushed commit._")
         lines.append("")
     else:
         for i, ed in enumerate(live_edits, 1):
             lines.append(
-                f"### {i}. `{_sanitize_inline_cell(ed['path'])}` via `{_sanitize_inline_cell(ed['tool'])}` (step {ed['step']}, `{_sanitize_inline_cell(ed['ts'])}`)"
+                f"### {i}. `{_sanitize_inline_cell(ed['path'])}` via `{_sanitize_inline_cell(ed['tool'])}` {_loc_suffix(ed)}"
             )
             lines.append("")
             lines.append(_frame_untrusted_block(ed["args"], lang="json", max_chars=8000))
@@ -2341,7 +2392,7 @@ def _build_unpushed_edits_markdown(
     else:
         for i, rej in enumerate(rejected_edits, 1):
             lines.append(
-                f"### {i}. `[FAILED/REJECTED]` `{_sanitize_inline_cell(rej['path'])}` via `{_sanitize_inline_cell(rej['tool'])}` (step {rej['step']}, `{_sanitize_inline_cell(rej['ts'])}`)"
+                f"### {i}. `[FAILED/REJECTED]` `{_sanitize_inline_cell(rej['path'])}` via `{_sanitize_inline_cell(rej['tool'])}` {_loc_suffix(rej)}"
             )
             lines.append("")
             combined_rej = f"Tool Arguments:\n{rej['args']}\n\nError Result:\n{rej['result']}"
@@ -2357,7 +2408,7 @@ def _build_unpushed_edits_markdown(
         for i, shc in enumerate(shell_cmds, 1):
             badge = "`[FAILED/REJECTED]` " if shc["is_error"] else ""
             lines.append(
-                f"### {i}. {badge}`{_sanitize_inline_cell(shc['tool'])}` (step {shc['step']}, `{_sanitize_inline_cell(shc['ts'])}`)"
+                f"### {i}. {badge}`{_sanitize_inline_cell(shc['tool'])}` {_loc_suffix(shc)}"
             )
             lines.append("")
             cmd_blob = f"$ {shc['cmd']}"
@@ -3059,9 +3110,8 @@ def _perform_verify(
     detected_stage = ""
     mode_code = "A" if target_kind == "session" else "B"
     prev_owner = folded.get("previous_owner") or ""
-    primary_maker_sid = ""
-    primary_maker_steps: List[Dict[str, Any]] = []
-    last_pushed_pos: Tuple[int, int] = (-1, -1)
+    session_streams: List[Tuple[str, Sequence[Dict[str, Any]]]] = []
+    last_pushed_pos: Tuple[int, int, int] = (-1, -1, -1)
     known_roots: List[str] = [str(ctx.primary_root)]
     repo_short_name = ctx.repo_id.split("/")[-1] if "/" in ctx.repo_id else ctx.repo_id
 
@@ -3086,7 +3136,7 @@ def _perform_verify(
             )
         sketch_txt = (sk_proc.stdout or "").strip()
         steps, extra_info = _load_session_steps(caps, ctx, sid, atif_dir)
-        if extra_info.get("cwd"):
+        if _is_clean_root_str(extra_info.get("cwd")):
             known_roots.append(str(extra_info["cwd"]))
         if not prev_owner and extra_info.get("pushed_by"):
             prev_owner = _sanitize_terminal_text(extra_info["pushed_by"], max_chars=160)
@@ -3113,7 +3163,7 @@ def _perform_verify(
                     break
 
         unpushed_commit_shas: List[str] = []
-        for c_pos, sha_c in commit_shas:
+        for (st_i, sub_i), sha_c in commit_shas:
             resolved_c = _commit_exists_locally(ctx.primary_root, sha_c)
             if resolved_c:
                 orig_hit = _is_ancestor_of_any_origin_ref(ctx.primary_root, resolved_c, origin_branches)
@@ -3122,7 +3172,7 @@ def _perform_verify(
                 elif inherited_branch:
                     anc = _git(ctx.primary_root, "merge-base", "--is-ancestor", resolved_c, inherited_sha)
                     if anc.returncode == 0:
-                        last_pushed_pos = max(last_pushed_pos, c_pos)
+                        last_pushed_pos = max(last_pushed_pos, (0, st_i, sub_i))
             else:
                 unpushed_commit_shas.append(sha_c)
 
@@ -3154,8 +3204,7 @@ def _perform_verify(
         else:
             detected_stage = "Plain Session — Unpushed / Exploratory Trace"
 
-        primary_maker_sid = sid
-        primary_maker_steps = steps
+        session_streams = [(sid, steps)]
         clustered_rows.append(
             {
                 "sid": sid,
@@ -3212,8 +3261,10 @@ def _perform_verify(
             )
 
         authors_seen: List[str] = []
-        maker_candidates: List[Tuple[str, SessionMeta, List[Dict[str, Any]]]] = []
+        maker_sessions: List[Tuple[str, str, SessionMeta, List[Dict[str, Any]]]] = []
+        coding_sessions: List[Tuple[str, str, SessionMeta, List[Dict[str, Any]]]] = []
         checker_rounds: List[Tuple[int, str, str, str]] = []  # (round_num, verdict, end_ts, sid)
+        interrupted_checkers: List[Tuple[Optional[int], str, str]] = []  # (round_num, end_ts, sid)
         has_hold_step = False
         has_review_attestation = False
 
@@ -3224,7 +3275,7 @@ def _perform_verify(
                     if auth_clean and auth_clean != author and auth_clean not in authors_seen:
                         authors_seen.append(auth_clean)
             st_list, ex_meta = _load_session_steps(caps, ctx, cm.sid, atif_dir)
-            if ex_meta.get("cwd"):
+            if _is_clean_root_str(ex_meta.get("cwd")):
                 known_roots.append(str(ex_meta["cwd"]))
             role_lbl, chk_verdict, chk_round = _classify_session_role(
                 cm, st_list, str(ex_meta.get("cwd") or ""), task_id
@@ -3235,10 +3286,15 @@ def _perform_verify(
                     m_rv = re.search(r"Verdict:\s*(pass|fail|error|refused)", st_a.get("message", ""), re.IGNORECASE)
                     if m_rv:
                         checker_rounds.append((99, m_rv.group(1).lower(), cm.end_ts, cm.sid))
-            if chk_verdict is not None and chk_round is not None:
+            if chk_verdict == "interrupted":
+                interrupted_checkers.append((chk_round, cm.end_ts, cm.sid))
+            elif chk_verdict is not None and chk_round is not None:
                 checker_rounds.append((chk_round, chk_verdict, cm.end_ts, cm.sid))
-            if role_lbl.startswith("Maker") or (role_lbl == "Coding Session" and cm.harness in CODING_HARNESSES):
-                maker_candidates.append((cm.end_ts, cm, st_list))
+            if role_lbl.startswith("Maker"):
+                maker_sessions.append((cm.start_ts, cm.end_ts, cm, st_list))
+                coding_sessions.append((cm.start_ts, cm.end_ts, cm, st_list))
+            elif role_lbl == "Coding Session" and cm.harness in CODING_HARNESSES:
+                coding_sessions.append((cm.start_ts, cm.end_ts, cm, st_list))
             if role_lbl == "Supervisor":
                 for st_s in st_list:
                     for tc_s in st_s.get("tool_calls") or []:
@@ -3274,49 +3330,56 @@ def _perform_verify(
                 inherited_sha = origin_branches[br_cand]
                 break
 
-        latest_commit_shas: List[Tuple[Tuple[int, int], str]] = []
-        all_maker_commit_shas: List[str] = []
-        if maker_candidates:
-            maker_candidates.sort(key=lambda x: (x[0], x[1].sid))
-            for _m_ts, _m_meta, m_steps_i in maker_candidates:
-                _mbrs_i, m_commits_i, _ = _extract_trace_refs_and_shas(m_steps_i)
-                all_maker_commit_shas.extend(sc for _pos, sc in m_commits_i)
-            _, latest_m_meta, latest_m_steps = maker_candidates[-1]
-            primary_maker_sid = latest_m_meta.sid
-            primary_maker_steps = latest_m_steps
-            m_brs, latest_commit_shas, latest_hex40 = _extract_trace_refs_and_shas(latest_m_steps)
-            if not inherited_branch:
-                for mb in m_brs:
-                    if mb in origin_branches and mb not in ("main", "master"):
-                        inherited_branch = f"origin/{mb}"
-                        inherited_sha = origin_branches[mb]
-                        break
-            if not inherited_branch:
-                for sha_probe in [*(sc for _pos, sc in latest_commit_shas), *(sh for _i, sh in latest_hex40)]:
-                    res_probe = _commit_exists_locally(ctx.primary_root, sha_probe)
-                    if not res_probe or res_probe == base_sha:
-                        continue
-                    if _git(ctx.primary_root, "merge-base", "--is-ancestor", res_probe, base_sha).returncode == 0:
-                        continue
-                    hit_orig = _is_ancestor_of_any_origin_ref(ctx.primary_root, res_probe, origin_branches)
-                    if hit_orig is not None:
-                        inherited_branch, inherited_sha = hit_orig
-                        break
+        # Order all candidate Maker / Coding sessions chronologically and track 3-tuple positions
+        # `(sess_idx, step_idx, sub_idx)` across ALL of them so later inspection or Round N+1 sessions
+        # never shadow unpushed edits or high-risk file modifications from earlier sessions!
+        coding_sessions.sort(key=lambda x: (x[0], x[1], x[2].sid))
+        maker_sessions.sort(key=lambda x: (x[0], x[1], x[2].sid))
+        session_streams = [(cm_i.sid, st_i) for _st0, _et0, cm_i, st_i in coding_sessions]
 
-        for c_pos, sha_c in latest_commit_shas:
-            res_sha = _commit_exists_locally(ctx.primary_root, sha_c)
-            if res_sha and inherited_branch:
-                anc = _git(ctx.primary_root, "merge-base", "--is-ancestor", res_sha, inherited_sha)
-                if anc.returncode == 0:
-                    last_pushed_pos = max(last_pushed_pos, c_pos)
+        global_commit_shas: List[Tuple[Tuple[int, int, int], str]] = []
+        all_cand_branches: List[str] = []
+        all_hex40_probes: List[str] = []
+        for sess_idx, (_s_sid, st_i) in enumerate(session_streams):
+            m_brs, m_commits, m_hex40 = _extract_trace_refs_and_shas(st_i)
+            for mb in m_brs:
+                if mb not in all_cand_branches:
+                    all_cand_branches.append(mb)
+            for (st_idx, sub_idx), sha_c in m_commits:
+                global_commit_shas.append(((sess_idx, st_idx, sub_idx), sha_c))
+            all_hex40_probes.extend(sh for _i, sh in m_hex40)
+
+        if not inherited_branch:
+            for mb in reversed(all_cand_branches):
+                if mb in origin_branches and mb not in ("main", "master"):
+                    inherited_branch = f"origin/{mb}"
+                    inherited_sha = origin_branches[mb]
+                    break
+        if not inherited_branch:
+            for sha_probe in [*(sc for _pos, sc in reversed(global_commit_shas)), *reversed(all_hex40_probes)]:
+                res_probe = _commit_exists_locally(ctx.primary_root, sha_probe)
+                if not res_probe or res_probe == base_sha:
+                    continue
+                if _git(ctx.primary_root, "merge-base", "--is-ancestor", res_probe, base_sha).returncode == 0:
+                    continue
+                hit_orig = _is_ancestor_of_any_origin_ref(ctx.primary_root, res_probe, origin_branches)
+                if hit_orig is not None:
+                    inherited_branch, inherited_sha = hit_orig
+                    break
 
         missing_trace_shas: List[str] = []
-        for sha_c in all_maker_commit_shas:
+        for g_pos, sha_c in global_commit_shas:
             res_sha = _commit_exists_locally(ctx.primary_root, sha_c)
             if res_sha is None:
                 missing_trace_shas.append(sha_c)
-            elif _is_ancestor_of_any_origin_ref(ctx.primary_root, res_sha, origin_branches) is None:
-                missing_trace_shas.append(sha_c)
+            else:
+                orig_hit = _is_ancestor_of_any_origin_ref(ctx.primary_root, res_sha, origin_branches)
+                if orig_hit is None:
+                    missing_trace_shas.append(sha_c)
+                elif inherited_branch:
+                    anc = _git(ctx.primary_root, "merge-base", "--is-ancestor", res_sha, inherited_sha)
+                    if anc.returncode == 0:
+                        last_pushed_pos = max(last_pushed_pos, g_pos)
 
         if not inherited_branch:
             inherited_branch = base_ref
@@ -3342,24 +3405,35 @@ def _perform_verify(
             anc_base = _git(ctx.primary_root, "merge-base", "--is-ancestor", inherited_sha, base_sha)
             is_merged_into_base = anc_base.returncode == 0
 
+        checker_rounds.sort(key=lambda x: (x[2], x[0]))
+        latest_maker_ts = max((m[1] for m in maker_sessions), default="")
+        latest_chk_ts = checker_rounds[-1][2] if checker_rounds else ""
+        latest_int_chk = max(interrupted_checkers, key=lambda x: x[1]) if interrupted_checkers else None
+
         if is_merged_into_base and (has_review_attestation or inherited_branch.startswith("origin/sm")):
             detected_stage = "Close-out (branch already merged into base)"
         elif matching_task_prs:
             detected_stage = f"PR Open / Review (PR #{matching_task_prs[0].get('number')})"
         elif has_hold_step:
             detected_stage = "Hold Pending"
+        elif (
+            latest_int_chk is not None
+            and latest_int_chk[1] >= latest_maker_ts
+            and latest_int_chk[1] > latest_chk_ts
+        ):
+            completed_real_r = sum(1 for r in checker_rounds if r[0] != 99)
+            int_rnum = latest_int_chk[0] or (completed_real_r + 1)
+            detected_stage = f"Checker Round {int_rnum} (interrupted / awaiting verdict)"
         elif checker_rounds:
-            checker_rounds.sort(key=lambda x: (x[2], x[0]))
             real_rnum = sum(1 for r in checker_rounds if r[0] != 99) or 1
             last_rnum, last_verdict, last_chk_ts, _ = checker_rounds[-1]
             disp_rnum = real_rnum if last_rnum == 99 else last_rnum
-            latest_maker_ts = maker_candidates[-1][0] if maker_candidates else ""
             if last_verdict == "fail" and latest_maker_ts > last_chk_ts:
                 detected_stage = f"Maker Round {disp_rnum + 1} (in progress after Checker Round {disp_rnum} FAIL)"
             else:
                 detected_stage = f"Checker Round {disp_rnum} {last_verdict.upper()}"
-        elif maker_candidates:
-            detected_stage = f"Maker Round {len(maker_candidates)}"
+        elif maker_sessions:
+            detected_stage = f"Maker Round {len(maker_sessions)}"
         else:
             detected_stage = "Planning"
 
@@ -3368,8 +3442,7 @@ def _perform_verify(
         target_label=raw_target,
         inherited_sha=inherited_sha,
         last_pushed_pos=last_pushed_pos,
-        source_sid=primary_maker_sid,
-        steps=primary_maker_steps,
+        session_streams=session_streams,
     )
     edits_path = sdir / "unpushed-edits.md"
     edits_bytes = (edits_md.rstrip() + "\n").encode("utf-8")
@@ -4881,6 +4954,10 @@ os.execv(real_git, [real_git, *args])
             assert p_a2f.returncode == 0 and json.loads(p_a2f.stdout)["counts"]["event"] == 3, (p_a2f.stdout, p_a2f.stderr)
 
             subprocess.run(["git", "-C", str(bob_repo), "worktree", "remove", "--force", str(wt_bob)], check=True)
+
+            # 9. Unit sanity checks for `_is_high_risk_path` NUL-byte root guard & `../bin/` detection.
+            assert _is_high_risk_path("app.py", known_roots=["/tmp/wt\x00evil"], repo_name="service-a") is False
+            assert _is_high_risk_path("../bin/hook.sh", known_roots=[str(bob_repo)], repo_name="service-a") is True
 
         print("handover selfcheck OK")
         return 0

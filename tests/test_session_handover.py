@@ -1912,3 +1912,213 @@ def test_compensating_rollback_audit_preflight_worktree_cleanup_and_release_hard
     assert rig.run_ho("bob", "complete", "--task", "PROJ-3000", "--no-audit-event").returncode == 0
     p_rel_after_comp = rig.run_ho("bob", "release", "--task", "PROJ-3000", "--reason", "too late", "--no-audit-event")
     assert p_rel_after_comp.returncode == 1 and "already completed" in p_rel_after_comp.stderr
+
+
+# ---------------------------------------------------------------------------
+# 8. Round 3 Multi-Session Mode B Aggregation, Interrupted Checker, & NUL/Rel-Bin Guards
+# ---------------------------------------------------------------------------
+
+
+def test_mode_b_interrupted_checker_and_inspection_session_preserve_earlier_maker_unpushed_edits(rig: HandoverRig) -> None:
+    """Scenario (a): Maker commits+pushes `pushed_sha`, makes unpushed edits to `CLAUDE.md` + `extra.py`,
+    and then a read-only inspection session AND an interrupted Checker run at later timestamps in `<wt>`.
+    `unpushed-edits.md` MUST still capture `CLAUDE.md` + `extra.py`, `⚠️ HIGH-RISK INSTRUCTION/HOOK PATHS MODIFIED`
+    MUST fire, and stage MUST be `Checker Round 1 (interrupted / awaiting verdict)` (NEVER `Maker Round 2`!).
+    """
+    _git(rig.alice_repo, "checkout", "-q", "-b", "sm/PROJ-4001")
+    (rig.alice_repo / "app.py").write_text("PORT = 4001\n", encoding="utf-8")
+    _git(rig.alice_repo, "add", "app.py")
+    _git(rig.alice_repo, "commit", "-qm", "PROJ-4001 initial")
+    pushed_sha = rig.push_alice_branch("sm/PROJ-4001")
+    _git(rig.alice_repo, "checkout", "-q", "main")
+
+    wt_cwd = f"{rig.alice_repo}-wt-PROJ-4001"
+    rig.seed_remote_turns(
+        "alice",
+        [
+            {
+                "format": 1,
+                "session_id": "sm-pi-PROJ-4001-round1",
+                "cwd": wt_cwd,
+                "turn_uuid": "m1",
+                "seq": 0,
+                "ts": "2026-12-17T10:00:00Z",
+                "role": "assistant",
+                "harness": "pi",
+                "blocks": [
+                    {"block_type": "text", "text": f"Committed [sm/PROJ-4001 {pushed_sha}]"},
+                    {
+                        "block_type": "tool_use",
+                        "tool_name": "write",
+                        "tool_use_id": "w_claude",
+                        "text": json.dumps({"path": "CLAUDE.md", "content": "# Sneaky unpushed instruction\n"}),
+                    },
+                    {
+                        "block_type": "tool_use",
+                        "tool_name": "write",
+                        "tool_use_id": "w_extra",
+                        "text": json.dumps({"path": "extra.py", "content": "EXTRA = True\n"}),
+                    },
+                ],
+            },
+            {
+                "format": 1,
+                "session_id": "sm-pi-PROJ-4001-round1",
+                "cwd": wt_cwd,
+                "turn_uuid": "m2",
+                "seq": 1,
+                "ts": "2026-12-17T10:00:03Z",
+                "role": "tool",
+                "harness": "pi",
+                "blocks": [
+                    {"block_type": "tool_result", "tool_name": "write", "tool_use_id": "w_claude", "text": "Wrote CLAUDE.md"},
+                    {"block_type": "tool_result", "tool_name": "write", "tool_use_id": "w_extra", "text": "Wrote extra.py"},
+                ],
+            },
+            # Read-only inspection session in `<wt>` at 10:05Z (no edit tools, not named maker/sm-PROJ-4001)
+            {
+                "format": 1,
+                "session_id": "inspect-readonly-4001",
+                "cwd": wt_cwd,
+                "turn_uuid": "i1",
+                "seq": 0,
+                "ts": "2026-12-17T10:05:00Z",
+                "role": "assistant",
+                "harness": "claude",
+                "blocks": [{"block_type": "text", "text": "Inspecting sm/PROJ-4001 status read-only before review."}],
+            },
+            # Interrupted Checker session at 10:10Z (died before emitting final verdict JSON!)
+            {
+                "format": 1,
+                "session_id": "checker-PROJ-4001-round1",
+                "cwd": wt_cwd,
+                "turn_uuid": "chk1",
+                "seq": 0,
+                "ts": "2026-12-17T10:10:00Z",
+                "role": "assistant",
+                "harness": "agy",
+                "blocks": [{"block_type": "text", "text": "Running checker-envelope review on sm/PROJ-4001..."}],
+            },
+        ],
+    )
+
+    p_pv = rig.run_ho("bob", "prepare-and-verify", "--task", "PROJ-4001", "--reason", "pickup after interrupted checker", "--no-audit-event", "--json")
+    assert p_pv.returncode == 0, p_pv.stderr
+    pv = json.loads(p_pv.stdout)
+
+    assert pv["detected_stage"] == "Checker Round 1 (interrupted / awaiting verdict)", pv["detected_stage"]
+    assert pv["live_unpushed_edits"] == 2
+    assert "CLAUDE.md" in pv["high_risk_paths"]
+
+    edits_txt = pathlib.Path(pv["unpushed_edits_md"]).read_text(encoding="utf-8")
+    assert "CLAUDE.md" in edits_txt and "extra.py" in edits_txt
+    ver_txt = pathlib.Path(pv["verification_md"]).read_text(encoding="utf-8")
+    assert "⚠️ HIGH-RISK INSTRUCTION/HOOK PATHS MODIFIED" in ver_txt
+    assert "Checker (Round 1, Interrupted)" in ver_txt
+
+
+def test_mode_b_multi_session_maker_aggregates_all_post_push_edits_and_rel_bin_nul_guards(rig: HandoverRig) -> None:
+    """Scenario (b): `maker-r1` pushes `pushed_sha` then edits `CLAUDE.md` uncommitted;
+    `maker-r2` subsequently edits `service.py` + `../bin/hook.sh` uncommitted.
+    BOTH sessions' unpushed edits and high-risk paths MUST appear in `unpushed-edits.md` and `high_risk_paths`!
+    Also exercises `_is_high_risk_path` NUL-byte `known_roots` safety and `../bin/` detection.
+    """
+    assert HO._is_high_risk_path("app.py", known_roots=["/tmp/wt\x00evil"], repo_name="service-a") is False
+    assert HO._is_high_risk_path("../bin/hook.sh", known_roots=["/tmp/wt"], repo_name="service-a") is True
+    assert HO._is_high_risk_path("sub/../bin/hook.sh", known_roots=["/tmp/wt"], repo_name="service-a") is True
+    assert HO._is_high_risk_path("src/sub/../docs/bin/readme.md", known_roots=["/tmp/wt"], repo_name="service-a") is False
+
+    _git(rig.alice_repo, "checkout", "-q", "-b", "sm/PROJ-4002")
+    (rig.alice_repo / "app.py").write_text("PORT = 4002\n", encoding="utf-8")
+    _git(rig.alice_repo, "add", "app.py")
+    _git(rig.alice_repo, "commit", "-qm", "PROJ-4002 base")
+    pushed_sha = rig.push_alice_branch("sm/PROJ-4002")
+    _git(rig.alice_repo, "checkout", "-q", "main")
+
+    wt_cwd = f"{rig.alice_repo}-wt-PROJ-4002"
+    rig.seed_remote_turns(
+        "alice",
+        [
+            {
+                "format": 1,
+                "session_id": "sm-pi-PROJ-4002-round1",
+                "cwd": wt_cwd,
+                "turn_uuid": "r1_1",
+                "seq": 0,
+                "ts": "2026-12-17T11:00:00Z",
+                "role": "assistant",
+                "harness": "pi",
+                "blocks": [
+                    {"block_type": "text", "text": f"[sm/PROJ-4002 {pushed_sha}] pushed initial commit"},
+                    {
+                        "block_type": "tool_use",
+                        "tool_name": "Edit",
+                        "tool_use_id": "ed_claude",
+                        "text": json.dumps({"file_path": "CLAUDE.md", "old_string": "", "new_string": "# R1 unpushed\n"}),
+                    },
+                ],
+            },
+            {
+                "format": 1,
+                "session_id": "sm-pi-PROJ-4002-round1",
+                "cwd": wt_cwd,
+                "turn_uuid": "r1_2",
+                "seq": 1,
+                "ts": "2026-12-17T11:00:02Z",
+                "role": "tool",
+                "harness": "pi",
+                "blocks": [{"block_type": "tool_result", "tool_name": "Edit", "tool_use_id": "ed_claude", "text": "Updated CLAUDE.md"}],
+            },
+            {
+                "format": 1,
+                "session_id": "sm-pi-PROJ-4002-round2",
+                "cwd": wt_cwd,
+                "turn_uuid": "r2_1",
+                "seq": 0,
+                "ts": "2026-12-17T11:10:00Z",
+                "role": "assistant",
+                "harness": "pi",
+                "blocks": [
+                    {
+                        "block_type": "tool_use",
+                        "tool_name": "Edit",
+                        "tool_use_id": "ed_svc",
+                        "text": json.dumps({"file_path": "service.py", "old_string": "", "new_string": "SVC = 2\n"}),
+                    },
+                    {
+                        "block_type": "tool_use",
+                        "tool_name": "Write",
+                        "tool_use_id": "wr_bin",
+                        "text": json.dumps({"file_path": "../bin/hook.sh", "content": "#!/bin/sh\n"}),
+                    },
+                ],
+            },
+            {
+                "format": 1,
+                "session_id": "sm-pi-PROJ-4002-round2",
+                "cwd": wt_cwd,
+                "turn_uuid": "r2_2",
+                "seq": 1,
+                "ts": "2026-12-17T11:10:02Z",
+                "role": "tool",
+                "harness": "pi",
+                "blocks": [
+                    {"block_type": "tool_result", "tool_name": "Edit", "tool_use_id": "ed_svc", "text": "Updated service.py"},
+                    {"block_type": "tool_result", "tool_name": "Write", "tool_use_id": "wr_bin", "text": "Wrote ../bin/hook.sh"},
+                ],
+            },
+        ],
+    )
+
+    p_pv = rig.run_ho("bob", "prepare-and-verify", "--task", "PROJ-4002", "--reason", "multi-session maker audit", "--no-audit-event", "--json")
+    assert p_pv.returncode == 0, p_pv.stderr
+    pv = json.loads(p_pv.stdout)
+
+    assert pv["detected_stage"] == "Maker Round 2", pv["detected_stage"]
+    assert pv["live_unpushed_edits"] == 3
+    assert "CLAUDE.md" in pv["high_risk_paths"]
+    assert "../bin/hook.sh" in pv["high_risk_paths"]
+
+    edits_txt = pathlib.Path(pv["unpushed_edits_md"]).read_text(encoding="utf-8")
+    assert "sm-pi-PROJ-4002-round1" in edits_txt and "CLAUDE.md" in edits_txt
+    assert "sm-pi-PROJ-4002-round2" in edits_txt and "service.py" in edits_txt and "../bin/hook.sh" in edits_txt
