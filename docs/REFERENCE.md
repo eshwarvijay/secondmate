@@ -1,6 +1,6 @@
 # secondmate Technical Reference
 
-Complete reference for `secondmate` (`v0.1.64`): slash commands, skills, hooks, `bin/*` CLI tools, specialist review lenses, tier model resolution, `SM_*` environment variables, context caps, the reusable GitHub Actions PR review workflow, and selfcheck verification.
+Complete reference for `secondmate` (`v0.1.65`): slash commands, skills, hooks, `bin/*` CLI tools, specialist review lenses, tier model resolution, `SM_*` environment variables, context caps, the reusable GitHub Actions PR review workflow, and selfcheck verification.
 
 For the high-level overview and quick start, see [`README.md`](../README.md). For design rationale, stage guarantees, and state machines, see [`docs/ARCHITECTURE.md`](ARCHITECTURE.md).
 
