@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.61
+
+- Autonomous agentic intelligence & kernel safety upgrades (Wave 3):
+  - `bin/route-lenses.py` + `bin/launch-checker.sh --auto-lenses [--auto-tier] [--write-lenses FILE]`: deterministic path, diff-hunk, and hotspot router emitting deduplicated specialist `--lens` lists (with non-evictable `redteam/*` priority) and recommended risk tiers (`light | normal | critical`).
+  - `bin/repo-map.py` (+ bounded skeleton injection in `bin/plan-committee.sh`): pure-stdlib AST/signature codebase skeletonizer across Python, TypeScript/JS, Go, Rust, Bash, and Terraform with cross-file reference ranking, `--focus` neighborhood boost, hard `--max-tokens` (`ceil(bytes/3)`) budget, and optional `<git-common-dir>/secondmate-repomap/` tree-SHA cache.
+  - `bin/contract-diff.py`: hardened git-blob structural comparator (`--base`, `--head`, `--fail-on-breaking`) classifying `BREAKING` vs `ADDITIVE` contract changes across OpenAPI/Swagger JSON, Python public schemas/callables/`argparse` flags, and TypeScript exported interfaces/types/functions.
+  - `bin/diff-mutants.py`: isolated `0700` temp-copy diff-scoped micro-mutant verifier (`--repo`, `--base`, `--test-cmd`, `--max-mutants`, `--timeout`) providing machine `killed` vs `survived` negative-control proof without touching the target worktree.
+  - `bin/browser-guard.js` + `bin/live-verify-guard.py`: static, CSP-safe, zero-`eval` browser preload script blocking mutating `fetch`/`XMLHttpRequest`/`sendBeacon`/form `POST`s and cross-host egress with `window.__smGuardLog` telemetry, LL(1) + sequential-quantifier ReDoS validation, and deterministic fault/latency mock rules.
+  - 3 new specialist checker lenses: `bin/lenses/redteam/ci-workflows.md`, `bin/lenses/qa/concurrency-races.md`, and `bin/lenses/qa/migration-compat.md` (registered in `ROUTER.md` and `README.md`).
+  - `bin/distill-lessons.py`, `bin/os-sandbox.sh` (+ opt-in `SM_OS_SANDBOX=1` companion check in `bin/doctor.sh`), and `bin/claim-ledger.py` enhancements (`--intents` advisory overlap warnings, sidecar `heartbeat`, and read-only `reap --stale-after`).
+
 ## 0.1.60
 
 - Governed cross-teammate session handover (`bin/handover.py`, `/secondmate-handover`, `skills/secondmate-handover/SKILL.md`) across `claude`, `pi`, and `agy` over shared Funes memory (`funes` v1.17.0 and `pushed_by`-attributed v1.19.0+): `list`, `claim`, `verify`, `prepare-and-verify`, `activate`, `status`, `complete`, `release`, and `--selfcheck`.

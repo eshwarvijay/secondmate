@@ -107,6 +107,12 @@ classes (A) and (B) into each other. Capture first, decide second.
   directly). A dispatcher-supplied `--threshold-seconds` is always numeric and under the
   dispatcher's own control, so argparse's usage-error exit `2` should never occur in practice; if
   it ever does, that is still outside `{0,1}` and must escalate, not be swallowed.
+- `bin/claim-ledger.py reap --stale-after <dur> [--json]` — `{0,1}`: `0` no stale open claims, `1`
+  advisory stale open claim(s) detected (read-only: never modifies `claims.jsonl` or exposes tokens);
+  `2` is a usage/flag error and `3` (`UNKNOWN`) indicates corrupt/unreadable ledger history — both
+  outside `{0,1}` and must escalate verbatim. Note that `claim-ledger.py claim --intents "..."`
+  emits advisory target/prefix collision warnings strictly on `stderr` while still exiting `0` with
+  `token=<hex>` on `stdout`.
 - `bin/pane-reaper.py observe` — `{0}`: `0` success, `2` is `ERR_HERDR` (confirmed by reading
   `ERR_HERDR = 2` directly, with its own source comment: "a tooling outage must never look like
   'clean'"). This call site is already gated behind `command -v herdr`, so an `ERR_HERDR` here

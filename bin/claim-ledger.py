@@ -52,6 +52,11 @@ here means only "no conflicting claim in THIS local ledger".
   claim-ledger.py token --task-id ID                                        -> prints the open claim's release
                                                                                 token (read-only; nonzero + a
                                                                                 message when no open claim)
+  claim-ledger.py heartbeat --task-id ID [--owner LABEL] [--token TOK]      -> updates sidecar liveness timestamp
+                                                                                for an open claim
+  claim-ledger.py reap --stale-after DUR [--json]                           -> read-only advisory staleness check
+                                                                                (exits 1 if stale claims exist, 0
+                                                                                if none; NEVER auto-releases)
   claim-ledger.py selfcheck                                                -> asserts the fold + drives the
                                                                                 real CLI paths
 
@@ -82,18 +87,17 @@ Ledger path resolution (first match wins):
 Claim key is task-id -- this repo's convention is one task-id : one worktree : one branch (sm/<task-id>),
 so task-id is the natural claim key. NOT a worktree path, NOT a PID.
 
-No liveness/heartbeat/TTL/lease logic here, ever. This script is a collision-prevention bookkeeping layer,
-not a liveness oracle -- it has no reliable way to check liveness for whichever runtime is calling it (a raw
-OS PID means nothing for an Agent-tool background agent, for instance). Each real sub-agent runtime already
-has its own liveness mechanism (`herdr agent get <name>`, Agent-tool completion events). The reclaim path is
-`steal`, which is a mandatory-reason, human-supervised override -- the CALLER (a dispatch loop) is
-responsible for checking real liveness via whatever mechanism fits its runtime BEFORE ever invoking --steal.
+No automated TTL/lease expiry or auto-release here, ever. Sidecar `heartbeat` timestamps and `reap --stale-after`
+are strictly advisory visibility helpers for human/dispatcher watchdogs -- `reap` never modifies `claims.jsonl`
+or releases/steals a claim. The only reclaim path remains `steal`, which is a mandatory-reason, human-supervised
+override -- the CALLER (a dispatch loop) is responsible for checking real liveness via whatever mechanism fits its
+runtime BEFORE ever invoking --steal.
 
 Ownership on `release` is enforced with a real, unguessable secret (a `secrets.token_hex(16)` minted by
 `claim`/`steal` and printed once), not just a caller-supplied --owner label a bug or a mislabeled caller
 could trivially repeat -- --owner alone is kept only as a human-readable double-check, not the real gate.
 """
-import json, sys, os, time, re, secrets, subprocess, argparse, pathlib, contextlib, io, tempfile, shutil
+import json, sys, os, time, re, secrets, hmac, stat, subprocess, argparse, pathlib, contextlib, io, tempfile, shutil
 try:
     import fcntl
 except ImportError:  # non-Unix (e.g. Windows) -> best-effort, no locking
@@ -214,6 +218,15 @@ def _valid_task_id(task_id):
     return isinstance(task_id, str) and bool(_TASK_ID_RE.match(task_id))
 
 
+def _tokens_match(expected, supplied):
+    if not isinstance(expected, str) or not isinstance(supplied, str) or not expected:
+        return False
+    return hmac.compare_digest(
+        expected.encode("utf-8", "surrogatepass"),
+        supplied.encode("utf-8", "surrogatepass"),
+    )
+
+
 def _parse_scope(raw):
     """Parse a --scope KIND:KEY=OPERATION value. Exits (CLI-error posture, like _valid_task_id's
     caller) on a malformed shape or an OPERATION outside the closed additive/destructive enum."""
@@ -226,6 +239,253 @@ def _parse_scope(raw):
         sys.exit(f"invalid --scope operation {operation!r}: must be one of "
                  f"{sorted(ADDITIVE | DESTRUCTIVE)}")
     return scope, operation
+
+
+_DURATION_RE = re.compile(r"\A([0-9]+)([smhd]?)\Z")
+
+
+def _parse_duration_seconds(raw):
+    if not isinstance(raw, str):
+        return None
+    m = _DURATION_RE.match(raw.strip())
+    if not m:
+        return None
+    val = int(m.group(1))
+    unit = m.group(2) or "s"
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    total = val * mult
+    return total if total > 0 else None
+
+
+def _normalize_rel_intent_path(raw_path):
+    s = raw_path.strip().replace("\\", "/")
+    s = re.sub(r"/+", "/", s)
+    while s.startswith("./") or s.startswith("/"):
+        s = s[2:] if s.startswith("./") else s[1:]
+    s = s.rstrip("/")
+    if not s:
+        return None
+    segs = []
+    for seg in s.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            return None
+        segs.append(seg)
+    return "/".join(segs) if segs else None
+
+
+def _normalize_intent_target(raw_target):
+    t = raw_target.strip()
+    if not t or "\x00" in t or "\n" in t or "\r" in t:
+        return None
+    if t.startswith("path:"):
+        norm_p = _normalize_rel_intent_path(t[5:])
+        return f"path:{norm_p}" if norm_p is not None else None
+    if ":" in t:
+        kind, key = t.split(":", 1)
+        if not kind.strip() or not key.strip():
+            return None
+        return t
+    return _normalize_rel_intent_path(t)
+
+
+def _parse_intents(raw_list):
+    """Parse repeatable/comma-separated `--intents 'path_or_symbol:op,...'`."""
+    if not raw_list:
+        return []
+    parsed = []
+    seen = set()
+    for chunk in raw_list:
+        if chunk is None or not str(chunk).strip():
+            raise ValueError("empty --intents value")
+        for item in str(chunk).split(","):
+            part = item.strip()
+            if not part:
+                raise ValueError(f"empty item in --intents {chunk!r}")
+            if "=" in part and ":" in part.split("=", 1)[0]:
+                lhs, op = part.rsplit("=", 1)
+            elif ":" in part:
+                lhs, op = part.rsplit(":", 1)
+            else:
+                raise ValueError(f"invalid --intents item {part!r}: expected TARGET:OP")
+            op = op.strip()
+            if op not in ADDITIVE and op not in DESTRUCTIVE:
+                raise ValueError(
+                    f"invalid --intents operation {op!r} in {part!r}: must be one of {sorted(ADDITIVE | DESTRUCTIVE)}"
+                )
+            target = _normalize_intent_target(lhs)
+            if target is None:
+                raise ValueError(f"invalid --intents target {lhs!r}")
+            key = (target, op)
+            if key not in seen:
+                seen.add(key)
+                parsed.append({"target": target, "operation": op})
+    return parsed
+
+
+def _extract_path_core(target):
+    if target.startswith("path:"):
+        return _normalize_rel_intent_path(target[5:])
+    if ":" in target:
+        return None
+    return _normalize_rel_intent_path(target)
+
+
+def _targets_overlap(t_a, t_b):
+    if t_a == t_b:
+        return True
+    p_a = _extract_path_core(t_a)
+    p_b = _extract_path_core(t_b)
+    if p_a and p_b:
+        if p_a == p_b or p_a.startswith(p_b + "/") or p_b.startswith(p_a + "/"):
+            return True
+    return False
+
+
+def _ops_collide(op_a, op_b):
+    if (op_a in ADDITIVE) != (op_b in ADDITIVE):
+        return True
+    if op_a in DESTRUCTIVE and op_b in DESTRUCTIVE:
+        return True
+    if op_a in ("modify", "extend") and op_b in ("modify", "extend"):
+        return True
+    return False
+
+
+def _record_intent_items(rec):
+    items = []
+    raw_intents = rec.get("intents")
+    if isinstance(raw_intents, list):
+        for it in raw_intents:
+            if isinstance(it, dict) and isinstance(it.get("target"), str) and isinstance(it.get("operation"), str):
+                items.append((it["target"], it["operation"]))
+    if isinstance(rec.get("scope"), str) and isinstance(rec.get("operation"), str):
+        items.append((rec["scope"], rec["operation"]))
+    return items
+
+
+def _find_intent_overlaps(query_intents, opened_map, exclude_task_id=None):
+    hits = []
+    seen_hits = set()
+    for task_id, rec in sorted(opened_map.items()):
+        if exclude_task_id is not None and task_id == exclude_task_id:
+            continue
+        other_items = _record_intent_items(rec)
+        for q in query_intents:
+            qt, qop = q["target"], q["operation"]
+            for ot, oop in other_items:
+                if _targets_overlap(qt, ot) and _ops_collide(qop, oop):
+                    hkey = (task_id, qt, qop, ot, oop)
+                    if hkey not in seen_hits:
+                        seen_hits.add(hkey)
+                        hits.append({
+                            "task_id": task_id,
+                            "owner": rec["owner"],
+                            "query_target": qt,
+                            "query_operation": qop,
+                            "open_target": ot,
+                            "open_operation": oop,
+                        })
+    return hits
+
+
+def _heartbeat_dir():
+    return LEDGER.parent / ".heartbeats"
+
+
+def _heartbeat_path(task_id):
+    return _heartbeat_dir() / f"{task_id}.heartbeat"
+
+
+def _remove_heartbeat_if_present(task_id):
+    hb_dir = _heartbeat_dir()
+    try:
+        st_dir = os.lstat(str(hb_dir))
+    except OSError:
+        return
+    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+        return
+    hb = hb_dir / f"{task_id}.heartbeat"
+    try:
+        os.lstat(str(hb))
+        os.unlink(str(hb))
+    except OSError:
+        pass
+
+
+def _write_heartbeat(task_id, owner):
+    parent = LEDGER.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if os.path.islink(str(parent)):
+        pass  # valid ancestor symlink to directory is allowed (consistent with claims.jsonl)
+    hb_dir = _heartbeat_dir()
+    if hb_dir.exists() or hb_dir.is_symlink():
+        st_d = os.lstat(str(hb_dir))
+        if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+            sys.exit(f"refusing symlinked or non-directory heartbeat store: {hb_dir}")
+    else:
+        hb_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    hb_file = _heartbeat_path(task_id)
+    try:
+        st_f = os.lstat(str(hb_file))
+        if stat.S_ISLNK(st_f.st_mode) or not stat.S_ISREG(st_f.st_mode):
+            sys.exit(f"refusing non-regular heartbeat sidecar: {hb_file}")
+    except FileNotFoundError:
+        pass
+    now_epoch = int(time.time())
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now_epoch))
+    payload = json.dumps({"task_id": task_id, "owner": owner, "ts": now_iso, "epoch": now_epoch}) + "\n"
+    fd, tmp_p = tempfile.mkstemp(dir=str(hb_dir), prefix=f".{task_id}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_p, str(hb_file))
+    except Exception:
+        try:
+            os.unlink(tmp_p)
+        except OSError:
+            pass
+        raise
+    return now_iso, now_epoch
+
+
+def _parse_claim_ts_epoch(ts_str):
+    if not isinstance(ts_str, str) or not ts_str:
+        return None
+    try:
+        return int(time.mktime(time.strptime(ts_str, "%Y-%m-%dT%H:%M:%S")))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _read_heartbeat_info(task_id, expected_owner, claim_epoch):
+    hb_dir = _heartbeat_dir()
+    try:
+        st_d = os.lstat(str(hb_dir))
+        if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+            return None
+        hb_file = _heartbeat_path(task_id)
+        st_f = os.lstat(str(hb_file))
+        if not stat.S_ISREG(st_f.st_mode) or st_f.st_size > 16384:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(hb_file), flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            obj = json.loads(fh.read())
+        if not isinstance(obj, dict):
+            return None
+        if obj.get("task_id") != task_id or obj.get("owner") != expected_owner:
+            return None
+        ep = obj.get("epoch")
+        if type(ep) is not int:
+            return None
+        if claim_epoch is not None and ep < claim_epoch:
+            return None
+        return {"epoch": ep, "ts": obj.get("ts") if isinstance(obj.get("ts"), str) else time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ep))}
+    except Exception:
+        return None
 
 
 def _hidden_by_broken_ancestor():
@@ -653,6 +913,47 @@ def _selfcheck_live():
         assert results.count(True) == 1, "exactly one concurrent claim on the same task-id must win"
         claimed_for_conc = [r for r in _recs() if r["ev"] == "claimed" and r["task_id"] == "conc"]
         assert len(claimed_for_conc) == 1, "the lock must prevent more than one 'claimed' record for the same task-id"
+
+        # --intents advisory overlap on claim/steal + conflicts --intents + heartbeat + read-only reap
+        # First verify reap --json refuses the deliberately corrupted ledger above with exit 3 (UNKNOWN):
+        _, _, exc_corrupt = _run(["reap", "--stale-after", "30m", "--json"])
+        assert exc_corrupt == 3, f"reap --json must exit 3 on corrupt ledger, got {exc_corrupt}"
+
+        LEDGER = pathlib.Path(tmpdir) / "clean-wave3.jsonl"
+        err_buf = io.StringIO()
+        code, out_i1, _ = _run(["claim", "--task-id", "intent-1", "--owner", "sup-1",
+                                "--intents", "bin/plan-committee.sh:modify, skills/secondmate:extend"])
+        assert code == 0 and "token=" in out_i1
+        tok_i1 = _token_from_output(out_i1)
+        with contextlib.redirect_stderr(err_buf):
+            code, out_i2, _ = _run(["claim", "--task-id", "intent-2", "--owner", "sup-2",
+                                    "--intents", "skills/secondmate/SKILL.md:modify"])
+        assert code == 0 and "token=" in out_i2, "advisory --intents overlap must still exit 0 and emit token="
+        assert "WARNING: advisory intent collision" in err_buf.getvalue(), "expected stderr advisory warning"
+
+        code, out_cf, exc_cf = _run(["conflicts", "--intents", "bin/plan-committee.sh:replace"])
+        assert exc_cf == 1 and '"task_id": "intent-1"' in out_cf, "conflicts --intents must exit 1 on collision"
+
+        # heartbeat + read-only reap --stale-after
+        code, out_hb, _ = _run(["heartbeat", "--task-id", "intent-1", "--owner", "sup-1", "--token", tok_i1])
+        assert code == 0 and "heartbeat" in out_hb
+        # Append an older open claim (2 hours ago) and verify reap reports ONLY that stale claim without modifying ledger!
+        old_ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(int(time.time()) - 7200))
+        _append({"ev": "claimed", "task_id": "intent-old", "owner": "sup-old",
+                 "token": secrets.token_hex(16), "ts": old_ts})
+        ledger_bytes_before_reap = LEDGER.read_bytes()
+        code, out_reap, exc_reap = _run(["reap", "--stale-after", "30m", "--json"])
+        assert exc_reap == 1, f"expected reap exit 1 on stale claim, got {exc_reap}"
+        reap_doc = json.loads(out_reap)
+        stale_ids = {c["task_id"] for c in reap_doc["stale_claims"]}
+        assert "intent-old" in stale_ids and "intent-1" not in stale_ids, f"unexpected stale set: {stale_ids}"
+        assert tok_i1 not in out_reap, "reap must never leak claim tokens"
+        assert LEDGER.read_bytes() == ledger_bytes_before_reap, "reap must be 100% read-only on claims.jsonl"
+        assert "intent-old" in open_claims(), "reap must never auto-release stale claims"
+
+        # release cleans up heartbeat sidecar
+        code, _, _ = _run(["release", "--task-id", "intent-1", "--owner", "sup-1", "--token", tok_i1])
+        assert code == 0 and not _heartbeat_path("intent-1").exists(), "release must remove heartbeat sidecar"
     finally:
         LEDGER = orig_ledger
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -821,6 +1122,8 @@ def _selfcheck_submodules_dont_collide():
 
 
 def main(argv):
+    global _FORCE_STRICT
+    _FORCE_STRICT = False
     p = argparse.ArgumentParser(description="atomic task-id claims for concurrent sub-agent-supervisors")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -828,6 +1131,8 @@ def main(argv):
     c.add_argument("--task-id", required=True)
     c.add_argument("--owner", required=True)
     c.add_argument("--scope")
+    c.add_argument("--intents", action="append", default=None,
+                   help="optional advisory target:op list (e.g. 'bin/foo.py:modify,skills/bar:extend')")
 
     r = sub.add_parser("release")
     r.add_argument("--task-id", required=True)
@@ -839,6 +1144,18 @@ def main(argv):
     s.add_argument("--owner", required=True)
     s.add_argument("--reason", required=True)
     s.add_argument("--scope")
+    s.add_argument("--intents", action="append", default=None,
+                   help="optional advisory target:op list (never carried forward across steal unless specified)")
+
+    hb = sub.add_parser("heartbeat")
+    hb.add_argument("--task-id", required=True)
+    hb.add_argument("--owner", default=None)
+    hb.add_argument("--token", default=None)
+
+    rp = sub.add_parser("reap")
+    rp.add_argument("--stale-after", required=True, help="staleness threshold (e.g. 1800, 30m, 2h)")
+    rp.add_argument("--json", action="store_true",
+                    help="read-only structured output (strict history validation, never exposes tokens)")
 
     st = sub.add_parser("status")
     st.add_argument("--json", action="store_true",
@@ -850,35 +1167,56 @@ def main(argv):
     t.add_argument("--task-id", required=True)
 
     k = sub.add_parser("conflicts")
-    k.add_argument("--scope", required=True)
+    k.add_argument("--scope", default=None)
+    k.add_argument("--intents", action="append", default=None)
     args = p.parse_args(argv)
     _team_mode()  # Validate even with an explicit ledger path, before any mutation.
-    if args.cmd == "status" and args.json:
-        global _FORCE_STRICT
+    if (args.cmd == "status" and args.json) or args.cmd == "reap":
         _FORCE_STRICT = True
         if _LEDGER_FALLBACK:
             _unknown("cannot resolve its shared git-common-dir (set an explicit SM_CLAIM_LEDGER outside git)")
 
-    if args.cmd in ("claim", "release", "steal", "token"):
+    if args.cmd in ("claim", "release", "steal", "token", "heartbeat"):
         if not _valid_task_id(args.task_id):
             sys.exit(f"invalid --task-id {args.task_id!r}: must match [A-Za-z0-9_-] and be 1-128 chars "
                       f"(no path separators, no null bytes, no empty string)")
         # before ANY lock/mkdir/write; strict history rejects blank owners, so never write one.
         # Valid owners are stored/compared exactly as given (no strip/normalization).
-        if args.cmd != "token" and not args.owner.strip():
+        if args.cmd in ("claim", "release", "steal") and not args.owner.strip():
             sys.exit("--owner must be non-blank")
+        if args.cmd == "heartbeat" and args.owner is not None and not args.owner.strip():
+            sys.exit("--owner must be non-blank")
+
+    stale_after_sec = None
+    if args.cmd == "reap":
+        stale_after_sec = _parse_duration_seconds(args.stale_after)
+        if stale_after_sec is None:
+            p.error(f"invalid --stale-after {args.stale_after!r}: expected positive duration like 1800, 30m, or 2h")
 
     scope = operation = None
     if args.cmd in ("claim", "steal", "conflicts") and getattr(args, "scope", None) is not None:
         scope, operation = _parse_scope(args.scope)
 
+    intents = []
+    if args.cmd in ("claim", "steal", "conflicts") and getattr(args, "intents", None):
+        try:
+            intents = _parse_intents(args.intents)
+        except ValueError as exc:
+            p.error(str(exc))
+
+    if args.cmd == "conflicts" and scope is None and not intents:
+        p.error("conflicts requires --scope and/or --intents")
+
     if args.cmd == "claim":
+        overlaps = []
         with _ledger_lock():   # read-check-append is atomic vs a concurrent claim/steal on the same task-id
             opened = open_claims()
             existing = opened.get(args.task_id)
             if existing is not None:
                 sys.exit(f"task-id {args.task_id} is already claimed by {existing['owner']} "
                          f"(since {existing.get('ts', '?')}) -- release it first, or --steal with a reason")
+            if intents:
+                overlaps = _find_intent_overlaps(intents, opened, exclude_task_id=args.task_id)
             ts = time.strftime("%Y-%m-%dT%H:%M:%S")
             # a real, unguessable secret -- --owner alone is just a human-readable label a bug or a
             # mislabeled caller could trivially repeat; this token is the actual release-time proof.
@@ -887,7 +1225,16 @@ def main(argv):
             if scope is not None:
                 rec["scope"] = scope
                 rec["operation"] = operation
+            if intents:
+                rec["intents"] = intents
             _append(rec)
+            _remove_heartbeat_if_present(args.task_id)
+        for ov in overlaps:
+            print(
+                f"WARNING: advisory intent collision on {ov['query_target']} ({ov['query_operation']}) "
+                f"with open claim [{ov['task_id']}] owner={ov['owner']} ({ov['open_target']}:{ov['open_operation']})",
+                file=sys.stderr,
+            )
         print(f"claimed {args.task_id} for {args.owner} token={token}")
 
     elif args.cmd == "release":
@@ -899,13 +1246,67 @@ def main(argv):
             if existing["owner"] != args.owner:
                 sys.exit(f"task-id {args.task_id} is claimed by {existing['owner']}, not {args.owner} "
                          f"-- refusing release (use --steal with a reason if this is a deliberate override)")
-            if existing.get("token") != args.token:
+            if not _tokens_match(existing.get("token"), args.token):
                 sys.exit(f"task-id {args.task_id}'s claim token does not match the supplied --token -- "
                          f"refusing release (wrong or missing token; use --steal with a reason if this is a "
                          f"deliberate override)")
             ts = time.strftime("%Y-%m-%dT%H:%M:%S")
             _append({"ev": "released", "task_id": args.task_id, "owner": args.owner, "ts": ts})
+            _remove_heartbeat_if_present(args.task_id)
         print(f"released {args.task_id}")
+
+    elif args.cmd == "heartbeat":
+        with _ledger_lock():
+            opened = open_claims()
+            existing = opened.get(args.task_id)
+            if existing is None:
+                sys.exit(f"no open claim for task-id {args.task_id} -- cannot record heartbeat")
+            if args.owner is not None and existing["owner"] != args.owner:
+                sys.exit(f"task-id {args.task_id} is claimed by {existing['owner']}, not {args.owner}")
+            if args.token is not None and not _tokens_match(existing.get("token"), args.token):
+                sys.exit(f"task-id {args.task_id}'s claim token does not match --token")
+            hb_ts, _hb_ep = _write_heartbeat(args.task_id, existing["owner"])
+        print(f"heartbeat {args.task_id} owner={existing['owner']} at={hb_ts}")
+
+    elif args.cmd == "reap":
+        opened = open_claims()
+        now_ep = int(time.time())
+        stale_list = []
+        for task_id, r in sorted(opened.items()):
+            claim_ep = _parse_claim_ts_epoch(r.get("ts"))
+            hb_info = _read_heartbeat_info(task_id, r["owner"], claim_ep)
+            if hb_info is not None:
+                last_ep = hb_info["epoch"]
+                last_ts = hb_info["ts"]
+            elif claim_ep is not None:
+                last_ep = claim_ep
+                last_ts = r.get("ts")
+            else:
+                # Unparseable timestamp: surface conservatively as stale so watchdog inspects it
+                last_ep = 0
+                last_ts = r.get("ts")
+            age = max(0, now_ep - last_ep)
+            if age >= stale_after_sec:
+                stale_list.append({
+                    "task_id": task_id,
+                    "owner": r["owner"],
+                    "claimed_at": r.get("ts"),
+                    "last_heartbeat_at": hb_info["ts"] if hb_info is not None else None,
+                    "last_seen_at": last_ts,
+                    "age_seconds": age,
+                })
+        if args.json:
+            print(json.dumps({"stale_after_seconds": stale_after_sec, "stale_claims": stale_list}, sort_keys=True))
+        else:
+            if not stale_list:
+                print("(no stale claims)", file=sys.stderr)
+            for sc in stale_list:
+                print(
+                    f"[{sc['task_id']}] STALE owner={sc['owner']} age={sc['age_seconds']}s "
+                    f"claimed_at={sc['claimed_at'] or '?'} last_seen={sc['last_seen_at'] or '?'} "
+                    f"(advisory only; verify runtime liveness before --steal)"
+                )
+        sys.exit(1 if stale_list else 0)
 
     elif args.cmd == "token":
         # read-only: the latest open claim's release token for a task-id, so a supervisor
@@ -921,10 +1322,13 @@ def main(argv):
         if not args.reason.strip():
             sys.exit("--reason must be non-empty -- steal is a human-supervised override and the ledger "
                       "must record why the claim was reclaimed")
+        overlaps = []
         with _ledger_lock():
             # Fold FRESH, inside the lock, right before deciding -- never trust an earlier snapshot.
             opened = open_claims()
             prev = opened.get(args.task_id)
+            if intents:
+                overlaps = _find_intent_overlaps(intents, opened, exclude_task_id=args.task_id)
             ts = time.strftime("%Y-%m-%dT%H:%M:%S")
             # steal itself needs no --token (it's the no-proof-required human-override escape hatch),
             # but the claim it OPENS is a normal new claim and needs its own fresh token too, or its new
@@ -934,13 +1338,21 @@ def main(argv):
                    "reason": args.reason}
             if prev is not None:
                 rec["previous_owner"] = prev["owner"]
-            # scope/operation NEVER carried forward from `prev` -- only from this steal call's own
-            # (possibly absent) --scope. The new owner's real intent may differ from what the claim it
-            # took over declared; a stolen claim starts unscoped unless the stealer says otherwise.
+            # scope/operation and intents NEVER carried forward from `prev` -- only from this steal call's own
+            # (possibly absent) flags.
             if scope is not None:
                 rec["scope"] = scope
                 rec["operation"] = operation
+            if intents:
+                rec["intents"] = intents
             _append(rec)
+            _remove_heartbeat_if_present(args.task_id)
+        for ov in overlaps:
+            print(
+                f"WARNING: advisory intent collision on {ov['query_target']} ({ov['query_operation']}) "
+                f"with open claim [{ov['task_id']}] owner={ov['owner']} ({ov['open_target']}:{ov['open_operation']})",
+                file=sys.stderr,
+            )
         if prev is not None:
             print(f"stole {args.task_id} from {prev['owner']} for {args.owner} token={token}: {args.reason}")
         else:
@@ -950,8 +1362,11 @@ def main(argv):
         # strict fold: any malformed/contradictory history already exited 3 (UNKNOWN) inside open_claims().
         claims = []
         for task_id, r in sorted(open_claims().items()):
-            claims.append({"task_id": task_id, "owner": r["owner"], "claimed_at": r.get("ts"),
-                           "event": r["ev"], "scope": r.get("scope"), "operation": r.get("operation")})
+            entry = {"task_id": task_id, "owner": r["owner"], "claimed_at": r.get("ts"),
+                     "event": r["ev"], "scope": r.get("scope"), "operation": r.get("operation")}
+            if "intents" in r:
+                entry["intents"] = r["intents"]
+            claims.append(entry)
         print(json.dumps({"claims": claims}, sort_keys=True))
 
     elif args.cmd in ("status", "list"):
@@ -962,19 +1377,37 @@ def main(argv):
             line = f"[{task_id}] owner={r['owner']} claimed_at={r.get('ts', '?')}"
             if "scope" in r and "operation" in r:  # omitted entirely for claims with no declared scope
                 line += f" scope={r['scope']} op={r['operation']}"
+            if isinstance(r.get("intents"), list) and r["intents"]:
+                int_s = ",".join(f"{i['target']}:{i['operation']}" for i in r["intents"] if isinstance(i, dict))
+                if int_s:
+                    line += f" intents={int_s}"
             print(line)
         if _BAD:  # surface corruption on stdout -- never fail open
             print(f"WARNING: {_BAD} malformed line(s) in {LEDGER} -- ledger may be corrupt; reconcile manually.")
 
     elif args.cmd == "conflicts":
         # read-only: no lock, same lock-free precedent status/list already use for open_claims().
-        opposite = DESTRUCTIVE if operation in ADDITIVE else ADDITIVE
-        hits = [r for r in open_claims().values()
-                if r.get("scope") == scope and r.get("operation") in opposite]
-        for r in hits:
-            print(json.dumps({"task_id": r["task_id"], "owner": r["owner"], "scope": r["scope"],
-                               "operation": r["operation"]}))
-        sys.exit(1 if hits else 0)
+        opened_now = open_claims()
+        hits_out = []
+        if scope is not None:
+            opposite = DESTRUCTIVE if operation in ADDITIVE else ADDITIVE
+            for r in opened_now.values():
+                if r.get("scope") == scope and r.get("operation") in opposite:
+                    hits_out.append({"task_id": r["task_id"], "owner": r["owner"], "scope": r["scope"],
+                                     "operation": r["operation"]})
+        if intents:
+            for ov in _find_intent_overlaps(intents, opened_now):
+                hits_out.append({
+                    "task_id": ov["task_id"],
+                    "owner": ov["owner"],
+                    "scope": ov["open_target"],
+                    "operation": ov["open_operation"],
+                    "query_target": ov["query_target"],
+                    "query_operation": ov["query_operation"],
+                })
+        for h in hits_out:
+            print(json.dumps(h))
+        sys.exit(1 if hits_out else 0)
 
     elif args.cmd == "selfcheck":
         recs = [{"ev": "claimed", "task_id": "t", "owner": "a", "ts": "1"},

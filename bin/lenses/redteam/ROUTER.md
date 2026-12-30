@@ -22,3 +22,4 @@ several. If none clearly apply but the change is security-sensitive, inject the 
 | [deserialization](deserialization.md) | untrusted bytes → objects/code | pickle / yaml / marshal, `readObject`, `unserialize`, prototype merge, `vm` |
 | [secrets-supply-chain](secrets-supply-chain.md) | leaked secrets, unsafe defaults, bad deps | config/secret handling, new or changed dependency, install scripts, TLS/CORS/debug flags |
 | [llm](llm.md) | attacks on prompt / agent / RAG code (OWASP LLM Top-10) | prompt building, tool/agent loops, RAG retrieval, model output feeding a sink |
+| [ci-workflows](ci-workflows.md) | CI/CD privilege escalation, expression injection, unpinned actions | `.github/workflows/*`, CI configs, `pull_request_target`, `GITHUB_TOKEN` permissions, build/release scripts |

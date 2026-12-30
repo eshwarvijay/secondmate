@@ -4,7 +4,8 @@
 #   1. base checker discipline (checker-prompt.md)   2. optional role lens(es)   3. verdict envelope
 #   4. optional verbatim raw spec/AC (--raw-spec)    5. your per-task addendum   6. the LIVE layer for THIS round
 # The LIVE layer auto-gathers `git diff <base>..HEAD` (pruned) + a prior-round verdict file, plus your focus note.
-#   launch-checker.sh --addendum-text "..." [--raw-spec FILE | --raw-spec-text "..."] [--lens redteam,qa] [--diff-base REF [--repo DIR]] [--live-text "..."]
+#   launch-checker.sh --addendum-text "..." [--raw-spec FILE | --raw-spec-text "..."] [--lens redteam,qa] [--auto-lenses [--auto-tier] [--write-lenses FILE]]
+#                              [--diff-base REF [--repo DIR]] [--live-text "..."]
 #                              [--tier T] [--model M] [--maker-model M] [--allow-light-checker --reason TEXT] [--thinking L] -- [extra args]
 # Env: SM_CHECKER_HARNESS(pi) SM_CHECKER_PROVIDER(amazon-bedrock) SM_CHECKER_THINKING(high)
 #      SM_CHECKER_PROMPT(<plugin>/bin/checker-prompt.md)
@@ -67,6 +68,23 @@ EOF
   echo "$out" | grep -aq 'RAW-FILE-AC-789'            || { echo "FAIL: --raw-spec file content not injected"; fails=1; }
   echo "$out" | grep -aq 'RAW-INLINE-AC-123'          || { echo "FAIL: --raw-spec-text content not injected"; fails=1; }
   rc=0; SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec --raw-spec /nonexistent-raw-spec-xyz -- -p q >/dev/null 2>&1 || rc=$?; [ "$rc" = 1 ] || { echo "FAIL: missing --raw-spec exit $rc (want 1)"; fails=1; }
+  # --auto-lenses: requires --diff-base; merges/deduplicates with explicit --lens; supports --write-lenses and --auto-tier.
+  rc=0; SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec --auto-lenses -- -p q >/dev/null 2>&1 || rc=$?; [ "$rc" = 2 ] || { echo "FAIL: --auto-lenses without --diff-base exit $rc (want 2)"; fails=1; }
+  mkdir -p "$t/.github/workflows"
+  printf 'on: pull_request_target\n' > "$t/.github/workflows/ci.yml"
+  git -C "$t" add -A; git -C "$t" commit -qm c3
+  out="$(SM_MODELS_CONFIG="$_mc/models.json" SM_CHECKER_MODEL= SM_MAKER_MODEL= SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec --repo "$t" --diff-base HEAD~1 --lens redteam/ci-workflows --auto-lenses --auto-tier --write-lenses "$t/lenses.csv" -- -p q 2>&1)" || { echo "FAIL: --auto-lenses dryrun errored"; fails=1; }
+  echo "$out" | grep -q "named lens 'redteam/ci-workflows'" || { echo "FAIL: --auto-lenses missing redteam/ci-workflows"; fails=1; }
+  [ "$(echo "$out" | grep -c "named lens 'redteam/ci-workflows'" || true)" = 1 ] || { echo "FAIL: --auto-lenses duplicated explicit redteam/ci-workflows"; fails=1; }
+  echo "$out" | grep -q 'application-inference-profile/selfcheck-sf-frontier' || { echo "FAIL: --auto-tier did not escalate CI change to critical"; fails=1; }
+  grep -q 'redteam/ci-workflows' "$t/lenses.csv" || { echo "FAIL: --write-lenses did not record routed lenses"; fails=1; }
+  # --write-lenses must succeed on /tmp/... (OS root symlink on macOS) and refuse repo-internal symlink dirs
+  _tmp_lenses="/tmp/sm-lenses-sc-$$.csv"
+  SM_MODELS_CONFIG="$_mc/models.json" SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec --repo "$t" --diff-base HEAD~1 --auto-lenses --write-lenses "$_tmp_lenses" -- -p q >/dev/null 2>&1 || { echo "FAIL: --write-lenses /tmp/... failed"; fails=1; }
+  unlink "$_tmp_lenses" 2>/dev/null || true
+  mkdir -p "$t/ext_dir"; ln -s "$t/ext_dir" "$t/sym_dir"
+  rc=0; SM_MODELS_CONFIG="$_mc/models.json" SM_CHECKER_DRYRUN=1 "$0" --addendum-text spec --repo "$t" --diff-base HEAD~1 --auto-lenses --write-lenses "$t/sym_dir/sub/lenses.csv" -- -p q >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 2 ] || { echo "FAIL: --write-lenses through repo symlink dir exit $rc (want 2)"; fails=1; }
   rm -rf "$t"
   # Tier-aware model resolution (bin/models.py): with a temp config in charge, the default tier, an
   # explicit tier, and an explicit --model KEY must each land the intended profile ARN in the command.
@@ -151,6 +169,7 @@ thinking="${SM_CHECKER_THINKING:-high}"
 prompt_explicit="${SM_CHECKER_PROMPT:-}"
 base_prompt="${prompt_explicit:-$SCRIPT_DIR/checker-prompt.md}"
 addendum_file="" addendum_text="" raw_spec_file="" raw_spec_text=""; lenses=()
+auto_lenses=0 auto_tier=0 write_lenses_file="" tier_explicit=0
 diff_base="" repo_dir="" live_text="" live_file=""
 scoped_rereview=0 fix_base="" artifact_file=""
 tier="normal" model_flag="" maker_flag="" allow_light=0 reason="" allow_override=0
@@ -161,6 +180,9 @@ while [ $# -gt 0 ]; do
     --raw-spec) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; raw_spec_file="$2"; shift 2;;
     --raw-spec-text) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; raw_spec_text="$2"; shift 2;;
     --lens) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; lenses+=("$2"); shift 2;;
+    --auto-lenses) auto_lenses=1; shift;;
+    --auto-tier) auto_tier=1; shift;;
+    --write-lenses) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; write_lenses_file="$2"; shift 2;;
     --diff-base) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; diff_base="$2"; shift 2;;
     --scoped-rereview) scoped_rereview=1; shift;;
     --fix-base) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; fix_base="$2"; shift 2;;
@@ -169,7 +191,7 @@ while [ $# -gt 0 ]; do
     --live-text) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; live_text="$2"; shift 2;;
     --live-file) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; live_file="$2"; shift 2;;
     --model) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; model_flag="$2"; shift 2;;
-    --tier) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; tier="$2"; shift 2;;
+    --tier) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; tier="$2"; tier_explicit=1; shift 2;;
     --maker-model) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; maker_flag="$2"; shift 2;;
     --allow-light-checker) allow_light=1; shift;;
     --reason) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; reason="$2"; shift 2;;
@@ -192,6 +214,21 @@ if [ -n "$artifact_file" ]; then
   if [ -z "$prompt_explicit" ]; then
     base_prompt="$SCRIPT_DIR/checker-research-prompt.md"
   fi
+fi
+
+repo_dir="${repo_dir:-$PWD}"
+if [ "$auto_lenses" = 1 ] || [ "$auto_tier" = 1 ]; then
+  [ -n "$diff_base" ] || { echo "--auto-lenses/--auto-tier requires --diff-base REF" >&2; exit 2; }
+  _route_json="$(python3 "$SCRIPT_DIR/route-lenses.py" --repo "$repo_dir" --base "$diff_base" --json)" || exit 2
+  if [ "$auto_lenses" = 1 ]; then
+    _routed_csv="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(",".join(d.get("lenses",[])))' "$_route_json")" || exit 2
+    [ -n "$_routed_csv" ] && lenses+=("$_routed_csv")
+  fi
+  _rec_tier="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("recommended_tier","normal"))' "$_route_json")" || exit 2
+  if [ "$auto_tier" = 1 ] && [ "$tier_explicit" = 0 ]; then
+    tier="$_rec_tier"
+  fi
+  echo "auto-lenses: routed=${_routed_csv:-none} recommended_tier=$_rec_tier effective_tier=$tier" >&2
 fi
 
 # Passthrough guard: pi's own --model/--provider given after `--` would silently override the tier-resolved checker
@@ -244,18 +281,87 @@ fi
 
 # Optional role lenses (--lens redteam,qa,...): specialized disciplines from bin/lenses/, on top of the base. Fail loud on unknown.
 lens_args=()
+_dedup_lenses=()
+_seen_lenses=","
 for _l in "${lenses[@]:-}"; do
   [ -n "$_l" ] || continue
   IFS=',' read -ra _names <<< "$_l"
   for _n in "${_names[@]}"; do
+    [ -n "$_n" ] || continue
+    case "$_seen_lenses" in *,"$_n",*) continue ;; esac
+    _seen_lenses="${_seen_lenses}${_n},"
     _lf="$SCRIPT_DIR/lenses/$_n.md"
     [ -f "$_lf" ] || { echo "unknown lens: $_n (looked for $_lf). Available: $( (cd "$SCRIPT_DIR/lenses" 2>/dev/null && find . -name '*.md' ! -name 'ROUTER.md' | sed 's|^\./||;s|\.md$||') | tr '\n' ' ')" >&2; exit 2; }
+    _dedup_lenses+=("$_n")
     # Inject lens content with explicit name so checker can report lens_coverage
     lens_content="$(cat "$_lf")"
     lens_args+=(--append-system-prompt "You are being evaluated against the named lens '$_n'. If your envelope includes a lens_coverage field, report this lens by this exact string.")
     lens_args+=(--append-system-prompt "$lens_content")
   done
 done
+if [ -n "$write_lenses_file" ]; then
+  python3 - "$write_lenses_file" "$(IFS=','; echo "${_dedup_lenses[*]:-}")" <<'PYEOF' || { echo "could not safely write --write-lenses: $write_lenses_file" >&2; exit 2; }
+import os, pathlib, stat, sys, tempfile
+raw_dst, csv_val = sys.argv[1], sys.argv[2]
+if not raw_dst or "\x00" in raw_dst:
+    raise SystemExit("invalid destination")
+abs_dst = os.path.normpath(os.path.abspath(raw_dst))
+parent_abs = os.path.dirname(abs_dst) or "/"
+leaf_name = os.path.basename(abs_dst)
+if leaf_name in ("", ".", ".."):
+    raise SystemExit("invalid destination filename")
+
+# Walk parent components from `/` via lstat: allow ONLY depth-1 OS root symlinks (/tmp, /var, /etc),
+# rejecting ANY other symlink anywhere (both inside and outside --repo, case-insensitively).
+os_roots = {"/tmp", "/var", "/etc"}
+parts = pathlib.Path(parent_abs).parts
+cur = parts[0]
+missing_parts = []
+in_missing = False
+for idx, seg in enumerate(parts[1:], start=1):
+    if in_missing:
+        missing_parts.append(seg)
+        continue
+    cand = os.path.join(cur, seg)
+    try:
+        st = os.lstat(cand)
+    except FileNotFoundError:
+        in_missing = True
+        missing_parts.append(seg)
+        continue
+    if stat.S_ISLNK(st.st_mode):
+        if idx == 1 and cand.casefold() in os_roots and os.path.isdir(cand):
+            cur = os.path.realpath(cand)
+            continue
+        raise SystemExit(f"symlink component refused: {cand}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"non-directory component refused: {cand}")
+    cur = cand
+
+real_cur = os.path.realpath(cur)
+for seg in missing_parts:
+    real_cur = os.path.join(real_cur, seg)
+    os.mkdir(real_cur, 0o700)
+
+final_dst = os.path.join(real_cur, leaf_name)
+if os.path.lexists(final_dst):
+    st_f = os.lstat(final_dst)
+    if stat.S_ISLNK(st_f.st_mode) or not stat.S_ISREG(st_f.st_mode):
+        raise SystemExit("symlink or non-regular target refused")
+
+fd, tmp = tempfile.mkstemp(dir=real_cur, prefix=".lenses.", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(csv_val + "\n")
+    os.replace(tmp, final_dst)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PYEOF
+fi
 
 # Per-run nonce for untrusted data delimiters so embedded text cannot spoof closing tags.
 _sm_nonce="n_$(LC_ALL=C od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
