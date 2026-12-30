@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1038 436" role="img" aria-label="Adaptive Supervisor routing across Surgical fast lane, read-only Spike and Audit lane, Hard and Critical Plan-of-3 lane, and Round-3 clean-slate oscillation pivot."><style>
+    .bg { fill: #F4F5F7; stroke: #CFD4DC; stroke-width: 1; shape-rendering: crispEdges; }
+    .context, .external, .message, .hot, .cool, .verified, .dropped-box {
+      stroke-width: 1;
+      shape-rendering: crispEdges;
+      vector-effect: non-scaling-stroke;
+    }
+    .context { fill: none; stroke: #1D4ED8; }
+    .external { fill: none; stroke: #8C929D; stroke-dasharray: 4 3; }
+    .message { fill: rgba(20, 23, 28, 0.038); stroke: rgba(29, 32, 37, 0.15); }
+    .dropped-box { fill: none; stroke: #8C929D; stroke-dasharray: 4 3; }
+    .hot { fill: rgba(224, 79, 40, 0.11); stroke: #E04F28; }
+    .cool { fill: rgba(29, 78, 216, 0.10); stroke: #1D4ED8; }
+    .verified { fill: rgba(22, 121, 75, 0.11); stroke: #16794B; }
+    .wire, .wire-tip { fill: none; stroke: #8C929D; stroke-width: 1; vector-effect: non-scaling-stroke; }
+    .note { fill: rgba(20, 23, 28, 0.038); stroke: #7B818C; stroke-width: 1; }
+    .fold { fill: none; stroke: #7B818C; stroke-width: 1; }
+    .note.hot, .fold.hot { stroke: #E04F28; fill: rgba(224, 79, 40, 0.11); }
+    .note.cool, .fold.cool { stroke: #1D4ED8; fill: rgba(29, 78, 216, 0.10); }
+    .note.verified, .fold.verified { stroke: #16794B; fill: rgba(22, 121, 75, 0.11); }
+    .fold.hot, .fold.cool, .fold.verified { fill: none; }
+    .rule { fill: none; stroke: #7B818C; stroke-width: 1.2; }
+    .signal { fill: none; stroke-width: 1.5; stroke-dasharray: 100 100; }
+    .signal.tip { stroke-dasharray: none; }
+    .sig-orange .signal { stroke: #E04F28; }
+    .sig-blue .signal { stroke: #1D4ED8; }
+    .sig-green .signal { stroke: #16794B; }
+    text {
+      font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12px;
+      fill: #1D2025;
+      dominant-baseline: central;
+      text-anchor: middle;
+    }
+    .node {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 15px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      fill: #1D2025;
+    }
+    .sub {
+      font-size: 11px;
+      fill: #5C626C;
+    }
+    .code {
+      text-anchor: start;
+      font-size: 12px;
+    }
+    .muted-cell {
+      fill: #5C626C;
+      font-size: 11.5px;
+    }
+    .anim { animation-duration: 14.5s; animation-timing-function: cubic-bezier(0.23, 1, 0.32, 1); animation-iteration-count: infinite; }
+    @media (prefers-reduced-motion: reduce) {
+      .anim { animation: none !important; }
+      .rm-show { opacity: 1 !important; stroke-dashoffset: 0 !important; transform: none !important; }
+      .rm-hide { opacity: 0 !important; }
+    }
+    @keyframes ad-top {0%, 2.00% { opacity: 0; }6.00%, 92.00% { opacity: 1.0; }97.00%, 100% { opacity: 0; }}
+@keyframes ad-ch1 {0%, 32.00% { opacity: 0; }36.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes ad-ch2 {0%, 48.00% { opacity: 0; }52.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes ad-ch3 {0%, 74.00% { opacity: 0; }78.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes ad-ch4 {0%, 84.00% { opacity: 0; }88.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes ad-l1-1 {0%, 10.00% { opacity: 0; }14.00%, 34.00% { opacity: 1.0; }38.00%, 100% { opacity: 0; }}
+@keyframes ad-l1-2 {0%, 16.00% { opacity: 0; }20.00%, 34.00% { opacity: 1.0; }38.00%, 100% { opacity: 0; }}
+@keyframes ad-l1-3 {0%, 22.00% { opacity: 0; }26.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes ad-d0-g {0%, 5.70% { opacity: 0; }6.40%, 16.00% { opacity: 1; }19.00%, 100% { opacity: 0; }}
+@keyframes ad-d0-p {0%, 6.00% { stroke-dashoffset: 100; }11.00%, 19.00% { stroke-dashoffset: 0; }19.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes ad-d0-t {0%, 10.10% { opacity: 0; }11.00%, 16.00% { opacity: 1; }19.00%, 100% { opacity: 0; }}
+@keyframes ad-u0-g {0%, 27.70% { opacity: 0; }28.40%, 39.00% { opacity: 1; }43.00%, 100% { opacity: 0; }}
+@keyframes ad-u0-p {0%, 28.00% { stroke-dashoffset: 100; }33.00%, 43.00% { stroke-dashoffset: 0; }43.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes ad-u0-t {0%, 32.10% { opacity: 0; }33.00%, 39.00% { opacity: 1; }43.00%, 100% { opacity: 0; }}
+@keyframes ad-l2-1 {0%, 12.00% { opacity: 0; }16.00%, 48.00% { opacity: 1.0; }52.00%, 100% { opacity: 0; }}
+@keyframes ad-l2-2 {0%, 24.00% { opacity: 0; }28.00%, 48.00% { opacity: 1.0; }52.00%, 100% { opacity: 0; }}
+@keyframes ad-l2-3 {0%, 36.00% { opacity: 0; }40.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes ad-d1-g {0%, 7.70% { opacity: 0; }8.40%, 18.00% { opacity: 1; }21.00%, 100% { opacity: 0; }}
+@keyframes ad-d1-p {0%, 8.00% { stroke-dashoffset: 100; }13.00%, 21.00% { stroke-dashoffset: 0; }21.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes ad-d1-t {0%, 12.10% { opacity: 0; }13.00%, 18.00% { opacity: 1; }21.00%, 100% { opacity: 0; }}
+@keyframes ad-u1-g {0%, 43.70% { opacity: 0; }44.40%, 55.00% { opacity: 1; }59.00%, 100% { opacity: 0; }}
+@keyframes ad-u1-p {0%, 44.00% { stroke-dashoffset: 100; }49.00%, 59.00% { stroke-dashoffset: 0; }59.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes ad-u1-t {0%, 48.10% { opacity: 0; }49.00%, 55.00% { opacity: 1; }59.00%, 100% { opacity: 0; }}
+@keyframes ad-l3-1 {0%, 15.00% { opacity: 0; }19.00%, 74.00% { opacity: 1.0; }78.00%, 100% { opacity: 0; }}
+@keyframes ad-l3-2 {0%, 34.00% { opacity: 0; }38.00%, 66.00% { opacity: 1.0; }70.00%, 100% { opacity: 0; }}
+@keyframes ad-l3-3 {0%, 62.00% { opacity: 0; }66.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes ad-d2-g {0%, 9.70% { opacity: 0; }10.40%, 20.00% { opacity: 1; }23.00%, 100% { opacity: 0; }}
+@keyframes ad-d2-p {0%, 10.00% { stroke-dashoffset: 100; }15.00%, 23.00% { stroke-dashoffset: 0; }23.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes ad-d2-t {0%, 14.10% { opacity: 0; }15.00%, 20.00% { opacity: 1; }23.00%, 100% { opacity: 0; }}
+@keyframes ad-u2-g {0%, 69.70% { opacity: 0; }70.40%, 82.00% { opacity: 1; }86.00%, 100% { opacity: 0; }}
+@keyframes ad-u2-p {0%, 70.00% { stroke-dashoffset: 100; }75.00%, 86.00% { stroke-dashoffset: 0; }86.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes ad-u2-t {0%, 74.10% { opacity: 0; }75.00%, 82.00% { opacity: 1; }86.00%, 100% { opacity: 0; }}
+@keyframes ad-l4-1 {0%, 28.00% { opacity: 0; }32.00%, 54.00% { opacity: 1.0; }58.00%, 100% { opacity: 0; }}
+@keyframes ad-l4-2 {0%, 54.00% { opacity: 0; }58.00%, 84.00% { opacity: 1.0; }88.00%, 100% { opacity: 0; }}
+@keyframes ad-l4-3 {0%, 70.00% { opacity: 0; }74.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes ad-d3-g {0%, 11.70% { opacity: 0; }12.40%, 22.00% { opacity: 1; }25.00%, 100% { opacity: 0; }}
+@keyframes ad-d3-p {0%, 12.00% { stroke-dashoffset: 100; }17.00%, 25.00% { stroke-dashoffset: 0; }25.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes ad-d3-t {0%, 16.10% { opacity: 0; }17.00%, 22.00% { opacity: 1; }25.00%, 100% { opacity: 0; }}
+@keyframes ad-u3-g {0%, 79.70% { opacity: 0; }80.40%, 91.00% { opacity: 1; }95.00%, 100% { opacity: 0; }}
+@keyframes ad-u3-p {0%, 80.00% { stroke-dashoffset: 100; }85.00%, 95.00% { stroke-dashoffset: 0; }95.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes ad-u3-t {0%, 84.10% { opacity: 0; }85.00%, 91.00% { opacity: 1; }95.00%, 100% { opacity: 0; }}
+    </style><rect class="bg" x="0.5" y="0.5" width="1037" height="435"/><text class="node" x="519" y="30">Adaptive Supervisor</text><rect class="context" x="314.5" y="52.5" width="410" height="102"/><rect class="message" x="326.5" y="62.5" width="386" height="36"/><rect class="cool anim rm-show" x="326.5" y="62.5" width="386" height="36" style="opacity:0;animation-name:ad-top"/><text x="519" y="80">classify(goal) · gate-kernel.verify_diff()</text><rect class="message" x="326.5" y="106.5" width="90" height="36"/><rect class="cool anim rm-show" x="326.5" y="106.5" width="90" height="36" style="opacity:0;animation-name:ad-ch1"/><text x="371" y="124">fast ✓</text><rect class="message" x="424.5" y="106.5" width="90" height="36"/><rect class="cool anim rm-show" x="424.5" y="106.5" width="90" height="36" style="opacity:0;animation-name:ad-ch2"/><text x="469" y="124">report ✓</text><rect class="message" x="522.5" y="106.5" width="90" height="36"/><rect class="verified anim rm-show" x="522.5" y="106.5" width="90" height="36" style="opacity:0;animation-name:ad-ch3"/><text x="567" y="124">held ✓</text><rect class="message" x="620.5" y="106.5" width="90" height="36"/><rect class="verified anim rm-show" x="620.5" y="106.5" width="90" height="36" style="opacity:0;animation-name:ad-ch4"/><text x="665" y="124">pivoted ✓</text><rect class="context" x="22.5" y="220.5" width="232" height="160"/><text class="node" x="138" y="406">Surgical</text><rect class="message" x="32.5" y="232.5" width="212" height="36"/><rect class="cool anim rm-hide" x="32.5" y="232.5" width="212" height="36" style="opacity:0;animation-name:ad-l1-1"/><text x="138" y="250">1-file edit · no committee</text><rect class="message" x="32.5" y="278.5" width="212" height="36"/><rect class="cool anim rm-hide" x="32.5" y="278.5" width="212" height="36" style="opacity:0;animation-name:ad-l1-2"/><text x="138" y="296">fast rival check</text><rect class="message" x="32.5" y="324.5" width="212" height="36"/><rect class="cool anim rm-show" x="32.5" y="324.5" width="212" height="36" style="opacity:0;animation-name:ad-l1-3"/><text x="138" y="342">escalate if auth/sink hit</text><path class="wire" transform="translate(.5 .5)" d="M348 155V170H130V219"/><path class="wire-tip" transform="translate(.5 .5)" d="M126 215L130 219L134 215"/><g class="sig-blue anim rm-hide" style="opacity:0;animation-name:ad-d0-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M348 155V170H130V219" pathLength="100" style="stroke-dashoffset:100;animation-name:ad-d0-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M126 215L130 219L134 215" style="opacity:0;animation-name:ad-d0-t"/></g><path class="wire" transform="translate(.5 .5)" d="M148 219V184H364V155"/><path class="wire-tip" transform="translate(.5 .5)" d="M360 159L364 155L368 159"/><g class="sig-blue anim rm-hide" style="opacity:0;animation-name:ad-u0-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M148 219V184H364V155" pathLength="100" style="stroke-dashoffset:100;animation-name:ad-u0-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M360 159L364 155L368 159" style="opacity:0;animation-name:ad-u0-t"/></g><rect class="external" x="276.5" y="220.5" width="232" height="160"/><text class="node" x="392" y="406">Spike &amp; Audit (read-only)</text><rect class="message" x="286.5" y="232.5" width="212" height="36"/><rect class="cool anim rm-hide" x="286.5" y="232.5" width="212" height="36" style="opacity:0;animation-name:ad-l2-1"/><text x="392" y="250">no worktree · read-only</text><rect class="message" x="286.5" y="278.5" width="212" height="36"/><rect class="cool anim rm-hide" x="286.5" y="278.5" width="212" height="36" style="opacity:0;animation-name:ad-l2-2"/><text x="392" y="296">cross-check claims &amp; code</text><rect class="message" x="286.5" y="324.5" width="212" height="36"/><rect class="cool anim rm-show" x="286.5" y="324.5" width="212" height="36" style="opacity:0;animation-name:ad-l2-3"/><text x="392" y="342">emit SM_DONE_REPORT</text><path class="wire" transform="translate(.5 .5)" d="M456 155V184H384V219"/><path class="wire-tip" transform="translate(.5 .5)" d="M380 215L384 219L388 215"/><g class="sig-blue anim rm-hide" style="opacity:0;animation-name:ad-d1-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M456 155V184H384V219" pathLength="100" style="stroke-dashoffset:100;animation-name:ad-d1-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M380 215L384 219L388 215" style="opacity:0;animation-name:ad-d1-t"/></g><path class="wire" transform="translate(.5 .5)" d="M402 219V198H472V155"/><path class="wire-tip" transform="translate(.5 .5)" d="M468 159L472 155L476 159"/><g class="sig-blue anim rm-hide" style="opacity:0;animation-name:ad-u1-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M402 219V198H472V155" pathLength="100" style="stroke-dashoffset:100;animation-name:ad-u1-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M468 159L472 155L476 159" style="opacity:0;animation-name:ad-u1-t"/></g><rect class="context" x="530.5" y="220.5" width="232" height="160"/><text class="node" x="646" y="406">Hard &amp; Critical</text><rect class="message" x="540.5" y="232.5" width="212" height="36"/><rect class="cool anim rm-hide" x="540.5" y="232.5" width="212" height="36" style="opacity:0;animation-name:ad-l3-1"/><text x="646" y="250">Plan-of-3 / 6-model blind</text><rect class="message" x="540.5" y="278.5" width="212" height="36"/><rect class="hot anim rm-hide" x="540.5" y="278.5" width="212" height="36" style="opacity:0;animation-name:ad-l3-2"/><text x="646" y="296">redteam · contract · mutants</text><rect class="message" x="540.5" y="324.5" width="212" height="36"/><rect class="verified anim rm-show" x="540.5" y="324.5" width="212" height="36" style="opacity:0;animation-name:ad-l3-3"/><text x="646" y="342">verify-gate + SHA hold</text><path class="wire" transform="translate(.5 .5)" d="M582 155V184H654V219"/><path class="wire-tip" transform="translate(.5 .5)" d="M650 215L654 219L658 215"/><g class="sig-blue anim rm-hide" style="opacity:0;animation-name:ad-d2-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M582 155V184H654V219" pathLength="100" style="stroke-dashoffset:100;animation-name:ad-d2-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M650 215L654 219L658 215" style="opacity:0;animation-name:ad-d2-t"/></g><path class="wire" transform="translate(.5 .5)" d="M636 219V198H566V155"/><path class="wire-tip" transform="translate(.5 .5)" d="M562 159L566 155L570 159"/><g class="sig-green anim rm-show" style="opacity:0;animation-name:ad-u2-g"><path class="signal anim rm-show" transform="translate(.5 .5)" d="M636 219V198H566V155" pathLength="100" style="stroke-dashoffset:100;animation-name:ad-u2-p"/><path class="signal tip anim rm-show" transform="translate(.5 .5)" d="M562 159L566 155L570 159" style="opacity:0;animation-name:ad-u2-t"/></g><rect class="context" x="784.5" y="220.5" width="232" height="160"/><text class="node" x="900" y="406">Round-3 Pivot</text><rect class="dropped-box" x="794.5" y="232.5" width="212" height="36"/><rect class="hot anim rm-hide" x="794.5" y="232.5" width="212" height="36" style="opacity:0;animation-name:ad-l4-1"/><text x="900" y="250">patch A -&gt; B -&gt; A loop</text><rect class="message" x="794.5" y="278.5" width="212" height="36"/><rect class="cool anim rm-hide" x="794.5" y="278.5" width="212" height="36" style="opacity:0;animation-name:ad-l4-2"/><text x="900" y="296">forward clean-slate commit</text><rect class="message" x="794.5" y="324.5" width="212" height="36"/><rect class="verified anim rm-show" x="794.5" y="324.5" width="212" height="36" style="opacity:0;animation-name:ad-l4-3"/><text x="900" y="342">KNOWN FALSE ledger -&gt; PASS</text><path class="wire" transform="translate(.5 .5)" d="M690 155V170H908V219"/><path class="wire-tip" transform="translate(.5 .5)" d="M904 215L908 219L912 215"/><g class="sig-orange anim rm-hide" style="opacity:0;animation-name:ad-d3-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M690 155V170H908V219" pathLength="100" style="stroke-dashoffset:100;animation-name:ad-d3-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M904 215L908 219L912 215" style="opacity:0;animation-name:ad-d3-t"/></g><path class="wire" transform="translate(.5 .5)" d="M890 219V184H674V155"/><path class="wire-tip" transform="translate(.5 .5)" d="M670 159L674 155L678 159"/><g class="sig-green anim rm-show" style="opacity:0;animation-name:ad-u3-g"><path class="signal anim rm-show" transform="translate(.5 .5)" d="M890 219V184H674V155" pathLength="100" style="stroke-dashoffset:100;animation-name:ad-u3-p"/><path class="signal tip anim rm-show" transform="translate(.5 .5)" d="M670 159L674 155L678 159" style="opacity:0;animation-name:ad-u3-t"/></g></svg>

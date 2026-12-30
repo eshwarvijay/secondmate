@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1038 424" role="img" aria-label="secondmate rival maker and checker loop: Supervisor isolates Maker in a git worktree, Rival Checker catches negative seats in Round 1, Maker commits a guard and regression test in Round 2, Verify Gate checks exact SHA, and Hold waits for human approval before merge."><style>
+    .bg { fill: #F4F5F7; stroke: #CFD4DC; stroke-width: 1; shape-rendering: crispEdges; }
+    .context, .external, .message, .hot, .cool, .verified, .dropped-box {
+      stroke-width: 1;
+      shape-rendering: crispEdges;
+      vector-effect: non-scaling-stroke;
+    }
+    .context { fill: none; stroke: #1D4ED8; }
+    .external { fill: none; stroke: #8C929D; stroke-dasharray: 4 3; }
+    .message { fill: rgba(20, 23, 28, 0.038); stroke: rgba(29, 32, 37, 0.15); }
+    .dropped-box { fill: none; stroke: #8C929D; stroke-dasharray: 4 3; }
+    .hot { fill: rgba(224, 79, 40, 0.11); stroke: #E04F28; }
+    .cool { fill: rgba(29, 78, 216, 0.10); stroke: #1D4ED8; }
+    .verified { fill: rgba(22, 121, 75, 0.11); stroke: #16794B; }
+    .wire, .wire-tip { fill: none; stroke: #8C929D; stroke-width: 1; vector-effect: non-scaling-stroke; }
+    .note { fill: rgba(20, 23, 28, 0.038); stroke: #7B818C; stroke-width: 1; }
+    .fold { fill: none; stroke: #7B818C; stroke-width: 1; }
+    .note.hot, .fold.hot { stroke: #E04F28; fill: rgba(224, 79, 40, 0.11); }
+    .note.cool, .fold.cool { stroke: #1D4ED8; fill: rgba(29, 78, 216, 0.10); }
+    .note.verified, .fold.verified { stroke: #16794B; fill: rgba(22, 121, 75, 0.11); }
+    .fold.hot, .fold.cool, .fold.verified { fill: none; }
+    .rule { fill: none; stroke: #7B818C; stroke-width: 1.2; }
+    .signal { fill: none; stroke-width: 1.5; stroke-dasharray: 100 100; }
+    .signal.tip { stroke-dasharray: none; }
+    .sig-orange .signal { stroke: #E04F28; }
+    .sig-blue .signal { stroke: #1D4ED8; }
+    .sig-green .signal { stroke: #16794B; }
+    text {
+      font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12px;
+      fill: #1D2025;
+      dominant-baseline: central;
+      text-anchor: middle;
+    }
+    .node {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 15px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      fill: #1D2025;
+    }
+    .sub {
+      font-size: 11px;
+      fill: #5C626C;
+    }
+    .code {
+      text-anchor: start;
+      font-size: 12px;
+    }
+    .muted-cell {
+      fill: #5C626C;
+      font-size: 11.5px;
+    }
+    .anim { animation-duration: 14.0s; animation-timing-function: cubic-bezier(0.23, 1, 0.32, 1); animation-iteration-count: infinite; }
+    @media (prefers-reduced-motion: reduce) {
+      .anim { animation: none !important; }
+      .rm-show { opacity: 1 !important; stroke-dashoffset: 0 !important; transform: none !important; }
+      .rm-hide { opacity: 0 !important; }
+    }
+    @keyframes rl-c1 {0%, 2.00% { opacity: 0; }5.00%, 22.00% { opacity: 1.0; }26.00%, 100% { opacity: 0; }}
+@keyframes rl-c2 {0%, 18.00% { opacity: 0; }22.00%, 62.00% { opacity: 1.0; }66.00%, 100% { opacity: 0; }}
+@keyframes rl-c3 {0%, 62.00% { opacity: 0; }66.00%, 80.00% { opacity: 1.0; }84.00%, 100% { opacity: 0; }}
+@keyframes rl-c4 {0%, 78.00% { opacity: 0; }82.00%, 95.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes rl-r1-hot {0%, 30.00% { opacity: 0; }33.00%, 49.00% { opacity: 1.0; }53.00%, 100% { opacity: 0; }}
+@keyframes rl-r2-cool {0%, 56.00% { opacity: 0; }60.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes rl-gate-ok {0%, 68.00% { opacity: 0; }72.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes rl-hold-ok {0%, 80.00% { opacity: 0; }84.00%, 95.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes rl-m1 {0%, 8.00% { opacity: 0; }12.00%, 24.00% { opacity: 1.0; }28.00%, 100% { opacity: 0; }}
+@keyframes rl-m2 {0%, 42.00% { opacity: 0; }46.00%, 64.00% { opacity: 1.0; }68.00%, 100% { opacity: 0; }}
+@keyframes rl-ck-lens {0%, 21.00% { opacity: 0; }24.00%, 62.00% { opacity: 1.0; }66.00%, 100% { opacity: 0; }}
+@keyframes rl-ck-fail {0%, 26.00% { opacity: 0; }30.00%, 48.00% { opacity: 1.0; }52.00%, 100% { opacity: 0; }}
+@keyframes rl-ck-pass {0%, 55.00% { opacity: 0; }59.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes rl-g1 {0%, 64.00% { opacity: 0; }68.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes rl-g2 {0%, 69.00% { opacity: 0; }73.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes rl-g3 {0%, 75.00% { opacity: 0; }79.00%, 94.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes rl-g4 {0%, 82.00% { opacity: 0; }86.00%, 95.00% { opacity: 1.0; }98.00%, 100% { opacity: 0; }}
+@keyframes rl-s1-g {0%, 3.70% { opacity: 0; }4.40%, 14.00% { opacity: 1; }17.00%, 100% { opacity: 0; }}
+@keyframes rl-s1-p {0%, 4.00% { stroke-dashoffset: 100; }9.00%, 17.00% { stroke-dashoffset: 0; }17.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes rl-s1-t {0%, 8.10% { opacity: 0; }9.00%, 14.00% { opacity: 1; }17.00%, 100% { opacity: 0; }}
+@keyframes rl-s2-g {0%, 13.70% { opacity: 0; }14.40%, 22.00% { opacity: 1; }25.00%, 100% { opacity: 0; }}
+@keyframes rl-s2-p {0%, 14.00% { stroke-dashoffset: 100; }18.00%, 25.00% { stroke-dashoffset: 0; }25.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes rl-s2-t {0%, 17.28% { opacity: 0; }18.00%, 22.00% { opacity: 1; }25.00%, 100% { opacity: 0; }}
+@keyframes rl-s5-g {0%, 36.70% { opacity: 0; }37.40%, 47.00% { opacity: 1; }50.00%, 100% { opacity: 0; }}
+@keyframes rl-s5-p {0%, 37.00% { stroke-dashoffset: 100; }42.00%, 50.00% { stroke-dashoffset: 0; }50.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes rl-s5-t {0%, 41.10% { opacity: 0; }42.00%, 47.00% { opacity: 1; }50.00%, 100% { opacity: 0; }}
+@keyframes rl-s6-g {0%, 47.70% { opacity: 0; }48.40%, 57.00% { opacity: 1; }60.00%, 100% { opacity: 0; }}
+@keyframes rl-s6-p {0%, 48.00% { stroke-dashoffset: 100; }52.00%, 60.00% { stroke-dashoffset: 0; }60.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes rl-s6-t {0%, 51.28% { opacity: 0; }52.00%, 57.00% { opacity: 1; }60.00%, 100% { opacity: 0; }}
+@keyframes rl-s3-g {0%, 18.70% { opacity: 0; }19.40%, 27.00% { opacity: 1; }30.00%, 100% { opacity: 0; }}
+@keyframes rl-s3-p {0%, 19.00% { stroke-dashoffset: 100; }23.00%, 30.00% { stroke-dashoffset: 0; }30.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes rl-s3-t {0%, 22.28% { opacity: 0; }23.00%, 27.00% { opacity: 1; }30.00%, 100% { opacity: 0; }}
+@keyframes rl-s4-g {0%, 28.70% { opacity: 0; }29.40%, 41.00% { opacity: 1; }45.00%, 100% { opacity: 0; }}
+@keyframes rl-s4-p {0%, 29.00% { stroke-dashoffset: 100; }34.00%, 45.00% { stroke-dashoffset: 0; }45.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes rl-s4-t {0%, 33.10% { opacity: 0; }34.00%, 41.00% { opacity: 1; }45.00%, 100% { opacity: 0; }}
+@keyframes rl-s7-g {0%, 50.70% { opacity: 0; }51.40%, 59.00% { opacity: 1; }62.00%, 100% { opacity: 0; }}
+@keyframes rl-s7-p {0%, 51.00% { stroke-dashoffset: 100; }55.00%, 62.00% { stroke-dashoffset: 0; }62.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes rl-s7-t {0%, 54.28% { opacity: 0; }55.00%, 59.00% { opacity: 1; }62.00%, 100% { opacity: 0; }}
+@keyframes rl-s8-g {0%, 57.70% { opacity: 0; }58.40%, 70.00% { opacity: 1; }74.00%, 100% { opacity: 0; }}
+@keyframes rl-s8-p {0%, 58.00% { stroke-dashoffset: 100; }63.00%, 74.00% { stroke-dashoffset: 0; }74.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes rl-s8-t {0%, 62.10% { opacity: 0; }63.00%, 70.00% { opacity: 1; }74.00%, 100% { opacity: 0; }}
+@keyframes rl-s9-g {0%, 61.70% { opacity: 0; }62.40%, 76.00% { opacity: 1; }80.00%, 100% { opacity: 0; }}
+@keyframes rl-s9-p {0%, 62.00% { stroke-dashoffset: 100; }66.00%, 80.00% { stroke-dashoffset: 0; }80.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes rl-s9-t {0%, 65.28% { opacity: 0; }66.00%, 76.00% { opacity: 1; }80.00%, 100% { opacity: 0; }}
+@keyframes rl-s10-g {0%, 63.70% { opacity: 0; }64.40%, 82.00% { opacity: 1; }86.00%, 100% { opacity: 0; }}
+@keyframes rl-s10-p {0%, 64.00% { stroke-dashoffset: 100; }70.00%, 86.00% { stroke-dashoffset: 0; }86.20%, 100% { stroke-dashoffset: 100; }}
+@keyframes rl-s10-t {0%, 68.92% { opacity: 0; }70.00%, 82.00% { opacity: 1; }86.00%, 100% { opacity: 0; }}
+    </style><rect class="bg" x="0.5" y="0.5" width="1037" height="423"/><text class="node" x="196" y="38">Supervisor</text><rect class="context" x="28.5" y="64.5" width="336" height="328"/><rect class="message" x="40.5" y="76.5" width="312" height="136"/><rect class="cool anim rm-hide" x="48.5" y="84.5" width="296" height="25" style="opacity:0;animation-name:rl-c1"/><text class="code" x="56" y="96">wt = worktree.isolate(base)</text><rect class="hot anim rm-hide" x="48.5" y="115.5" width="296" height="25" style="opacity:0;animation-name:rl-c2"/><text class="code" x="56" y="127">v = rival_checker(wt.diff)</text><rect class="cool anim rm-hide" x="48.5" y="146.5" width="296" height="25" style="opacity:0;animation-name:rl-c3"/><text class="code" x="56" y="158">gate.verify(wt, sha=&#x27;9f4c21e&#x27;)</text><rect class="verified anim rm-show" x="48.5" y="177.5" width="296" height="25" style="opacity:0;animation-name:rl-c4"/><text class="code" x="56" y="189">hold.approve(&#x27;9f4c21e&#x27;) -&gt; merge</text><rect class="dropped-box" x="40.5" y="226.5" width="150" height="36"/><rect class="hot anim rm-hide" x="40.5" y="226.5" width="150" height="36" style="opacity:0;animation-name:rl-r1-hot"/><text x="115" y="244">d1 · R1 FAIL</text><rect class="message" x="202.5" y="226.5" width="150" height="36"/><rect class="cool anim rm-show" x="202.5" y="226.5" width="150" height="36" style="opacity:0;animation-name:rl-r2-cool"/><text x="277" y="244">d2 · R2 PASS</text><rect class="message" x="40.5" y="274.5" width="312" height="44"/><rect class="verified anim rm-show" x="40.5" y="274.5" width="312" height="44" style="opacity:0;animation-name:rl-gate-ok"/><text x="196" y="296">verify-gate · clean tree + pytest green</text><rect class="message" x="40.5" y="330.5" width="312" height="48"/><rect class="verified anim rm-show" x="40.5" y="330.5" width="312" height="48" style="opacity:0;animation-name:rl-hold-ok"/><text x="196" y="354">hold 5cb46f69 · human ok -&gt; merged</text><text class="node" x="584" y="38">Isolated Maker</text><rect class="context" x="456.5" y="64.5" width="256" height="140"/><rect class="dropped-box" x="468.5" y="76.5" width="232" height="36"/><rect class="cool anim rm-hide" x="468.5" y="76.5" width="232" height="36" style="opacity:0;animation-name:rl-m1"/><text x="584" y="94">d1 · add seat-tier discounts</text><rect class="message" x="468.5" y="120.5" width="232" height="36"/><rect class="cool anim rm-show" x="468.5" y="120.5" width="232" height="36" style="opacity:0;animation-name:rl-m2"/><text x="584" y="138">d2 · guard seats &lt;= 0 + test</text><rect class="message" x="468.5" y="164.5" width="232" height="28"/><text class="muted-cell" x="584" y="178">git worktree · main untouched</text><text class="node" x="584" y="226">Rival Checker (read-only)</text><rect class="external" x="456.5" y="248.5" width="256" height="144"/><rect class="message" x="468.5" y="260.5" width="232" height="34"/><rect class="cool anim rm-hide" x="468.5" y="260.5" width="232" height="34" style="opacity:0;animation-name:rl-ck-lens"/><text x="584" y="277">redteam · qa/test-reality</text><rect class="message" x="468.5" y="302.5" width="232" height="36"/><rect class="hot anim rm-hide" x="468.5" y="302.5" width="232" height="36" style="opacity:0;animation-name:rl-ck-fail"/><text x="584" y="320">seats=-3 -&gt; -3000 [FAIL]</text><rect class="message" x="468.5" y="346.5" width="232" height="36"/><rect class="verified anim rm-show" x="468.5" y="346.5" width="232" height="36" style="opacity:0;animation-name:rl-ck-pass"/><text x="584" y="364">guard + test verified [PASS]</text><text class="node" x="901" y="94">Verify Gate &amp; Hold</text><rect class="external" x="792.5" y="120.5" width="218" height="248"/><rect class="message" x="804.5" y="134.5" width="194" height="42"/><rect class="cool anim rm-show" x="804.5" y="134.5" width="194" height="42" style="opacity:0;animation-name:rl-g1"/><text x="901" y="155">HEAD == 9f4c21e</text><rect class="message" x="804.5" y="188.5" width="194" height="42"/><rect class="verified anim rm-show" x="804.5" y="188.5" width="194" height="42" style="opacity:0;animation-name:rl-g2"/><text x="901" y="209">diff-mutants · killed</text><rect class="message" x="804.5" y="242.5" width="194" height="48"/><rect class="verified anim rm-show" x="804.5" y="242.5" width="194" height="48" style="opacity:0;animation-name:rl-g3"/><text x="901" y="266">hold · waits for you</text><rect class="message" x="804.5" y="302.5" width="194" height="52"/><rect class="verified anim rm-show" x="804.5" y="302.5" width="194" height="52" style="opacity:0;animation-name:rl-g4"/><text x="901" y="328">merge sm/seat-tiers</text><path class="wire" transform="translate(.5 .5)" d="M365 90H455"/><path class="wire-tip" transform="translate(.5 .5)" d="M451 86L455 90L451 94"/><g class="sig-blue anim rm-hide" style="opacity:0;animation-name:rl-s1-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M365 90H455" pathLength="100" style="stroke-dashoffset:100;animation-name:rl-s1-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M451 86L455 90L451 94" style="opacity:0;animation-name:rl-s1-t"/></g><path class="wire" transform="translate(.5 .5)" d="M455 106H365"/><path class="wire-tip" transform="translate(.5 .5)" d="M369 102L365 106L369 110"/><g class="sig-blue anim rm-hide" style="opacity:0;animation-name:rl-s2-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M455 106H365" pathLength="100" style="stroke-dashoffset:100;animation-name:rl-s2-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M369 102L365 106L369 110" style="opacity:0;animation-name:rl-s2-t"/></g><path class="wire" transform="translate(.5 .5)" d="M365 134H455"/><path class="wire-tip" transform="translate(.5 .5)" d="M451 130L455 134L451 138"/><g class="sig-orange anim rm-hide" style="opacity:0;animation-name:rl-s5-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M365 134H455" pathLength="100" style="stroke-dashoffset:100;animation-name:rl-s5-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M451 130L455 134L451 138" style="opacity:0;animation-name:rl-s5-t"/></g><path class="wire" transform="translate(.5 .5)" d="M455 150H365"/><path class="wire-tip" transform="translate(.5 .5)" d="M369 146L365 150L369 154"/><g class="sig-blue anim rm-hide" style="opacity:0;animation-name:rl-s6-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M455 150H365" pathLength="100" style="stroke-dashoffset:100;animation-name:rl-s6-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M369 146L365 150L369 154" style="opacity:0;animation-name:rl-s6-t"/></g><path class="wire" transform="translate(.5 .5)" d="M365 272H455"/><path class="wire-tip" transform="translate(.5 .5)" d="M451 268L455 272L451 276"/><g class="sig-blue anim rm-hide" style="opacity:0;animation-name:rl-s3-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M365 272H455" pathLength="100" style="stroke-dashoffset:100;animation-name:rl-s3-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M451 268L455 272L451 276" style="opacity:0;animation-name:rl-s3-t"/></g><path class="wire" transform="translate(.5 .5)" d="M455 320H365"/><path class="wire-tip" transform="translate(.5 .5)" d="M369 316L365 320L369 324"/><g class="sig-orange anim rm-hide" style="opacity:0;animation-name:rl-s4-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M455 320H365" pathLength="100" style="stroke-dashoffset:100;animation-name:rl-s4-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M369 316L365 320L369 324" style="opacity:0;animation-name:rl-s4-t"/></g><path class="wire" transform="translate(.5 .5)" d="M365 288H455"/><path class="wire-tip" transform="translate(.5 .5)" d="M451 284L455 288L451 292"/><g class="sig-blue anim rm-hide" style="opacity:0;animation-name:rl-s7-g"><path class="signal anim rm-hide" transform="translate(.5 .5)" d="M365 288H455" pathLength="100" style="stroke-dashoffset:100;animation-name:rl-s7-p"/><path class="signal tip anim rm-hide" transform="translate(.5 .5)" d="M451 284L455 288L451 292" style="opacity:0;animation-name:rl-s7-t"/></g><path class="wire" transform="translate(.5 .5)" d="M455 364H365"/><path class="wire-tip" transform="translate(.5 .5)" d="M369 360L365 364L369 368"/><g class="sig-green anim rm-show" style="opacity:0;animation-name:rl-s8-g"><path class="signal anim rm-show" transform="translate(.5 .5)" d="M455 364H365" pathLength="100" style="stroke-dashoffset:100;animation-name:rl-s8-p"/><path class="signal tip anim rm-show" transform="translate(.5 .5)" d="M369 360L365 364L369 368" style="opacity:0;animation-name:rl-s8-t"/></g><path class="wire" transform="translate(.5 .5)" d="M713 155H791"/><path class="wire-tip" transform="translate(.5 .5)" d="M787 151L791 155L787 159"/><g class="sig-blue anim rm-show" style="opacity:0;animation-name:rl-s9-g"><path class="signal anim rm-show" transform="translate(.5 .5)" d="M713 155H791" pathLength="100" style="stroke-dashoffset:100;animation-name:rl-s9-p"/><path class="signal tip anim rm-show" transform="translate(.5 .5)" d="M787 151L791 155L787 159" style="opacity:0;animation-name:rl-s9-t"/></g><path class="wire" transform="translate(.5 .5)" d="M713 356H752V266H791"/><path class="wire-tip" transform="translate(.5 .5)" d="M787 262L791 266L787 270"/><g class="sig-green anim rm-show" style="opacity:0;animation-name:rl-s10-g"><path class="signal anim rm-show" transform="translate(.5 .5)" d="M713 356H752V266H791" pathLength="100" style="stroke-dashoffset:100;animation-name:rl-s10-p"/><path class="signal tip anim rm-show" transform="translate(.5 .5)" d="M787 262L791 266L787 270" style="opacity:0;animation-name:rl-s10-t"/></g></svg>

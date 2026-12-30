@@ -1,210 +1,163 @@
 import Link from "next/link";
-import { Fragment } from "react";
 import { CopyButton } from "@/components/CopyButton";
-import { HomeHero } from "@/components/HomeHero";
-import { LoopTimeline } from "@/components/LoopTimeline";
-import { RevealOnScroll } from "@/components/RevealOnScroll";
-import { Spotlight } from "@/components/Spotlight";
-import { getReadme, getArchitecture } from "@/lib/parse";
-import { getPluginMeta } from "@/lib/repo";
-import { renderMarkdown, renderInline } from "@/lib/markdown";
-
-/* All content below is parsed at build time from the repo's own files:
-   README.md, docs/ARCHITECTURE.md, .claude-plugin/plugin.json and bin/. */
+import { HeroInstallTabs } from "@/components/HeroInstallTabs";
+import { HeroSculpture } from "@/components/HeroSculpture";
+import { SupervisorStudio } from "@/components/SupervisorStudio";
+import { TelemetrySection } from "@/components/TelemetrySection";
+import { TopologyTabs } from "@/components/TopologyTabs";
+import { getCloneTelemetry, getPluginMeta } from "@/lib/repo";
 
 const plugin = getPluginMeta();
-const readme = getReadme();
-const arch = getArchitecture();
+const telemetry = getCloneTelemetry();
 
-const introParagraphs = readme.intro.split(/\n\n+/);
-const howItWorksLede = introParagraphs.slice(1).join("\n\n");
+const HARNESS_PILLS = ["Claude Code", "Antigravity", "Pi", "Herdr", "Funes"] as const;
+const RIVAL_FAMILIES = ["Claude", "Gemini", "OpenAI", "DeepSeek", "Qwen"] as const;
+const QUICK_INSTALL_CMD =
+  "claude plugin marketplace add eshwarvijay/secondmate && claude plugin install secondmate@secondmate";
 
-const quickStart = (await renderMarkdown(readme.quickStart)).html;
-const requirements = (await renderMarkdown(readme.requirements)).html;
-const howItWorksLedeHtml = (await renderMarkdown(howItWorksLede)).html;
-
-/* Human-readable one-liners for the loop timeline, in stage order. The
-   parsed summaries from docs/ARCHITECTURE.md are written for agents (flags,
-   script names, verdict enums); these are the same stages told for humans.
-   Ordered by stage number -- if a stage is added or reordered in the doc,
-   entries fall back to the technical summary rather than showing the wrong
-   copy, so keep this list in sync when the stage list changes. */
-const stageTaglines = [
-  "Six AI models look at your task from different angles, and one merges it all into a single plan.",
-  "The task gets sorted: code to ship or a question to answer -- and how careful we need to be.",
-  "The maker gets its own isolated workspace. Your main project is never touched.",
-  "The maker writes the code, with automatic guards watching every edit.",
-  "A different AI model -- one that didn't write the code -- tries its best to break it.",
-  "An automated gate re-checks the facts: clean workspace, real tests, actually passing.",
-  "Anything risky -- merging, deploying, deleting -- stops here and waits for your explicit yes.",
-  "Only a passing review, a green gate, and your approval let the change land.",
-  "The temporary workspace is closed and cleaned up, with proof nothing was left behind.",
-  "Every decision, verdict, and approval is written to a permanent log you can replay.",
-  "What this run learned is fed back, so the next task starts smarter.",
-];
-
-/* Animated line icons for the loop stages, in stage order -- the
-   heroicons-animated set (MIT), vendored from the shadcn registry into
-   components/icons/. They animate subtly on hover. */
-import { UserGroupIcon } from "@/components/icons/user-group";
-import { ArrowsRightLeftIcon } from "@/components/icons/arrows-right-left";
-import { PlusCircleIcon } from "@/components/icons/plus-circle";
-import { ShieldCheckIcon } from "@/components/icons/shield-check";
-import { CheckCircleIcon } from "@/components/icons/check-circle";
-import { LockClosedIcon } from "@/components/icons/lock-closed";
-import { PauseCircleIcon } from "@/components/icons/pause-circle";
-import { LinkIcon } from "@/components/icons/link";
-import { XCircleIcon } from "@/components/icons/x-circle";
-import { DocumentTextIcon } from "@/components/icons/document-text";
-import { ArrowPathIcon } from "@/components/icons/arrow-path";
-
-const LOOP_ICONS = [
-  UserGroupIcon, // 00 plan committee -- many voices
-  ArrowsRightLeftIcon, // 01 triage -- the fork
-  PlusCircleIcon, // 02 spawn -- a fresh workspace
-  ShieldCheckIcon, // 03 implement, guarded
-  CheckCircleIcon, // 04 check -- the review
-  LockClosedIcon, // 05 gate -- nothing slips through
-  PauseCircleIcon, // 06 hold -- waits for a human
-  LinkIcon, // 07 integrate -- the merge
-  XCircleIcon, // 08 teardown -- closed out
-  DocumentTextIcon, // 09 audit trail -- the record
-  ArrowPathIcon, // 10 lesson feedback -- the loop closes
-];
-
-export default function Home() {
+export default function HomePage() {
   return (
     <>
-      {/* ------------------------------ hero ------------------------------ */}
-      <HomeHero>
-        <Spotlight />
-        <p className="eyebrow">A Claude Code plugin</p>
-        {/* The README tagline is the headline -- two lines, the second
-            dimmed: hierarchy from color and weight, not decoration. */}
-        <h1 className="hero-display">
-          {[readme.taglineLines[0], readme.taglineLines[1]].map((line, li) => (
-            <span className={li === 1 ? "hero-line hero-line-dim" : "hero-line"} key={li}>
-              {line.split(/\s+/).map((word, wi) => (
-                <Fragment key={wi}>
-                  <span className="hero-word-mask">
-                    <span data-hero-word>{word}</span>
-                  </span>{" "}
-                </Fragment>
-              ))}
-            </span>
-          ))}
-        </h1>
-        <p
-          className="hero-lede"
-          dangerouslySetInnerHTML={{ __html: renderInline(introParagraphs[0]) }}
-        />
-        <div className="hero-actions">
-          <CopyButton
-            text={readme.installCommand}
-            variant="primary"
-            label="Copy install command"
-            copiedText="Copied — paste it into Claude Code"
-          />
-          <a
-            className="hero-github-link"
-            href={plugin.homepage}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            View on GitHub →
-          </a>
-        </div>
-      </HomeHero>
+      {/* Beat 1 — Asymmetric Split Hero */}
+      <section className="hero-section">
+        <div className="container hero-grid">
+          <div className="hero-copy-col">
+            <Link href="/changelog/" className="eyebrow-pill">
+              <span className="eyebrow-dot" aria-hidden="true" />
+              <span className="tabular">v{plugin.version}</span>
+              <span className="eyebrow-sep" aria-hidden="true">
+                ·
+              </span>
+              <span>What&rsquo;s new</span>
+              <span className="eyebrow-arrow" aria-hidden="true">
+                ›
+              </span>
+            </Link>
 
-      {/* ------------------------- how it works --------------------------- */}
-      <RevealOnScroll className="section" id="how-it-works">
-        <div className="container">
-          <p className="eyebrow">The SOP</p>
-          <h2 className="section-title">Maker is not checker</h2>
-          <div
-            className="section-lede prose"
-            dangerouslySetInnerHTML={{ __html: howItWorksLedeHtml }}
-          />
+            <h1 className="hero-h1">
+              One model writes.
+              <br />
+              <span className="hero-h1-dim">A rival breaks it.</span>
+            </h1>
 
-          <ol className="roles-list">
-            {arch.roles.map((role, i) => (
-              <li className="role-row" key={role.role} data-reveal>
-                <span className="role-index">{String(i + 1).padStart(2, "0")}</span>
-                <div className="role-id">
-                  <h3 dangerouslySetInnerHTML={{ __html: renderInline(role.role) }} />
-                  <p
-                    className="role-who"
-                    dangerouslySetInnerHTML={{ __html: renderInline(role.who) }}
-                  />
-                </div>
-                <div className="role-detail">
-                  <p
-                    className="role-job"
-                    dangerouslySetInnerHTML={{ __html: renderInline(role.job) }}
-                  />
-                  <p
-                    className="role-constraint"
-                    dangerouslySetInnerHTML={{ __html: renderInline(role.constraint) }}
-                  />
-                </div>
-              </li>
-            ))}
-          </ol>
-        </div>
+            <p className="hero-lede">
+              An adaptive supervisor isolates your coding agent in a clean git worktree, pits a
+              rival model family against every diff, and syncs team memory in the background.
+              Nothing merges until the verification gate passes and you approve the exact SHA.
+            </p>
 
-      </RevealOnScroll>
-
-      {/* ---------------------------- the loop ---------------------------- */}
-      <LoopTimeline>
-        <div className="container">
-          <p className="eyebrow">The loop</p>
-          <h2 className="section-title">Stage by stage</h2>
-        </div>
-        <div className="loop-viewport container">
-          <ol className="loop-track">
-            {arch.stages.map((stage) => {
-              const Icon = LOOP_ICONS[stage.num] ?? ArrowPathIcon;
-              return (
-                <li className="loop-stage" key={stage.num}>
-                  <span className="loop-glyph">
-                    <Icon size={28} />
-                  </span>
-                  <span className="stage-num">{String(stage.num).padStart(2, "0")}</span>
-                  <h3 dangerouslySetInnerHTML={{ __html: renderInline(stage.title) }} />
-                  <p
-                    className="stage-summary"
-                    dangerouslySetInnerHTML={{
-                      __html: renderInline(stageTaglines[stage.num] ?? stage.summary),
-                    }}
-                  />
-                </li>
-              );
-            })}
-          </ol>
-          <div className="loop-progress" aria-hidden="true">
-            <div className="loop-progress-fill" />
+            <HeroInstallTabs />
           </div>
-          <p className="components-note">
-            Full detail in the <Link href="/architecture/">architecture doc</Link>.
-          </p>
-        </div>
-      </LoopTimeline>
 
-      {/* --------------------------- quick start --------------------------- */}
-      <section className="section" id="quickstart">
-        <div className="container">
-          <p className="eyebrow">Quick start</p>
-          <h2 className="section-title">Run your first loop</h2>
-          <div className="prose" dangerouslySetInnerHTML={{ __html: quickStart }} />
+          <div className="hero-visual-col">
+            <HeroSculpture />
+          </div>
         </div>
       </section>
 
-      {/* --------------------------- requirements -------------------------- */}
-      <section className="section" id="requirements">
+      {/* Beat 2 — Monochrome Harness & Rival Model Strip */}
+      <section className="strip-section" aria-label="Supported harnesses and model families">
+        <div className="container strip-inner">
+          <div className="strip-group">
+            <span className="strip-label">HARNESSES &amp; COMPANIONS</span>
+            <div className="strip-pills">
+              {HARNESS_PILLS.map((item) => (
+                <span key={item} className="strip-pill">
+                  {item}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          <span className="strip-divider" aria-hidden="true" />
+
+          <div className="strip-group">
+            <span className="strip-label">RIVAL FAMILIES</span>
+            <div className="strip-pills">
+              {RIVAL_FAMILIES.map((item) => (
+                <span key={item} className="strip-pill">
+                  {item}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Beat 3 (#studio) — Interactive Live Supervisor Studio */}
+      <section id="studio" className="page-section">
         <div className="container">
-          <p className="eyebrow">Requirements</p>
-          <h2 className="section-title">What you need</h2>
-          <div className="prose" dangerouslySetInnerHTML={{ __html: requirements }} />
+          <div className="section-header-centered">
+            <p className="section-kicker">SUPERVISOR STUDIO</p>
+            <h2 className="section-h2">Deterministic scripts. Adversarial judgment.</h2>
+            <p className="section-sub">
+              Inspect four real execution traces — from catching an unguarded negative-seat credit
+              to post-diff kernel escalation, Round-3 oscillation pivots, and governed Funes
+              handovers.
+            </p>
+          </div>
+
+          <SupervisorStudio />
+        </div>
+      </section>
+
+      {/* Beat 4 (#topology) — Theme-Synced System Topology Tabs */}
+      <section id="topology" className="page-section section-bordered">
+        <div className="container">
+          <div className="section-header-centered">
+            <p className="section-kicker">SYSTEM TOPOLOGY</p>
+            <h2 className="section-h2">Every boundary lives on disk.</h2>
+            <p className="section-sub">
+              Worktree confinement, cross-family checker envelopes, exact-SHA verification, and
+              attributed Funes session state are enforced by standalone CLI scripts — never left to
+              prompt politeness.
+            </p>
+          </div>
+
+          <TopologyTabs />
+        </div>
+      </section>
+
+      {/* Beat 5 — Three Starter Commands + Interactive Live Install Telemetry */}
+      <section className="page-section section-bordered">
+        <div className="container">
+          <TelemetrySection telemetry={telemetry} />
+        </div>
+      </section>
+
+      {/* Beat 6 (#install) — Closing CTA Band */}
+      <section id="install" className="closing-cta dot-grid-radial">
+        <div className="container closing-cta-inner">
+          <p className="section-kicker">READY IN 30 SECONDS</p>
+          <h2 className="closing-h2">Get secondmate.</h2>
+          <p className="closing-sub">
+            Install once in Claude Code, Antigravity, or Pi, then run{" "}
+            <code>/secondmate-doctor</code> to check companions and model tiers.
+          </p>
+
+          <div className="closing-cmd-bar">
+            <div className="closing-cmd-scroll">
+              <span className="hero-cmd-prompt" aria-hidden="true">
+                $
+              </span>
+              <code>{QUICK_INSTALL_CMD}</code>
+            </div>
+            <CopyButton
+              text={QUICK_INSTALL_CMD}
+              label="Copy"
+              copiedText="Copied"
+              ariaLabel="Copy quick install command"
+            />
+          </div>
+
+          <div className="closing-links">
+            <Link href="/reference/" className="btn-solid">
+              Read technical reference
+            </Link>
+            <Link href="/architecture/" className="btn-outline">
+              Explore architecture
+            </Link>
+          </div>
         </div>
       </section>
     </>

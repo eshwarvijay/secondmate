@@ -2,19 +2,22 @@ import fs from "node:fs";
 import path from "node:path";
 
 /**
- * Build-time access to the secondmate repo itself.
+ * Deterministic, offline-safe build-time access to the secondmate repository.
  *
- * Every piece of documentation content on this site is read straight from the
- * real files in the repository root (README.md, docs/ARCHITECTURE.md, bin/,
- * .claude-plugin/plugin.json) while `next build` runs. Nothing is copied into
- * components by hand, so the site cannot silently drift from the real docs:
- * if a marker this module relies on disappears, the build fails loudly.
- *
- * This module is server-only — it runs inside Server Components / generateMetadata
- * during the static export.
+ * Every version string, script count, telemetry series, and documentation route
+ * is read strictly from local files in the repository root during `next build`.
+ * Zero external network calls (`fetch`) ever fire at build time.
  */
 
-const REPO_ROOT = path.resolve(process.cwd(), "..");
+function resolveRepoRoot(): string {
+  const cwd = process.cwd();
+  if (fs.existsSync(path.join(cwd, ".claude-plugin", "plugin.json"))) {
+    return cwd;
+  }
+  return path.resolve(cwd, "..");
+}
+
+const REPO_ROOT = resolveRepoRoot();
 
 export function repoPath(...segments: string[]): string {
   return path.join(REPO_ROOT, ...segments);
@@ -49,44 +52,6 @@ export interface PluginMeta {
   homepage: string;
 }
 
-/**
- * Live GitHub star count, fetched at build time from the public,
- * unauthenticated repos API. Build-time network calls can fail (offline CI,
- * rate limits), so this never fails the build -- it returns null and the
- * caller just omits the stat rather than showing a fabricated number.
- */
-export async function getGithubStars(homepage: string): Promise<number | null> {
-  const match = homepage.match(/github\.com\/([^/]+)\/([^/]+?)\/?$/);
-  if (!match) return null;
-  try {
-    const res = await fetch(`https://api.github.com/repos/${match[1]}/${match[2]}`, {
-      headers: { Accept: "application/vnd.github+json" },
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { stargazers_count?: unknown };
-    return typeof data.stargazers_count === "number" ? data.stargazers_count : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Real clone count, tracked in the repo itself by .github/workflows/
- * clone-count.yml (runs weekly, Mondays -- GitHub's traffic API only
- * retains 14 days, so this file is the accumulated persistent total).
- * Same badge data README.md already renders; never a fabricated number.
- */
-export function getCloneCount(): number | null {
-  try {
-    const raw = readRepoFile(".github", "badge-clones.json");
-    const parsed = JSON.parse(raw) as { message?: unknown };
-    const n = Number(parsed.message);
-    return Number.isFinite(n) ? n : null;
-  } catch {
-    return null;
-  }
-}
-
 export function getPluginMeta(): PluginMeta {
   const raw = readRepoFile(".claude-plugin", "plugin.json");
   const parsed = JSON.parse(raw) as Partial<PluginMeta>;
@@ -98,7 +63,87 @@ export function getPluginMeta(): PluginMeta {
   return parsed as PluginMeta;
 }
 
-/** Fail the build when a parser expected a marker that no longer exists. */
+/**
+ * Persistent cumulative clone/install count tracked by `.github/badge-clones.json`.
+ */
+export function getCloneCount(): number {
+  const raw = readRepoFile(".github", "badge-clones.json");
+  const parsed = JSON.parse(raw) as { message?: unknown };
+  const n = Number(parsed.message);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`website: .github/badge-clones.json has invalid count: ${String(parsed.message)}`);
+  }
+  return n;
+}
+
+export interface CloneDataPoint {
+  date: string;
+  daily: number;
+  cumulative: number;
+}
+
+export interface CloneTelemetry {
+  totalInstalls: number;
+  peakDaily: number;
+  points: CloneDataPoint[];
+}
+
+/**
+ * Daily and cumulative install series built from `.github/clone-history.json`
+ * and anchored to `.github/badge-clones.json`.
+ */
+export function getCloneTelemetry(): CloneTelemetry {
+  const totalInstalls = getCloneCount();
+  const raw = readRepoFile(".github", "clone-history.json");
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  const dates = Object.keys(parsed).sort();
+  if (dates.length === 0) {
+    throw new Error("website: .github/clone-history.json contains zero data points");
+  }
+
+  const dailyEntries = dates.map((date) => {
+    const v = Number(parsed[date]);
+    if (!Number.isFinite(v) || v < 0) {
+      throw new Error(`website: invalid clone count for ${date}`);
+    }
+    return { date, daily: v };
+  });
+
+  const sumDaily = dailyEntries.reduce((acc, item) => acc + item.daily, 0);
+  let running = Math.max(0, totalInstalls - sumDaily);
+  let peakDaily = 0;
+
+  const points: CloneDataPoint[] = dailyEntries.map(({ date, daily }) => {
+    running += daily;
+    if (daily > peakDaily) peakDaily = daily;
+    return {
+      date,
+      daily,
+      cumulative: running,
+    };
+  });
+
+  return {
+    totalInstalls: Math.max(totalInstalls, running),
+    peakDaily,
+    points,
+  };
+}
+
+const SCRIPT_EXTENSIONS = new Set([".sh", ".py", ".ts"]);
+
+export function getBinScriptCount(): number {
+  const entries = listRepoDir("bin");
+  const count = entries.filter(
+    (e) => e.isFile() && SCRIPT_EXTENSIONS.has(path.extname(e.name)),
+  ).length;
+  if (count < 10) {
+    throw new Error(`website: expected bin/ scripts, found ${count}`);
+  }
+  return count;
+}
+
+/** Fail fast when a parser expected a marker that no longer exists in a source doc. */
 export function requireMarker(haystack: string, marker: string, where: string): number {
   const idx = haystack.indexOf(marker);
   if (idx === -1) {

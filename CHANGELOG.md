@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.66
+
+- Ground-up `website/` redesign (`getbb.app` × Emil Kowalski architectural aesthetic, light default + zero-flash `[data-theme="dark"]`, `oklch` monochrome palette, custom `--ease-out` / `--ease-in-out` / `--ease-drawer` motion tokens, pointer-gated `:hover` rules, and `prefers-reduced-motion` support):
+  - Self-hosted `InterVariable.woff2` (`next/font/local`, `0.000` load & post-interaction CLS) and removal of `gsap`, `@gsap/react`, and build-time network fetches.
+  - Asymmetric split hero with duplicated-layer `clip-path` harness tabs, fixed-height install bar with zero-CLS grid crossfade copy button, spring-smoothed `HeroSculpture`, and interruptible topology film modal.
+  - Interactive 4-scenario `SupervisorStudio` with live SHA-hold simulation, theme-synced `TopologyTabs` schematics, and 1:1 pointer-scrubbed install telemetry built from `.github/clone-history.json` + `.github/badge-clones.json`.
+  - Dedicated static documentation routes (`/reference/`, `/architecture/`, `/changelog/`) rendered from canonical repo markdown, plus expanded `.github/workflows/deploy-website.yml` trigger paths.
+
 ## 0.1.65
 
 - Procedural topographic hero motion films (`assets/videos/secondmate-hero-{dark,light}.mp4`, `assets/hero-{dark,light}.gif`), Letta-style `.5`-pixel-aligned CSS-animated architecture schematics (`assets/arch-rival-loop-{dark,light}.svg`, `assets/arch-adaptive-dispatch-{dark,light}.svg`, `assets/arch-funes-memory-{dark,light}.svg` + `.mp4` motion exports), and restored top-of-README live plugin download graph (`clones-chart.svg`).

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-0.1.65-111111?style=flat-square" alt="release 0.1.65" />
+  <img src="https://img.shields.io/badge/release-0.1.66-111111?style=flat-square" alt="release 0.1.66" />
   <img src="https://img.shields.io/badge/works_with-Claude_Code_·_Agy_·_Pi-111111?style=flat-square" alt="Claude Code · Agy · Pi" />
   <img src="https://img.shields.io/badge/license-MIT-111111?style=flat-square" alt="MIT license" />
   <img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/eshwarvijay/secondmate/main/.github/badge-clones.json&style=flat-square&color=111111" alt="clones" />

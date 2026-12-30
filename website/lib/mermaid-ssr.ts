@@ -151,16 +151,16 @@ async function createRenderer(): Promise<RenderFn> {
     securityLevel: "loose", // content is this repo's own trusted docs
     theme: "base",
     themeVariables: {
-      background: "#fbf8f1",
-      primaryColor: "#f3ede0",
-      primaryTextColor: "#211c14",
-      primaryBorderColor: "rgba(0,0,0,0.22)",
-      secondaryColor: "#ece2cd",
-      tertiaryColor: "#ece2cd",
-      lineColor: "#6b6356",
-      textColor: "#211c14",
+      background: "#f8f9fa",
+      primaryColor: "#ffffff",
+      primaryTextColor: "#111827",
+      primaryBorderColor: "#d1d5db",
+      secondaryColor: "#f3f4f6",
+      tertiaryColor: "#f3f4f6",
+      lineColor: "#6b7280",
+      textColor: "#111827",
       fontFamily:
-        '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif',
+        '"Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif',
       fontSize: `${FONT_SIZE}px`,
     },
     // htmlLabels must stay off for SSR: foreignObject labels are measured via
