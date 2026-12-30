@@ -14,6 +14,10 @@ on:
       - ".github/clone-history.json"
       - ".github/workflows/deploy-website.yml"
   workflow_dispatch:
+  workflow_run:
+    workflows: ["clone-count"]
+    types: [completed]
+    branches: [main]
 
 permissions:
   pages: write
@@ -30,6 +34,7 @@ env:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

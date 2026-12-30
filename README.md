@@ -10,6 +10,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/release-0.1.66-111111?style=flat-square" alt="release 0.1.66" />
+  <a href="https://eshwarvijay.github.io/secondmate/"><img src="https://img.shields.io/badge/website-live-111111?style=flat-square" alt="website" /></a>
   <img src="https://img.shields.io/badge/works_with-Claude_Code_·_Agy_·_Pi-111111?style=flat-square" alt="Claude Code · Agy · Pi" />
   <img src="https://img.shields.io/badge/license-MIT-111111?style=flat-square" alt="MIT license" />
   <img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/eshwarvijay/secondmate/main/.github/badge-clones.json&style=flat-square&color=111111" alt="clones" />
@@ -120,7 +121,7 @@ Across `Claude Code`, `Antigravity`, and `Pi`, background `funes` hooks push att
 
 ## Documentation
 
-[Technical Reference](docs/REFERENCE.md) &middot; [Architecture](docs/ARCHITECTURE.md) &middot; [Team Setup](docs/TEAM-SETUP.md) &middot; [Team Workflow](docs/team-workflow.md) &middot; [External Dispatch](docs/external-dispatch.md) &middot; [Changelog](CHANGELOG.md)
+[Website](https://eshwarvijay.github.io/secondmate/) &middot; [Technical Reference](docs/REFERENCE.md) &middot; [Architecture](docs/ARCHITECTURE.md) &middot; [Team Setup](docs/TEAM-SETUP.md) &middot; [Team Workflow](docs/team-workflow.md) &middot; [External Dispatch](docs/external-dispatch.md) &middot; [Changelog](CHANGELOG.md)
 
 ## License
 
