@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.65
+
+- Procedural topographic hero motion films (`assets/videos/secondmate-hero-{dark,light}.mp4`, `assets/hero-{dark,light}.gif`), Letta-style `.5`-pixel-aligned CSS-animated architecture schematics (`assets/arch-rival-loop-{dark,light}.svg`, `assets/arch-adaptive-dispatch-{dark,light}.svg`, `assets/arch-funes-memory-{dark,light}.svg` + `.mp4` motion exports), and restored top-of-README live plugin download graph (`clones-chart.svg`).
+
 ## 0.1.64
 
 - Editorial, zero-jargon `README.md` polish (`101` lines, `~5.0 KB` — `-94.5%` from `v0.1.62`) + bespoke light/dark architectural SVGs (`assets/loop-light.svg`, `assets/loop-dark.svg`):
