@@ -515,6 +515,12 @@ def test_live_verify_guard_adversarial_ips_redos_and_node_vm() -> None:
         ["--render-init-script", "--allow-read-post", "^a+a+a+a+a+a+a+a+a+a+a+a+b$"],
         ["--render-init-script", "--allow-read-post", "^.*a.*a.*a.*a.*a.*a.*a.*a.*a.*a.*a.*a$"],
         ["--render-init-script", "--allow-read-post", "^/api/.+/.+/.+/.+/.+/.+/.+/.+/.+/graphql$"],
+        ["--render-init-script", "--allow-read-post", ".+(?=.+(?=.+(?=.+(?=.+(?=.+(?=.+(?=.+!)))))))"],
+        ["--render-init-script", "--allow-read-post", "^a+(?=a+(?=a+(?=a+(?=a+(?=a+(?=a+(?=a+b)))))))$"],
+        ["--render-init-script", "--allow-read-post", r"^(\a|a)+!$"],
+        ["--render-init-script", "--allow-read-post", r"^(\N{HYPHEN-MINUS}|N\{HYPHEN-MINUS\})+!$"],
+        ["--render-init-script", "--allow-read-post", r"^[\N{HYPHEN-MINUS}]$"],
+        ["--render-init-script", "--allow-read-post", "^((a?)?b)+!$"],
     ):
         r_bad = subprocess.run(
             [sys.executable, "-B", str(BIN / "live-verify-guard.py"), *bad_args],
@@ -749,3 +755,19 @@ def test_claim_ledger_intents_path_normalization_heartbeat_and_reap(tmp_path: pa
         )
         assert rp_bad.returncode == 3, (extra, rp_bad.stdout, rp_bad.stderr)
         assert "UNKNOWN" in rp_bad.stderr
+
+    # `claim-ledger.py selfcheck` (and `--selfcheck`) from a non-git CWD with/without SM_TEAM_MODE=1 must exit 0!
+    non_git_dir = tmp_path / "outside-git"
+    non_git_dir.mkdir()
+    for extra_env, flag in (({}, "selfcheck"), ({"SM_TEAM_MODE": "1"}, "--selfcheck")):
+        sc_env = _clean_env(GIT_CEILING_DIRECTORIES=str(tmp_path.parent), **extra_env)
+        sc_env.pop("SM_CLAIM_LEDGER", None)
+        sc_env.pop("SM_LOOP_STATE", None)
+        r_sc = subprocess.run(
+            [sys.executable, "-B", str(BIN / "claim-ledger.py"), flag],
+            cwd=str(non_git_dir),
+            env=sc_env,
+            capture_output=True,
+            text=True,
+        )
+        assert r_sc.returncode == 0 and "ok" in r_sc.stdout, (flag, extra_env, r_sc.stdout, r_sc.stderr)

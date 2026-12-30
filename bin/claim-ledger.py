@@ -156,6 +156,8 @@ def _default_ledger_path():
     --git-common-dir` resolves to the ONE shared .git dir for the primary checkout AND every one of its
     linked worktrees (same primary-vs-worktree mechanism bin/mark-maker.sh uses) -- its parent is the one
     physical location every worktree of this repo agrees on, regardless of which one is the caller's CWD."""
+    if __name__ == "__main__" and sys.argv[1:] in (["selfcheck"], ["--selfcheck"]):
+        return pathlib.Path(".secondmate") / "claims.jsonl"
     if os.environ.get("SM_CLAIM_LEDGER"):
         return pathlib.Path(os.environ["SM_CLAIM_LEDGER"])
     if os.environ.get("SM_LOOP_STATE"):
@@ -625,6 +627,8 @@ def _run(argv):
     # selfcheck helper: invoke the REAL main() (real argparse, real claim/release/steal/status code
     # paths, real _ledger_lock/_recs/_append/open_claims) and capture the result, instead of
     # reimplementing any of this script's own logic.
+    global _FORCE_STRICT
+    orig_strict = _FORCE_STRICT
     out = io.StringIO()
     code = 0
     exc = None
@@ -634,6 +638,8 @@ def _run(argv):
     except SystemExit as e:
         code = 1
         exc = e.code
+    finally:
+        _FORCE_STRICT = orig_strict
     return code, out.getvalue().strip(), exc
 
 
@@ -650,10 +656,12 @@ def _selfcheck_live():
     # Runs the *actual* CLI paths (main -> claim/release/steal/status) against a scratch ledger in a
     # temp dir, so this selfcheck would fail if the real ownership check / TOCTOU-safe steal fold /
     # task-id validation were ever broken -- not a parallel reimplementation of that logic.
-    global LEDGER
+    global LEDGER, _LEDGER_FALLBACK
     orig_ledger = LEDGER
+    orig_fallback = _LEDGER_FALLBACK
     tmpdir = tempfile.mkdtemp(prefix="claim-ledger-selfcheck-")
     LEDGER = pathlib.Path(tmpdir) / "claims.jsonl"
+    _LEDGER_FALLBACK = False
     try:
         # basic claim -> visible in status -> release -> gone from status.
         code, out, _ = _run(["claim", "--task-id", "t1", "--owner", "agent-a"])
@@ -956,6 +964,7 @@ def _selfcheck_live():
         assert code == 0 and not _heartbeat_path("intent-1").exists(), "release must remove heartbeat sidecar"
     finally:
         LEDGER = orig_ledger
+        _LEDGER_FALLBACK = orig_fallback
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -1169,8 +1178,11 @@ def main(argv):
     k = sub.add_parser("conflicts")
     k.add_argument("--scope", default=None)
     k.add_argument("--intents", action="append", default=None)
+    if list(argv or ()) == ["--selfcheck"]:
+        argv = ["selfcheck"]
     args = p.parse_args(argv)
-    _team_mode()  # Validate even with an explicit ledger path, before any mutation.
+    if args.cmd != "selfcheck":
+        _team_mode()  # Validate even with an explicit ledger path, before any mutation.
     if (args.cmd == "status" and args.json) or args.cmd == "reap":
         _FORCE_STRICT = True
         if _LEDGER_FALLBACK:
@@ -1410,24 +1422,34 @@ def main(argv):
         sys.exit(1 if hits_out else 0)
 
     elif args.cmd == "selfcheck":
-        recs = [{"ev": "claimed", "task_id": "t", "owner": "a", "ts": "1"},
-                 {"ev": "claimed", "task_id": "u", "owner": "b", "ts": "2"},
-                 {"ev": "released", "task_id": "t", "owner": "a", "ts": "3"}]
-        assert set(open_claims(recs).keys()) == {"u"}, "open-fold broken"
-        recs2 = recs + [{"ev": "stolen", "task_id": "u", "owner": "c", "ts": "4", "reason": "x"}]
-        assert open_claims(recs2)["u"]["owner"] == "c", "stolen event must reopen the claim under the new owner"
-        assert open_claims([]) == {}, "empty ledger must fold to no open claims"
-        assert _valid_task_id("sm-abc_123") and not _valid_task_id("../x") and not _valid_task_id("") \
-            and not _valid_task_id("a/b") and not _valid_task_id("a" * 129), "task-id validation broken"
-        assert _parse_scope("symbol:PaymentService=replace") == ("symbol:PaymentService", "replace"), (
-            "--scope parsing broken")
-        assert ADDITIVE.isdisjoint(DESTRUCTIVE), "additive/destructive operation classes must not overlap"
-        _selfcheck_live()
-        _selfcheck_default_ledger_path()
-        _selfcheck_no_git_fallback_warns()
-        _selfcheck_bare_repos_dont_collide()
-        _selfcheck_submodules_dont_collide()
-        print("ok")
+        saved_env = {k: os.environ.get(k) for k in ("SM_TEAM_MODE", "SM_CLAIM_LEDGER", "SM_LOOP_STATE")}
+        for k in saved_env:
+            os.environ.pop(k, None)
+        try:
+            recs = [{"ev": "claimed", "task_id": "t", "owner": "a", "ts": "1"},
+                     {"ev": "claimed", "task_id": "u", "owner": "b", "ts": "2"},
+                     {"ev": "released", "task_id": "t", "owner": "a", "ts": "3"}]
+            assert set(open_claims(recs).keys()) == {"u"}, "open-fold broken"
+            recs2 = recs + [{"ev": "stolen", "task_id": "u", "owner": "c", "ts": "4", "reason": "x"}]
+            assert open_claims(recs2)["u"]["owner"] == "c", "stolen event must reopen the claim under the new owner"
+            assert open_claims([]) == {}, "empty ledger must fold to no open claims"
+            assert _valid_task_id("sm-abc_123") and not _valid_task_id("../x") and not _valid_task_id("") \
+                and not _valid_task_id("a/b") and not _valid_task_id("a" * 129), "task-id validation broken"
+            assert _parse_scope("symbol:PaymentService=replace") == ("symbol:PaymentService", "replace"), (
+                "--scope parsing broken")
+            assert ADDITIVE.isdisjoint(DESTRUCTIVE), "additive/destructive operation classes must not overlap"
+            _selfcheck_live()
+            _selfcheck_default_ledger_path()
+            _selfcheck_no_git_fallback_warns()
+            _selfcheck_bare_repos_dont_collide()
+            _selfcheck_submodules_dont_collide()
+            print("ok")
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":

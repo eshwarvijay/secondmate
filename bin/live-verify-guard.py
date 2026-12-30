@@ -105,9 +105,13 @@ def _js_safe_json_dumps(obj: Any) -> str:
     )
 
 
+HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+SAFE_ALNUM_ESCAPES = frozenset({"t", "n", "r", "f", "v", "d", "D", "w", "W", "s", "S"})
+
+
 def _reject_python_only_syntax(pattern: str, flag_name: str) -> None:
-    """Reject regex constructs where Python `re` and JS `RegExp` diverge (`[]`, `[^]`, `(?i)`,
-    `(?P<...>)`, `(?>...)`, `(?(1)...)`, `(?#...)`, possessive quantifiers, and `\\A`/`\\Z`/`\\z`/`\\U`)."""
+    """Enforce strict cross-engine Python `re` <-> JS `RegExp` syntax parity using an explicit
+    escape allowlist and rejecting `[]`, `[^]`, Python `(?...)` extensions, and possessive quantifiers."""
     n = len(pattern)
     i = 0
     in_class = False
@@ -117,12 +121,28 @@ def _reject_python_only_syntax(pattern: str, flag_name: str) -> None:
             if i + 1 >= n:
                 raise ValueError(f"{flag_name} regex {pattern!r} has trailing backslash")
             nxt = pattern[i + 1]
-            if not in_class and nxt in ("A", "Z", "z", "U"):
-                raise ValueError(f"{flag_name} regex {pattern!r} uses Python-only escape \\{nxt} unsupported in JS RegExp")
-            if in_class and nxt == "U":
-                raise ValueError(f"{flag_name} regex {pattern!r} uses Python-only escape \\U unsupported in JS RegExp")
-            i += 2
-            continue
+            if nxt == "x":
+                if i + 3 >= n or not all(c in HEX_CHARS for c in pattern[i + 2 : i + 4]):
+                    raise ValueError(f"{flag_name} regex {pattern!r} has malformed \\xHH escape")
+                i += 4
+                continue
+            if nxt == "u":
+                if i + 5 >= n or not all(c in HEX_CHARS for c in pattern[i + 2 : i + 6]):
+                    raise ValueError(f"{flag_name} regex {pattern!r} has malformed \\uHHHH escape")
+                i += 6
+                continue
+            if nxt in SAFE_ALNUM_ESCAPES:
+                i += 2
+                continue
+            if not in_class and nxt in ("b", "B"):
+                i += 2
+                continue
+            if not nxt.isalnum() and 0x20 <= ord(nxt) <= 0x7E:
+                i += 2
+                continue
+            raise ValueError(
+                f"{flag_name} regex {pattern!r} uses unsupported or cross-engine divergent escape '\\{nxt}'"
+            )
         if in_class:
             if ch == "]":
                 in_class = False
@@ -306,12 +326,31 @@ def _validate_ast_op_compat(op: Any, av: Any, state_counts: Dict[str, int]) -> N
     if op == _re_constants.SUBPATTERN:
         if int(av[1] or 0) != 0 or int(av[2] or 0) != 0:
             raise ValueError("inline regex flags unsupported in JS RegExp")
-    if op in REPEAT_OPS:
+    if op in REPEAT_OPS or op in ASSERT_OPS:
         state_counts["choices"] += 1
     elif op == _re_constants.BRANCH:
         state_counts["choices"] += max(1, len(av[1]) - 1)
     if state_counts["choices"] > MAX_REGEX_CHOICE_NODES:
         raise ValueError("regex exceeds maximum quantifier/alternation complexity budget")
+
+
+def _check_lookaround_body(subpattern: Any, state_counts: Dict[str, int]) -> None:
+    """Lookarounds (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`) must be bounded star-height-0
+    predicates with zero nested lookarounds and zero unbounded/multi quantifiers."""
+    for op, av in list(subpattern):
+        _validate_ast_op_compat(op, av, state_counts)
+        if op in ASSERT_OPS:
+            raise ValueError("nested lookaround assertion ReDoS risk")
+        if op in REPEAT_OPS:
+            _min_rep, max_rep, body = av
+            if max_rep == _re_constants.MAXREPEAT or int(max_rep) > 1:
+                raise ValueError("unbounded/multi quantifier inside lookaround assertion ReDoS risk")
+            _check_lookaround_body(body, state_counts)
+        elif op == _re_constants.SUBPATTERN:
+            _check_lookaround_body(av[3], state_counts)
+        elif op == _re_constants.BRANCH:
+            for br in av[1]:
+                _check_lookaround_body(br, state_counts)
 
 
 def _check_repeat_seq(
@@ -343,6 +382,8 @@ def _check_repeat_seq(
             if is_unbounded_or_multi:
                 raise ValueError("nested quantifier ReDoS risk")
             if int(min_rep) == 0:
+                if _seq_can_match_empty(body):
+                    raise ValueError("nullable body inside optional quantifier ReDoS risk")
                 opt_first = _branch_first_charset(body)
                 if _cset_overlaps(opt_first, f_after):
                     raise ValueError("ambiguous optional atom inside repeated group ReDoS risk")
@@ -394,7 +435,7 @@ def _check_sre_top(
         f_after = next_follow[idx + 1]
         after_multi = next_has_multi[idx + 1]
         if op in ASSERT_OPS:
-            _check_sre_top(av[1], state_counts, EMPTY_CSET, False)
+            _check_lookaround_body(av[1], state_counts)
         elif op in REPEAT_OPS:
             min_rep, max_rep, body = av
             is_unbounded_or_multi = (max_rep == _re_constants.MAXREPEAT) or (int(max_rep) > 1)
@@ -413,8 +454,14 @@ def _check_sre_top(
         elif op == _re_constants.SUBPATTERN:
             _check_sre_top(av[3], state_counts, f_after, after_multi)
         elif op == _re_constants.BRANCH:
+            base_ambig = state_counts["ambiguous_exits"]
+            max_ambig = base_ambig
             for br in av[1]:
+                state_counts["ambiguous_exits"] = base_ambig
                 _check_sre_top(br, state_counts, f_after, after_multi)
+                if state_counts["ambiguous_exits"] > max_ambig:
+                    max_ambig = state_counts["ambiguous_exits"]
+            state_counts["ambiguous_exits"] = max_ambig
 
 
 def _validate_regex(pattern: str, flag_name: str) -> str:
@@ -674,6 +721,12 @@ def _run_selfcheck() -> int:
         {"allow_read_post": ["^a+a+$"], "localhost_only": True},
         {"allow_read_post": ["^(?:a+)?a+b$"], "localhost_only": True},
         {"allow_read_post": ["^(?=.*a)(?=.*b).*c$"], "localhost_only": True},
+        {"allow_read_post": [".+(?=.+(?=.+(?=.+(?=.+(?=.+(?=.+(?=.+!)))))))"], "localhost_only": True},
+        {"allow_read_post": ["^a+(?=a+(?=a+(?=a+(?=a+(?=a+(?=a+(?=a+b)))))))$"], "localhost_only": True},
+        {"allow_read_post": [r"^(\a|a)+!$"], "localhost_only": True},
+        {"allow_read_post": [r"^(\N{HYPHEN-MINUS}|N\{HYPHEN-MINUS\})+!$"], "localhost_only": True},
+        {"allow_read_post": [r"^[\N{HYPHEN-MINUS}]$"], "localhost_only": True},
+        {"allow_read_post": ["^((a?)?b)+!$"], "localhost_only": True},
         {"localhost_only": False, "non_localhost_reason": "   "},
         {"localhost_only": False, "non_localhost_reason": "preview without origin"},
     ):
