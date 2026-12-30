@@ -28,6 +28,9 @@
  * DOCUMENTATION: This is a best-effort deterrent, not a sandbox. See bin/scope-guard.py for full details.
  */
 
+import { execFileSync as _nodeExecFileSync } from "child_process";
+import * as _nodeFs from "fs";
+import * as _nodePath from "path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const _SHELL_INTERPRETERS = ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh"];
@@ -322,6 +325,16 @@ function check_bash(command: string | undefined, cwd: string, root: string, _dep
   return { allowed: true, reason: "" };
 }
 
+const _SUBAGENT_TOOLS = new Set([
+  "task",
+  "agent",
+  "dispatch_agent",
+  "spawn_agent",
+  "invoke_subagent",
+  "swarm",
+  "define_subagent",
+]);
+
 const _SUPERVISOR_ONLY_SCRIPTS = [
   "spawn-sub-sup.sh",
   "merge-sequencer.sh",
@@ -331,12 +344,12 @@ const _SUPERVISOR_ONLY_SCRIPTS = [
   "launch-checker.sh",
 ];
 
+const _READONLY_BASH_MUTATION_RE =
+  /(?:^|[;&|]\s*)(?:rm|mv|cp|chmod|chown|truncate|tee|git\s+(?:commit|merge|push|reset|checkout|clean|rebase|cherry-pick|am|apply))\b/;
+
 function _frozen_sha_for_cwd(cwd: string): string {
   try {
-    const { execFileSync } = require("child_process");
-    const fs = require("fs");
-    const path = require("path");
-    const br = execFileSync("git", ["-C", cwd, "symbolic-ref", "-q", "--short", "HEAD"], {
+    const br = _nodeExecFileSync("git", ["-C", cwd, "symbolic-ref", "-q", "--short", "HEAD"], {
       encoding: "utf-8",
       timeout: 3000,
     }).trim();
@@ -345,23 +358,62 @@ function _frozen_sha_for_cwd(cwd: string): string {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(taskId)) return "";
     const overrideRoot = (process.env.SM_KERNEL_STATE_ROOT ?? "").trim();
     let sfile = "";
-    if (overrideRoot && path.isAbsolute(overrideRoot)) {
-      sfile = path.join(overrideRoot, taskId, "state.json");
+    if (overrideRoot && _nodePath.isAbsolute(overrideRoot)) {
+      sfile = _nodePath.join(overrideRoot, taskId, "state.json");
     } else {
-      const cdirRaw = execFileSync("git", ["-C", cwd, "rev-parse", "--git-common-dir"], {
+      const cdirRaw = _nodeExecFileSync("git", ["-C", cwd, "rev-parse", "--git-common-dir"], {
         encoding: "utf-8",
         timeout: 3000,
       }).trim();
       if (!cdirRaw) return "";
-      const cdir = path.isAbsolute(cdirRaw) ? cdirRaw : path.resolve(cwd, cdirRaw);
-      sfile = path.join(cdir, "secondmate-state", taskId, "state.json");
+      const cdir = _nodePath.isAbsolute(cdirRaw) ? cdirRaw : _nodePath.resolve(cwd, cdirRaw);
+      sfile = _nodePath.join(cdir, "secondmate-state", taskId, "state.json");
     }
-    if (!fs.existsSync(sfile) || fs.lstatSync(sfile).isSymbolicLink()) return "";
-    const doc = JSON.parse(fs.readFileSync(sfile, "utf-8"));
+    if (!_nodeFs.existsSync(sfile) || _nodeFs.lstatSync(sfile).isSymbolicLink()) return "";
+    const doc = JSON.parse(_nodeFs.readFileSync(sfile, "utf-8"));
     return typeof doc?.frozen_sha === "string" ? doc.frozen_sha : "";
   } catch {
     return "";
   }
+}
+
+function _pre_worktree_fence(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  cwd: string,
+): { allowed: boolean; reason: string } {
+  const lower = toolName.toLowerCase();
+  const role = (process.env.SM_AGENT_ROLE ?? "").trim();
+  if (role === "maker" || role === "checker" || role === "researcher") {
+    if (_SUBAGENT_TOOLS.has(lower)) {
+      return { allowed: false, reason: `SM_AGENT_ROLE=${role} cannot spawn subagents via '${toolName}'` };
+    }
+    if (lower === "bash") {
+      const command = typeof toolInput?.["command"] === "string" ? (toolInput["command"] as string) : "";
+      for (const sup of _SUPERVISOR_ONLY_SCRIPTS) {
+        const escaped = sup.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(`(?:^|[\\s/"'])${escaped}(?:$|[\\s"'])`).test(command)) {
+          return { allowed: false, reason: `SM_AGENT_ROLE=${role} cannot invoke supervisor-only script '${sup}'` };
+        }
+      }
+      if ((role === "checker" || role === "researcher") && _READONLY_BASH_MUTATION_RE.test(command)) {
+        return { allowed: false, reason: `read-only SM_AGENT_ROLE=${role} cannot execute mutating Bash command` };
+      }
+    }
+    if ((role === "checker" || role === "researcher") && (lower === "write" || lower === "edit" || lower === "notebookedit")) {
+      return { allowed: false, reason: `read-only SM_AGENT_ROLE=${role} cannot mutate files via '${toolName}'` };
+    }
+  }
+  if ((lower === "write" || lower === "edit" || lower === "notebookedit" || lower === "bash") && role !== "supervisor") {
+    const fsha = _frozen_sha_for_cwd(cwd);
+    if (fsha) {
+      return {
+        allowed: false,
+        reason: `review-freeze active at ${fsha.slice(0, 12)}: supervisor must run gate-kernel.py reopen before '${toolName}'`,
+      };
+    }
+  }
+  return { allowed: true, reason: "" };
 }
 
 function decide(
@@ -371,19 +423,12 @@ function decide(
   root: string,
 ): { allowed: boolean; reason: string } {
   const lower = toolName.toLowerCase();
-  const role = (process.env.SM_AGENT_ROLE ?? "").trim();
-  if ((role === "checker" || role === "researcher") && (lower === "write" || lower === "edit" || lower === "notebookedit")) {
-    return { allowed: false, reason: `read-only SM_AGENT_ROLE=${role} cannot invoke '${toolName}'` };
+  if (_SUBAGENT_TOOLS.has(lower)) {
+    return { allowed: false, reason: `child/maker session cannot invoke subagent orchestration tool '${toolName}'` };
   }
-  if (lower === "write" || lower === "edit" || lower === "notebookedit" || lower === "bash") {
-    const fsha = _frozen_sha_for_cwd(cwd);
-    if (fsha) {
-      return {
-        allowed: false,
-        reason: `review-freeze active at ${fsha.slice(0, 12)}: supervisor must run gate-kernel.py reopen before '${toolName}'`,
-      };
-    }
-  }
+  const pre = _pre_worktree_fence(toolName, toolInput, cwd);
+  if (!pre.allowed) return pre;
+
   // Use lowercase tool names (what pi actually emits)
   if (lower === "bash") {
     const command = (toolInput["command"] as string | undefined) ?? "";
@@ -432,14 +477,23 @@ function is_maker_worktree(cwd: string): string | null {
 
 export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
-    // Only enforce in maker sessions (marked worktrees)
-    const root = is_maker_worktree(ctx.cwd);
+    const cwd = ctx.cwd;
+    const pre = _pre_worktree_fence(event.toolName, (event.input ?? {}) as Record<string, unknown>, cwd);
+    if (!pre.allowed) {
+      if (ctx.hasUI) {
+        ctx.ui.notify(`Scope guard: ${pre.reason}`, "warning");
+      }
+      return { block: true, reason: pre.reason };
+    }
+
+    // Only enforce worktree path confinement in marked maker sessions
+    const root = is_maker_worktree(cwd);
     if (!root) return undefined;
 
-    // Only act on specific tools (lowercase - what pi actually emits)
-    if (!["bash", "read", "write", "edit", "notebookedit"].includes(event.toolName.toLowerCase())) return undefined;
-
-    const cwd = ctx.cwd;
+    const lowerName = event.toolName.toLowerCase();
+    if (!_SUBAGENT_TOOLS.has(lowerName) && !["bash", "read", "write", "edit", "notebookedit"].includes(lowerName)) {
+      return undefined;
+    }
     let allowed: boolean, reason: string;
     try {
       ({ allowed, reason } = decide(event.toolName, event.input, cwd, root));

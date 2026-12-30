@@ -134,8 +134,8 @@ def _changed_hunk_ranges(gk, wt: str, rev_a: str, rev_b: str) -> Dict[str, List[
     ranges: Dict[str, List[Tuple[int, int]]] = {}
     cur_path: Optional[str] = None
     for ln in diff_txt.splitlines():
-        if ln.startswith("+++ b/"):
-            cur_path = ln[6:]
+        if ln.startswith("+++ "):
+            cur_path = gk._unquote_git_header_path(ln[4:]) or None
         elif ln.startswith("@@ ") and cur_path:
             m = _HUNK_HDR_RE.match(ln)
             if m:
@@ -1068,13 +1068,14 @@ def prepare_pivot(
         if os.path.lexists(cand):
             parent_real = os.path.realpath(os.path.dirname(cand))
             if parent_real == wt_real or parent_real.startswith(wt_real + os.sep):
-                os.unlink(cand)
-    gk._git(worktree, "clean", "-fd")
+                if os.path.islink(cand) or not os.path.isdir(cand):
+                    os.unlink(cand)
+    gk._git(worktree, "clean", "-ffd")
 
     gk._git(worktree, "read-tree", "--empty")
     gk._git(worktree, "read-tree", base_commit)
     gk._git(worktree, "checkout-index", "-f", "-a")
-    gk._git(worktree, "clean", "-fd")
+    gk._git(worktree, "clean", "-ffd")
 
     written_tree = gk._git(worktree, "write-tree").stdout.strip()
     if written_tree != base_tree:

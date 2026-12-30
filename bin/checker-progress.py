@@ -116,7 +116,9 @@ def _process_line(line: str, out_file, err_file, text_start_printed: list):
     except json.JSONDecodeError:
         # Skip malformed lines gracefully
         return
-    
+    if not isinstance(obj, dict):
+        return
+
     event_type = obj.get("type")
     
     if event_type == "tool_execution_start":
@@ -135,7 +137,8 @@ def _process_line(line: str, out_file, err_file, text_start_printed: list):
                 text_start_printed[0] = True
     
     elif event_type == "agent_end":
-        msgs = obj.get("messages", [])
+        raw_msgs = obj.get("messages")
+        msgs = raw_msgs if isinstance(raw_msgs, list) else []
         for msg in reversed(msgs):
             if isinstance(msg, dict) and msg.get("role") == "assistant":
                 if msg.get("stopReason") == "error" and msg.get("errorMessage"):

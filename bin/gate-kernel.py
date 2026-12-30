@@ -236,7 +236,7 @@ def _clean_git_env() -> Dict[str, str]:
 def _git(cwd: str, *args: str, text: bool = True, check: bool = True):
     try:
         proc = subprocess.run(
-            ["git", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args],
+            ["git", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=false", *args],
             capture_output=True,
             text=text,
             env=_clean_git_env(),
@@ -405,6 +405,41 @@ def _classify_path_risk(path: str) -> Tuple[str, List[str], List[str]]:
     return tier, lenses, reasons
 
 
+def _unquote_git_header_path(raw_val: str) -> str:
+    """Decode git diff ---/+++ path header: handles both C-quoted paths (\"b/src/\\316\\273/x.py\")
+    and unquoted paths with optional trailing '\\t<timestamp>' (e.g. space-containing 'b/src/my pkg/a.py\\t')."""
+    s = raw_val.strip()
+    if s.startswith('"'):
+        # Parse closing quote (ignoring escaped \") so any trailing \t timestamp after closing " is discarded
+        out = bytearray()
+        i = 1
+        while i < len(s):
+            ch = s[i]
+            if ch == '"':
+                break
+            if ch == "\\" and i + 1 < len(s):
+                nxt = s[i + 1]
+                if "0" <= nxt <= "7" and i + 3 < len(s) and all("0" <= c <= "7" for c in s[i + 1 : i + 4]):
+                    out.append(int(s[i + 1 : i + 4], 8))
+                    i += 4
+                    continue
+                esc_map = {"n": ord("\n"), "t": ord("\t"), "r": ord("\r"), "\\": ord("\\"), '"': ord('"'), "a": 7, "b": 8, "f": 12, "v": 11}
+                if nxt in esc_map:
+                    out.append(esc_map[nxt])
+                    i += 2
+                    continue
+            out.extend(ch.encode("utf-8"))
+            i += 1
+        s = out.decode("utf-8", "replace")
+    else:
+        s = s.split("\t", 1)[0]
+    if s == "/dev/null":
+        return ""
+    if s.startswith(("a/", "b/")):
+        s = s[2:]
+    return s
+
+
 def _parse_diff_hunks(diff_text: str) -> Tuple[Dict[str, List[Tuple[List[str], List[str]]]], Dict[str, Set[int]]]:
     """Map path -> list of (added_lines, removed_lines) per hunk and path -> set of 1-based added line numbers.
     Uses exact @@ hunk line counters so added lines starting with '++ b/...' or '++n' inside a hunk
@@ -451,10 +486,12 @@ def _parse_diff_hunks(diff_text: str) -> Tuple[Dict[str, List[Tuple[List[str], L
 
         if line.startswith("diff --git "):
             flush()
-            m = re.match(r"^diff --git a/(.+?) b/(.+)$", line)
-            cur_path = m.group(2) if m else None
-        elif line.startswith("+++ b/"):
-            cur_path = line[6:]
+            m = re.match(r'^diff --git (?:"a/.+?"|a/.+?) ("b/.+?"|b/.+)$', line)
+            cur_path = _unquote_git_header_path(m.group(1)) if m else None
+        elif line.startswith("+++ "):
+            p_unq = _unquote_git_header_path(line[4:])
+            if p_unq:
+                cur_path = p_unq
         elif line.startswith("@@ "):
             flush()
             hm = hunk_re.match(line)

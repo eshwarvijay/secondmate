@@ -263,7 +263,7 @@ class QuoteGrounder:
         if isinstance(blobs, dict):
             for p, content in blobs.items():
                 if isinstance(p, str) and isinstance(content, str):
-                    self.blob_by_file[self._norm_path(p)] = _norm_quote_ws(content.replace("\x00", ""))
+                    self.blob_by_file[self._norm_repo_path(p)] = _norm_quote_ws(content.replace("\x00", ""))
         if diff_text:
             self._parse_diff(diff_text)
 
@@ -284,8 +284,34 @@ class QuoteGrounder:
         return posixpath.normpath(p) if p else ""
 
     @staticmethod
-    def _norm_path(path):
-        return QuoteGrounder._norm_repo_path(path)
+    def _unquote_diff_hdr(raw_val):
+        s = str(raw_val or "").strip()
+        if s.startswith('"'):
+            out = bytearray()
+            i = 1
+            while i < len(s):
+                ch = s[i]
+                if ch == '"':
+                    break
+                if ch == "\\" and i + 1 < len(s):
+                    nxt = s[i + 1]
+                    if "0" <= nxt <= "7" and i + 3 < len(s) and all("0" <= c <= "7" for c in s[i + 1 : i + 4]):
+                        out.append(int(s[i + 1 : i + 4], 8))
+                        i += 4
+                        continue
+                    esc_map = {"n": ord("\n"), "t": ord("\t"), "r": ord("\r"), "\\": ord("\\"), '"': ord('"')}
+                    if nxt in esc_map:
+                        out.append(esc_map[nxt])
+                        i += 2
+                        continue
+                out.extend(ch.encode("utf-8"))
+                i += 1
+            s = out.decode("utf-8", "replace")
+        else:
+            s = s.split("\t", 1)[0]
+        if s == "/dev/null":
+            return ""
+        return QuoteGrounder._norm_diff_hdr_path(s)
 
     def _parse_diff(self, diff_text):
         import posixpath as _pp
@@ -333,20 +359,20 @@ class QuoteGrounder:
 
             if raw.startswith("diff --git "):
                 flush_hunk()
-                m = re.match(r"^diff --git a/(.+?) b/(.+)$", raw)
+                m = re.match(r'^diff --git ("a/.+?"|a/.+?) ("b/.+?"|b/.+)$', raw)
                 if m:
-                    cur_old_path = _pp.normpath(m.group(1))
-                    cur_new_path = _pp.normpath(m.group(2))
+                    cur_old_path = self._unquote_diff_hdr(m.group(1))
+                    cur_new_path = self._unquote_diff_hdr(m.group(2))
                 else:
                     cur_old_path = cur_new_path = ""
             elif raw.startswith("--- "):
-                v = raw[4:].strip()
-                if v != "/dev/null":
-                    cur_old_path = self._norm_diff_hdr_path(v)
+                p_old = self._unquote_diff_hdr(raw[4:])
+                if p_old:
+                    cur_old_path = p_old
             elif raw.startswith("+++ "):
-                v = raw[4:].strip()
-                if v != "/dev/null":
-                    cur_new_path = self._norm_diff_hdr_path(v)
+                p_new = self._unquote_diff_hdr(raw[4:])
+                if p_new:
+                    cur_new_path = p_new
             elif raw.startswith("@@ "):
                 flush_hunk()
                 hm = hunk_re.match(raw)

@@ -396,7 +396,7 @@ def decide(tool_name, tool_input, cwd, root):
         return False, f"child/maker session cannot invoke subagent orchestration tool '{tool_name}'"
     if os.environ.get("SM_AGENT_ROLE") in ("checker", "researcher") and tool_name in ("Edit", "Write", "NotebookEdit"):
         return False, f"read-only role SM_AGENT_ROLE={os.environ.get('SM_AGENT_ROLE')} cannot invoke '{tool_name}'"
-    if tool_name in ("Edit", "Write", "NotebookEdit", "Bash"):
+    if tool_name in ("Edit", "Write", "NotebookEdit", "Bash") and os.environ.get("SM_AGENT_ROLE", "").strip() != "supervisor":
         fsha = _frozen_sha_for_cwd(cwd)
         if fsha:
             return False, f"review-freeze active at {fsha[:12]}: supervisor must run gate-kernel.py reopen before any further '{tool_name}' mutations"
