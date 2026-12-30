@@ -22,9 +22,8 @@ Before every `git push`, update `README.md`, `docs/REFERENCE.md`, and `docs/ARCH
 - Herdr integration patterns (pane/agent/worktree usage)
 
 Specifically keep current:
-- Version badge, adaptive route summary, and slash-command table in `README.md`
-- "What's inside" component table, lens table, model tiers, `SM_*` config vars table, Context caps table, and manual selfcheck command in `docs/REFERENCE.md`
-- "How it works" mermaid diagram in `README.md` (if the top-level flow changes)
+- Version badge, starter commands, adaptive supervisor summary, and `assets/loop-{light,dark}.svg` diagram in `README.md` (if the top-level flow changes)
+- Slash-command table, "What's inside" component table, lens table, model tiers, `SM_*` config vars table, Context caps table, and manual selfcheck command in `docs/REFERENCE.md`
 - ARCHITECTURE roles table, flowchart, stage-by-stage descriptions, component map in `docs/ARCHITECTURE.md`
 
 **Never push without checking these.** If a `bin/` script changed, `docs/REFERENCE.md` (and `docs/ARCHITECTURE.md`) must reflect it. If the skill or user-facing workflow changed, `README.md` and `docs/ARCHITECTURE.md` must reflect it.

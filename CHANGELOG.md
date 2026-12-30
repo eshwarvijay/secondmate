@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.64
+
+- Editorial, zero-jargon `README.md` polish (`101` lines, `~5.0 KB` — `-94.5%` from `v0.1.62`) + bespoke light/dark architectural SVGs (`assets/loop-light.svg`, `assets/loop-dark.svg`):
+  - Replaced inline Mermaid clutter, rainbow shields, and internal script/enum names on the front page with monochrome `111111` badges, `<picture>` dark/light vector loop art, collapsible harness quick-starts, a concrete round-1 checker catch & SHA-bound hold transcript, and plain-English adaptive supervisor guidance, while keeping 100% of technical script/env/lens specs in `docs/REFERENCE.md`.
+
 ## 0.1.63
 
 - Minimal aesthetic redesign of `README.md` and extraction of the complete technical reference into `docs/REFERENCE.md`:
