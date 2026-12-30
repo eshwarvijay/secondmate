@@ -1,7 +1,7 @@
 ---
 name: drift-report
 description: >
-  Check secondmate's own docs (README.md, docs/ARCHITECTURE.md,
+  Check secondmate's own docs (README.md, docs/REFERENCE.md, docs/ARCHITECTURE.md,
   skills/secondmate/SKILL.md) against its own bin/ scripts for drift — a
   documented flag/subcommand/default/selfcheck form that no longer matches
   the real script, or a documented script that was renamed/removed. Use
@@ -18,12 +18,13 @@ open today).
 
 ## Scope — exactly these four surfaces
 
-1. **README.md's "What's inside" component table** — for each `bin/*.sh`/`bin/*.py` row: the file
-   exists, and any flag name/default/subcommand the row describes is real.
-2. **README.md's env var table** — each `SM_*` var is actually read somewhere under `bin/` (a var
+1. **README.md & docs/REFERENCE.md's "What's inside" component table** — for each `bin/*.sh`/`bin/*.py`
+   mention in `README.md` (version badge, commands, route summary) and each row in `docs/REFERENCE.md`:
+   the file exists, and any flag name/default/subcommand described is real.
+2. **docs/REFERENCE.md's env var table** — each `SM_*` var is actually read somewhere under `bin/` (a var
    documented as read only by a skill/prompt file, not a `bin/` script, is not drift — check where
    the table itself says it's read).
-3. **README.md's manual-install selfcheck block** (`bin/verdict.py selfcheck && bin/loop-guard.sh
+3. **docs/REFERENCE.md's manual-install selfcheck block** (`bin/verdict.py selfcheck && bin/loop-guard.sh
    selfcheck && ...`) — each listed invocation is the script's real current form. Subcommand vs
    `--flag` is exactly the kind of mismatch to catch (e.g. `verdict.py selfcheck` vs `verdict.py
    --selfcheck` — check the script's own arg handling, don't guess from the name).
@@ -61,8 +62,8 @@ No evidence on both sides → don't report it as a finding, even if something fe
 ```
 # Drift report — <git rev-parse HEAD short SHA>, <date>
 
-Checked: README.md ("What's inside" table, env var table, selfcheck block), docs/ARCHITECTURE.md
-(component map + stage descriptions), skills/secondmate/SKILL.md, against bin/ at <SHA>.
+Checked: README.md, docs/REFERENCE.md ("What's inside" table, env var table, selfcheck block),
+docs/ARCHITECTURE.md (component map + stage descriptions), skills/secondmate/SKILL.md, against bin/ at <SHA>.
 
 ## Divergences
 
@@ -81,8 +82,8 @@ If nothing is wrong, skip straight to the sentinel — still with full provenanc
 ```
 # Drift report — <SHA>, <date>
 
-Checked: README.md ("What's inside" table, env var table, selfcheck block), docs/ARCHITECTURE.md
-(component map + stage descriptions), skills/secondmate/SKILL.md, against bin/ at <SHA>.
+Checked: README.md, docs/REFERENCE.md ("What's inside" table, env var table, selfcheck block),
+docs/ARCHITECTURE.md (component map + stage descriptions), skills/secondmate/SKILL.md, against bin/ at <SHA>.
 
 NO DRIFT FOUND.
 ```
@@ -92,8 +93,8 @@ NO DRIFT FOUND.
 - Don't build a parser/AST tool or a new `bin/` script for this. Read+grep+run directly.
 - Don't wire this into the maker/checker SOP, merge-sequencer, or any enforced gate. Standalone,
   on-demand only.
-- Don't take user-supplied paths. This skill always checks this repo's own README.md,
-  docs/ARCHITECTURE.md, skills/secondmate/SKILL.md, and bin/ — nothing else.
+- Don't take user-supplied paths. This skill always checks this repo's own `README.md`,
+  `docs/REFERENCE.md`, `docs/ARCHITECTURE.md`, `skills/secondmate/SKILL.md`, and `bin/` — nothing else.
 - Any shell command you run as part of this check must be the exact, literal, repo-local command
   (e.g. the script's own documented selfcheck invocation) — never built by concatenating anything
   from outside this repo.

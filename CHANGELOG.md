@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.63
+
+- Minimal aesthetic redesign of `README.md` and extraction of the complete technical reference into `docs/REFERENCE.md`:
+  - Streamlined `README.md` (~91.5 KB → ~7 KB) around first-class `Claude Code`, `Antigravity (agy)`, `pi`, and `herdr` installation, the 4 adaptive supervisor routes (`Surgical`, `Research & Audit`, `Implementation [Plan-of-3 / 6-Model]`, `Session Handover`), `gate-kernel.py` post-diff risk escalation, `worker-loop-guard.py` + `loop-controller.py` Round-3 escape pivots, zero-touch `funes` auto-sync, and `eval-bench.py`.
+  - Added `docs/REFERENCE.md` housing the full `bin/*` CLI & hook catalog, specialist `bin/lenses/*` matrix, `bin/models.py` tier rules (`R1`/`R2`), `SM_*` environment variable table, single-source `Context caps` table, `reusable-review.yml` CI security & pin-bumping guide, and the 67-script selfcheck verification suite.
+  - Updated `CLAUDE.md`, `skills/drift-report/SKILL.md`, `docs/ARCHITECTURE.md`, and the documentation/hardening test suites (`tests/test_docs_defaults.py`, `tests/test_models_docs.py`, `tests/test_review_hardening.py`, `tests/test_workflow.py`, `tests/test_wave3_intelligence_and_safety.py`) to guard both `README.md` and `docs/REFERENCE.md`.
+
 ## 0.1.62
 
 - Zero-env-tax automatic background memory sync (`bin/auto-sync-memory.py`, `hooks/hooks.json`, `bin/init-repo-funes.sh`, `bin/sync-memory.sh`, `bin/preserve-worktree-traces.py`, `bin/mark-maker.sh`, `bin/hold.py`, `bin/close-out.sh`, `bin/close-out-evidence.py`, `bin/handover.py`, `bin/doctor.sh`, `bin/audit-to-funes.py`):

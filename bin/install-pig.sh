@@ -3,7 +3,7 @@
 #   install-pig.sh --version V --pins-dir DIR --install-dir DIR [--archive PATH]
 # --archive skips the download (tests/offline) but the hash is still verified. Fails closed (exit 2) on a missing pin
 # file, a missing platform line, a hash mismatch, or an archive whose pig member is not a plain regular file.
-# Bump procedure: README "Bumping pinned downloads".
+# Bump procedure: docs/REFERENCE.md "Bumping pinned downloads".
 set -euo pipefail
 die() { echo "install-pig: $*" >&2; exit 2; }
 
@@ -44,7 +44,7 @@ case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; *) die "unsupporte
 case "$(uname -m)" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) die "unsupported arch: $(uname -m)" ;; esac
 name="pig-$version-$os-$arch"
 pinfile="$pins/pig-$version.sha256"
-[ -f "$pinfile" ] || die "no pin file $pinfile (add it to the reviewed tools repo; see README)"
+[ -f "$pinfile" ] || die "no pin file $pinfile (add it to the reviewed tools repo; see docs/REFERENCE.md)"
 want="$(awk -v n="$name.tar.gz" '$2 == n { print $1 }' "$pinfile")"
 [ "$(printf '%s\n' "$want" | grep -c .)" = 1 ] && printf '%s' "$want" | grep -Eq '^[0-9a-f]{64}$' || die "no (unique) sha256 pin for $name.tar.gz in $pinfile"
 

@@ -15,20 +15,18 @@ and shared task ownership.
 
 ## Docs must stay in sync with code
 
-Before every `git push`, update `README.md` and `docs/ARCHITECTURE.md` to reflect any changes to:
+Before every `git push`, update `README.md`, `docs/REFERENCE.md`, and `docs/ARCHITECTURE.md` to reflect any changes to:
 - `bin/` scripts (new scripts, changed flags, changed defaults)
 - `skills/secondmate/SKILL.md` (new phases, changed patterns, updated commands)
 - `.claude-plugin/plugin.json` (version bumps)
 - Herdr integration patterns (pane/agent/worktree usage)
 
 Specifically keep current:
-- Version badge in README
-- "What's inside" component table (add/remove/update rows for bin/ changes)
-- "How it works" mermaid diagram (if the flow changes)
-- Config vars table (`SM_*` env vars)
-- Manual install selfcheck command (add new `--selfcheck` calls)
-- ARCHITECTURE roles table, flowchart, stage-by-stage descriptions, component map
+- Version badge, adaptive route summary, and slash-command table in `README.md`
+- "What's inside" component table, lens table, model tiers, `SM_*` config vars table, Context caps table, and manual selfcheck command in `docs/REFERENCE.md`
+- "How it works" mermaid diagram in `README.md` (if the top-level flow changes)
+- ARCHITECTURE roles table, flowchart, stage-by-stage descriptions, component map in `docs/ARCHITECTURE.md`
 
-**Never push without checking these.** If a bin script changed, the README table must reflect it. If the skill changed, the ARCHITECTURE stages must reflect it.
+**Never push without checking these.** If a `bin/` script changed, `docs/REFERENCE.md` (and `docs/ARCHITECTURE.md`) must reflect it. If the skill or user-facing workflow changed, `README.md` and `docs/ARCHITECTURE.md` must reflect it.
 
-Before relying on memory for this check, run the `drift-report` skill (`skills/drift-report/SKILL.md`) — it checks these same docs against the real `bin/` scripts for you.
+Before relying on memory for this check, run the `drift-report` skill (`skills/drift-report/SKILL.md`) — it checks `README.md`, `docs/REFERENCE.md`, `docs/ARCHITECTURE.md`, and `skills/secondmate/SKILL.md` against the real `bin/` scripts for you.

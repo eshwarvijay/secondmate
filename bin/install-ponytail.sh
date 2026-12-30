@@ -36,7 +36,7 @@ done
 [ -n "$version" ] && [ -n "$pins" ] && [ -n "$dest" ] || die "usage: --version V --pins-dir DIR --dest DIR [--tarball PATH]"
 printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$' || die "bad version: $version"
 pinfile="$pins/ponytail-$version.integrity"
-[ -f "$pinfile" ] || die "no pin file $pinfile (add it to the reviewed tools repo; see README)"
+[ -f "$pinfile" ] || die "no pin file $pinfile (add it to the reviewed tools repo; see docs/REFERENCE.md)"
 want="$(tr -d '[:space:]' < "$pinfile")"
 printf '%s' "$want" | grep -Eq '^sha512-[A-Za-z0-9+/]+=*$' || die "malformed pin in $pinfile"
 

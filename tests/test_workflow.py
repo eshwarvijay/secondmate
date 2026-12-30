@@ -200,11 +200,14 @@ def test_tools_ref_must_be_a_full_sha_unless_explicitly_opted_out():
 
 
 def test_docs_claim_pinning_only_where_enforced_and_document_the_residual_and_ci():
-    readme, arch = ROOT.joinpath("README.md").read_text(), ROOT.joinpath("docs", "ARCHITECTURE.md").read_text()
-    for t in (readme, arch):
+    readme = ROOT.joinpath("README.md").read_text(encoding="utf-8")
+    reference = ROOT.joinpath("docs", "REFERENCE.md").read_text(encoding="utf-8")
+    arch = ROOT.joinpath("docs", "ARCHITECTURE.md").read_text(encoding="utf-8")
+    assert "docs/REFERENCE.md" in readme
+    for t in (reference, arch):
         assert "allow-unpinned-tools-ref" in t and "Require workflows to pass" in t and "CODEOWNERS" in t and "pull_request_target" in t
         assert "writer" in t.lower() and "tests.yml" in t
-    assert "full 40-hex" in readme and "full 40-hex" in arch
+    assert "full 40-hex" in reference and "full 40-hex" in arch
 
 
 def test_repo_tests_workflow_is_pinned_least_privilege_and_runs_the_docker_reproduction():
