@@ -1,11 +1,12 @@
 # secondmate Technical Reference
 
-Complete reference for `secondmate` (`v0.1.63`): skills, hooks, `bin/*` CLI tools, specialist review lenses, tier model resolution, `SM_*` environment variables, context caps, the reusable GitHub Actions PR review workflow, and selfcheck verification.
+Complete reference for `secondmate` (`v0.1.64`): slash commands, skills, hooks, `bin/*` CLI tools, specialist review lenses, tier model resolution, `SM_*` environment variables, context caps, the reusable GitHub Actions PR review workflow, and selfcheck verification.
 
 For the high-level overview and quick start, see [`README.md`](../README.md). For design rationale, stage guarantees, and state machines, see [`docs/ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Table of contents
 
+- [Slash commands (`commands/*.md`)](#slash-commands)
 - [What's inside (`skills/`, `hooks/`, `bin/*`)](#whats-inside)
 - [Scope-guard heuristic limitations & kernel sandbox](#scope-guard-heuristic-limitations--kernel-sandbox)
 - [Specialized review lenses (`bin/lenses/*`)](#specialized-review-lenses)
@@ -19,6 +20,16 @@ For the high-level overview and quick start, see [`README.md`](../README.md). Fo
 - [Companions & manual install / selfcheck verification](#companions--manual-install--selfcheck-verification)
 
 ---
+
+## Slash commands
+
+| Command | Source | What it does |
+|---|---|---|
+| `/loop-task <goal>` | `commands/loop-task.md` | Run a change end-to-end through the adaptive maker/checker loop, `verify-gate.sh`, and a SHA-bound human hold |
+| `/secondmate-reason <question>` | `commands/secondmate-reason.md` | Ask a read-only, tool-free reasoning model (`bin/reason.sh`) for root-cause analysis, plan review, or a pre-mortem |
+| `/secondmate-handover [args]` | `commands/secondmate-handover.md` | Discover, claim, verify behind a mandatory `hold.py` human gate, and resume cross-teammate sessions via `funes` |
+| `/secondmate-verify <args>` | `commands/secondmate-verify.md` | Run the standalone exact-SHA `bin/verify-gate.sh` pre-integration check on a maker worktree |
+| `/secondmate-doctor` | `commands/secondmate-doctor.md` | Auto-detect and install companions (`pi`, `herdr`, `ponytail`, `adhd`, `funes`, `trufflehog`) and heal config/skill drift |
 
 ## What's inside
 

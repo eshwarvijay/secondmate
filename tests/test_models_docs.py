@@ -8,7 +8,7 @@ ARCH = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
 
 
 def test_readme_documents_the_tier_model_config():
-    assert "docs/REFERENCE.md" in README and "models.py" in README
+    assert "docs/REFERENCE.md" in README and "docs/TEAM-SETUP.md" in README
     for needle in ("`SM_MODELS_CONFIG`", "`SM_MAKER_MODEL`", "`SM_MODEL_OVERRIDE_LOG`",
                    "bin/models.py", "Model tiers", "--allow-light-checker"):
         assert needle in REFERENCE, needle
