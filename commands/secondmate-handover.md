@@ -17,9 +17,14 @@ Arguments: $ARGUMENTS
 ## Execution Steps
 
 1. **If `$ARGUMENTS` is empty or starts with `list`:**
-   ```bash
-   PYTHONDONTWRITEBYTECODE=1 python3 -B "${CLAUDE_PLUGIN_ROOT}/bin/handover.py" list --repo . $ARGUMENTS
-   ```
+   - When `$ARGUMENTS` is empty:
+     ```bash
+     PYTHONDONTWRITEBYTECODE=1 python3 -B "${CLAUDE_PLUGIN_ROOT}/bin/handover.py" list --repo .
+     ```
+   - When `$ARGUMENTS` starts with `list` (for example `list --author alice` or `list --task PROJ-1042`):
+     ```bash
+     PYTHONDONTWRITEBYTECODE=1 python3 -B "${CLAUDE_PLUGIN_ROOT}/bin/handover.py" $ARGUMENTS --repo .
+     ```
    Present the Mode B Secondmate task clusters and Mode A plain sessions (with `pushed_by`, `active_owner`, and `status`) and ask which `--task <ID>` or `--session <SID>` the human wants to take over.
 
 2. **Prepare & Verify (read-only on primary checkout):**

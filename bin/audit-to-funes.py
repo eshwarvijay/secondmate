@@ -30,6 +30,10 @@ Design invariants:
 """
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True  # never litter bin/__pycache__ (breaks verify-tools-integrity.sh)
+
 import argparse
 import datetime as dt
 import hashlib
@@ -40,12 +44,9 @@ import pathlib
 import re
 import stat
 import subprocess
-import sys
 import tempfile
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-
-sys.dont_write_bytecode = True  # never litter bin/__pycache__ (breaks verify-tools-integrity.sh)
 
 HARNESS = "secondmate-audit"
 FORMAT_VERSION = 1
