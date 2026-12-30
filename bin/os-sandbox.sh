@@ -232,8 +232,9 @@ _run_selfcheck() {
   git -C "$tmp/primary" add -A && git -C "$tmp/primary" commit -qm init
   git -C "$tmp/primary" worktree add -q -b sm/test-wt "$tmp/linked-wt" main
 
+  mkdir -p "$tmp/fake-home/.secondmate-markers" "$tmp/fake-home/.ssh"
   local dry=""
-  dry="$("$0" --worktree "$tmp/linked-wt" --allow-path "$tmp/extra" --allow-git-commit --deny-net --dry-run -- /bin/echo ok 2>&1)" || { echo "FAIL: --dry-run failed"; fails=1; }
+  dry="$(HOME="$tmp/fake-home" "$0" --worktree "$tmp/linked-wt" --allow-path "$tmp/extra" --allow-git-commit --deny-net --dry-run -- /bin/echo ok 2>&1)" || { echo "FAIL: --dry-run failed"; fails=1; }
   echo "$dry" | grep -q "GIT_HOOKS_DIR\|hooks" || { echo "FAIL: --dry-run missing git hooks protection"; fails=1; }
   echo "$dry" | grep -q "MARKERS_DIR\|\.secondmate-markers" || { echo "FAIL: --dry-run missing .secondmate-markers protection"; fails=1; }
 
