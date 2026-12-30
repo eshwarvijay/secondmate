@@ -332,7 +332,7 @@ def main():
                                     os.replace(tmp, dst)
         except OSError as exc:
             print(f"WARNING: deferred observations harvest failed for {wt} ({exc}); continuing teardown", file=sys.stderr)
-        if funes_mem == "1":
+        if funes_mem != "0":
             prc, _, perr = run([
                 sys.executable, "-B",
                 os.path.join(HERE, "preserve-worktree-traces.py"),
@@ -383,6 +383,10 @@ def main():
         print(f"claim {a.task_id} released")
     else:
         print(f"claim {a.task_id}: not open (status query succeeded)")
+    if funes_mem != "0" and os.environ.get("SM_FUNES_AUTO_SYNC", "").strip() != "0":
+        auto_py = os.path.join(HERE, "auto-sync-memory.py")
+        if os.path.isfile(auto_py):
+            run([sys.executable, "-B", "-S", auto_py, "--trigger", "close-out", "--repo", top])
     print(f"close-out complete: {a.task_id} (branch {branch}, base {base})")
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.62
+
+- Zero-env-tax automatic background memory sync (`bin/auto-sync-memory.py`, `hooks/hooks.json`, `bin/init-repo-funes.sh`, `bin/sync-memory.sh`, `bin/preserve-worktree-traces.py`, `bin/mark-maker.sh`, `bin/hold.py`, `bin/close-out.sh`, `bin/close-out-evidence.py`, `bin/handover.py`, `bin/doctor.sh`, `bin/audit-to-funes.py`):
+  - Tri-state `SM_FUNES_MEMORY` (`1` = force on, `0` = hard off, unset/empty = auto-enabled whenever the checkout's `origin` is explicitly trusted in `$FUNES_HOME/config.toml` `[repo_remotes]` and `.funes.toml` is not `UNTRUSTED`, `OVERRIDDEN`, or `INVALID`; invalid values exit `2` in CLI mode and never block `Stop` hooks).
+  - `bin/auto-sync-memory.py` (`--hook <claude-session-start|claude-stop|agy>`, `--trigger <hold|close-out|handover> [--flush-now]`, `--worker`, `--status [--json]`, `--selfcheck`): `<20ms` pure-Python Layer-0 `os.lstat` trust + ambient-credential + local-diff precheck, `.cwd // .workspacePaths[0]` hook stdin routing, zero-FD `setsid` detachment, single-flight `$FUNES_HOME/auto-sync/locks/<repo-slug>.lock` (`O_NOFOLLOW`), two-tier `20s`/`120s` turn coalescing vs `0s` boundary flushes with monotonic `dirty_gen`/`synced_gen` trailing passes, `funes push --current-repo --if-ahead --probe-timeout-ms 2500` (`funes` v1.20.0+ with v1.17.0+ fallback), credential-`mtime`-aware backoff, secret-holdback quarantine suppression, and `<256 KiB` `0600` token-scrubbed logs.
+  - `bin/init-repo-funes.sh --check` TOFU URI value verification (`OVERRIDDEN:<local_uri>` when `.funes.toml` diverges from `[repo_remotes]`), `--keep-live-cwd` live worktree trace harvesting in `bin/preserve-worktree-traces.py`, `git cat-file --batch` blob streaming in `bin/audit-to-funes.py`, `-event-hold-` step recognition in `bin/handover.py`, and `funes auto-sync` + Antigravity (`agy`) plugin staleness rows in `bin/doctor.sh`.
+
 ## 0.1.61
 
 - Autonomous agentic intelligence & kernel safety upgrades (Wave 3):

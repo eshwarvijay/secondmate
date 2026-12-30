@@ -4,7 +4,7 @@
   preserve-worktree-traces.py --repo <primary> --worktree <wt>
                               [--out-dir DIR] [--funes-home DIR]
                               [--claude-dir DIR] [--pi-dir DIR] [--gemini-dir DIR]
-                              [--force] [--json]
+                              [--keep-live-cwd] [--force] [--json]
   preserve-worktree-traces.py selfcheck | --selfcheck
 
 Runs immediately BEFORE `herdr worktree remove` / `git worktree remove` (strictly after Phase 1
@@ -240,7 +240,7 @@ def _check_path_no_symlinks(base: pathlib.Path, raw_target: pathlib.Path, label:
 
 def _git_env() -> Dict[str, str]:
     env = os.environ.copy()
-    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"):
         env.pop(k, None)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["LC_ALL"] = "C"
@@ -1414,6 +1414,247 @@ def _rewrite_pending_spools(
     return rewritten
 
 
+def _pure_python_is_trusted_repo(raw_repo: str, raw_funes_home: Optional[str]) -> bool:
+    """Zero-subprocess pure-Python TOFU trust check (safe under poison-git test shims).
+
+    Returns True iff `raw_repo` is a git checkout with `.git` directory whose `origin` URL
+    normalizes to `owner/name`, is mapped in `$FUNES_HOME/config.toml` `[repo_remotes]`, and is
+    not overridden/invalid in `<primary>/.funes.toml`.
+    """
+    if not raw_repo or "\x00" in raw_repo or any(ord(c) < 0x20 for c in raw_repo):
+        return False
+    try:
+        caller_cwd = pathlib.Path(os.path.realpath(str(pathlib.Path.cwd())))
+        repo_p = pathlib.Path(raw_repo)
+        _check_path_no_symlinks(caller_cwd, repo_p, "--repo")
+        repo_abs = pathlib.Path(os.path.abspath(str(repo_p if repo_p.is_absolute() else (caller_cwd / repo_p))))
+        _check_path_no_symlinks(caller_cwd, repo_abs, "--repo")
+        dot_git = repo_abs / ".git"
+        st_git = os.lstat(str(dot_git))
+        if stat.S_ISLNK(st_git.st_mode) or not stat.S_ISDIR(st_git.st_mode):
+            return False
+    except (OSError, PreserveError):
+        return False
+
+    git_cfg_opened = _open_regular_nofollow(dot_git / "config", 256 * 1024)
+    if git_cfg_opened is None:
+        return False
+    git_cfg_text = git_cfg_opened[0].decode("utf-8", errors="replace")
+    origin_url = ""
+    in_origin = False
+    for raw_line in git_cfg_text.splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith("#") or s.startswith(";"):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            hdr = s[1:-1].strip()
+            in_origin = bool(re.match(r'^remote\s+"origin"$', hdr))
+            continue
+        if in_origin and "=" in s:
+            k, v = s.split("=", 1)
+            if k.strip().lower() == "url":
+                v_clean = v.strip()
+                if len(v_clean) >= 2 and v_clean[0] == v_clean[-1] and v_clean[0] in ('"', "'"):
+                    v_clean = v_clean[1:-1]
+                origin_url = v_clean.strip()
+                break
+    if not origin_url or any(c.isspace() for c in origin_url) or any(c in origin_url for c in ("?", "#", "\\", "%")):
+        return False
+
+    raw_path = ""
+    if "://" in origin_url:
+        scheme, rest = origin_url.split("://", 1)
+        if scheme.lower() == "file" or "/" not in rest:
+            return False
+        authority, raw_path = rest.split("/", 1)
+        if not authority or authority.startswith("-"):
+            return False
+    elif ":" in origin_url:
+        lhs, raw_path = origin_url.split(":", 1)
+        if not lhs or "/" in lhs or not raw_path or raw_path.startswith("//") or ":" in raw_path:
+            return False
+    else:
+        return False
+    norm_path = raw_path.rstrip("/")
+    if norm_path.endswith(".git"):
+        norm_path = norm_path[:-4].rstrip("/")
+    segs = [seg for seg in norm_path.split("/") if seg]
+    if len(segs) < 2 or any(seg in (".", "..") or "@" in seg for seg in segs):
+        return False
+    owner, name = segs[-2], segs[-1]
+    if not re.match(r"\A[A-Za-z0-9._-]+\Z", owner) or not re.match(r"\A[A-Za-z0-9._-]+\Z", name):
+        return False
+    repo_id = f"{owner}/{name}".lower()
+
+    home = pathlib.Path.home()
+    env_fhome = os.environ.get("FUNES_HOME", "").strip()
+    fhome = pathlib.Path(raw_funes_home) if raw_funes_home else (pathlib.Path(env_fhome) if env_fhome else (home / ".funes"))
+    fcfg_opened = _open_regular_nofollow(fhome / "config.toml", 256 * 1024)
+
+    def _strip_comment(raw_l: str) -> str:
+        in_dq = False
+        in_sq = False
+        esc = False
+        for i_c, ch in enumerate(raw_l):
+            if esc:
+                esc = False
+                continue
+            if in_dq:
+                if ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_dq = False
+                continue
+            if in_sq:
+                if ch == "'":
+                    in_sq = False
+                continue
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "#":
+                return raw_l[:i_c]
+        return raw_l
+
+    def _canon_uri(u: str) -> str:
+        if not isinstance(u, str) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in u):
+            return ""
+        t = u.strip()
+        if not t or any(c.isspace() for c in t) or any(c in t for c in "\\?#;|&$`'\"<>(){}*!"):
+            return ""
+        if t.startswith("gs://"):
+            body = t[5:]
+            if not body or body.startswith("/"):
+                return ""
+            parts = body.split("/", 1)
+            bkt = parts[0]
+            if not re.match(r"\A[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]\Z", bkt) or ".." in bkt:
+                return ""
+            if len(parts) == 2:
+                psegs = [seg for seg in parts[1].split("/") if seg]
+                if any(seg in (".", "..") or not re.match(r"\A[A-Za-z0-9._/@+-]+\Z", seg) for seg in psegs):
+                    return ""
+                pfx = "/".join(psegs)
+                return f"gs://{bkt}/{pfx}" if pfx else f"gs://{bkt}"
+            return f"gs://{bkt}"
+        if t.startswith("hf://"):
+            rest = t[5:]
+            if not rest.startswith("datasets/"):
+                return ""
+            segs = [seg for seg in rest[9:].split("/") if seg]
+            if len(segs) < 2:
+                return ""
+            ow, nm = segs[0], segs[1]
+            if not re.match(r"\A[A-Za-z0-9._-]+\Z", ow) or ow in (".", "..") or not re.match(r"\A[A-Za-z0-9._-]+\Z", nm) or nm in (".", ".."):
+                return ""
+            psegs = segs[2:]
+            if any(seg in (".", "..") or not re.match(r"\A[A-Za-z0-9._/@+-]+\Z", seg) for seg in psegs):
+                return ""
+            pfx = "/".join(psegs)
+            return f"hf://datasets/{ow}/{nm}/{pfx}" if pfx else f"hf://datasets/{ow}/{nm}"
+        if ":" not in t and "/" in t and not t.startswith(("/", ".", "~", "-")):
+            segs = [seg for seg in t.split("/") if seg]
+            if len(segs) >= 2:
+                ow, nm = segs[0], segs[1]
+                if re.match(r"\A[A-Za-z0-9._-]+\Z", ow) and ow not in (".", "..") and re.match(r"\A[A-Za-z0-9._-]+\Z", nm) and nm not in (".", ".."):
+                    psegs = segs[2:]
+                    if any(seg in (".", "..") or not re.match(r"\A[A-Za-z0-9._/@+-]+\Z", seg) for seg in psegs):
+                        return ""
+                    pfx = "/".join(psegs)
+                    return f"hf://datasets/{ow}/{nm}/{pfx}" if pfx else f"hf://datasets/{ow}/{nm}"
+        return ""
+
+    aliases: Dict[str, str] = {}
+    repo_remotes: Dict[str, str] = {}
+    if fcfg_opened is not None:
+        section = ""
+        for raw_line in fcfg_opened[0].decode("utf-8", errors="replace").splitlines():
+            s = _strip_comment(raw_line).strip()
+            if not s:
+                continue
+            if s.startswith("[") and s.endswith("]"):
+                section = s[1:-1].strip()
+                continue
+            if section in ("remotes", "repo_remotes") and "=" in s:
+                k_part, v_part = s.split("=", 1)
+                key = k_part.strip()
+                if len(key) >= 2 and key[0] == key[-1] and key[0] in ('"', "'"):
+                    key = key[1:-1]
+                m_val = re.match(r'^\s*"([^"\\]*)"\s*$', v_part) or re.match(r"^\s*'([^']*)'\s*$", v_part)
+                if not key or not m_val:
+                    continue
+                val = m_val.group(1).strip()
+                if section == "remotes":
+                    aliases[key] = val
+                else:
+                    repo_remotes[key.lower()] = val
+
+    mapped_raw = repo_remotes.get(repo_id)
+    local_uri = _canon_uri(aliases.get(mapped_raw, mapped_raw)) if mapped_raw else ""
+
+    # Inspect `<repo>/.funes.toml` (`O_NOFOLLOW`):
+    repo_toml = repo_abs / ".funes.toml"
+    rt_exists = False
+    try:
+        st_rt = os.lstat(str(repo_toml))
+        rt_exists = True
+    except FileNotFoundError:
+        st_rt = None
+    except OSError:
+        return False
+
+    if not rt_exists:
+        if local_uri:
+            return True
+        if not repo_remotes:
+            bound_opened = _open_regular_nofollow(fhome / "bound", 4096)
+            if bound_opened is not None:
+                bspec = bound_opened[0].decode("utf-8", errors="replace").strip()
+                if bspec and bspec != "local":
+                    buri = _canon_uri(aliases.get(bspec, bspec))
+                    if buri:
+                        cand_uris = [buri]
+                        if buri.startswith("hf://datasets/"):
+                            cand_uris.append(buri[len("hf://datasets/") :])
+                        for cu in cand_uris:
+                            san = "".join(c if (c.isascii() and c.isalnum()) or c in ("-", ".") else "_" for c in cu)
+                            rcpt = _open_regular_nofollow(fhome / "pushed" / (san or "default"), 16 * 1024 * 1024)
+                            if rcpt is not None and rcpt[0].strip():
+                                return True
+        return False
+
+    assert st_rt is not None
+    if not local_uri or stat.S_ISLNK(st_rt.st_mode) or not stat.S_ISREG(st_rt.st_mode):
+        return False
+    rt_opened = _open_regular_nofollow(repo_toml, 64 * 1024)
+    if rt_opened is None:
+        return False
+    rt_sec: Optional[str] = None
+    rt_remote: Optional[str] = None
+    for raw_line in rt_opened[0].decode("utf-8", errors="replace").splitlines():
+        s = _strip_comment(raw_line).strip()
+        if not s:
+            continue
+        if s.startswith("["):
+            if s != "[memory]" or rt_sec is not None:
+                return False
+            rt_sec = "memory"
+            continue
+        if rt_sec != "memory" or "=" not in s:
+            return False
+        k_part, v_part = s.split("=", 1)
+        if k_part.strip() != "remote" or rt_remote is not None:
+            return False
+        m_val = re.match(r'^\s*"([^"\\]*)"\s*$', v_part) or re.match(r"^\s*'([^']*)'\s*$", v_part)
+        if not m_val:
+            return False
+        rt_remote = _canon_uri(aliases.get(m_val.group(1).strip(), m_val.group(1).strip()))
+    if not rt_remote:
+        return False
+    return rt_remote == local_uri
+
+
 def preserve(
     *,
     raw_repo: str,
@@ -1423,8 +1664,10 @@ def preserve(
     raw_claude_dir: Optional[str],
     raw_pi_dir: Optional[str],
     raw_gemini_dir: Optional[str],
+    keep_live_cwd: bool = False,
 ) -> Dict[str, Any]:
     primary_real, wt_real, common_dir_real = _verify_linked_worktree(raw_repo, raw_wt)
+    target_cwd = wt_real if keep_live_cwd else primary_real
 
     caller_cwd = pathlib.Path(os.path.realpath(str(pathlib.Path.cwd())))
     if raw_out_dir:
@@ -1449,6 +1692,54 @@ def preserve(
     staged_outputs: List[Tuple[str, bytes, os.stat_result]] = []
     by_harness: Dict[str, int] = {"claude": 0, "pi": 0, "agy": 0}
 
+    # Best-effort worktree lease registration in `$FUNES_HOME/repo-map.json` so both live
+    # (`--keep-live-cwd`) and historical spooled turns resolve `Chunk.repo` accurately.
+    funes_candidates: List[pathlib.Path] = []
+    sm_fbin = os.environ.get("SM_FUNES_BIN", "").strip()
+    if sm_fbin and os.path.isabs(sm_fbin):
+        funes_candidates.append(pathlib.Path(sm_fbin))
+    else:
+        sm_finst = os.environ.get("SM_FUNES_INSTALL_DIR", "").strip()
+        if sm_finst and os.path.isabs(sm_finst):
+            funes_candidates.append(pathlib.Path(sm_finst) / "funes")
+        for seg in os.environ.get("PATH", "").split(os.pathsep):
+            if seg and os.path.isabs(seg):
+                funes_candidates.append(pathlib.Path(seg) / "funes")
+        funes_candidates.append(home / ".local" / "bin" / "funes")
+        funes_candidates.append(pathlib.Path("/opt/homebrew/bin/funes"))
+        funes_candidates.append(pathlib.Path("/usr/local/bin/funes"))
+    euid = os.geteuid()
+    resolved_funes: Optional[str] = None
+    for fc in funes_candidates:
+        try:
+            rf = os.path.realpath(str(fc))
+            st_f = os.stat(rf)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st_f.st_mode) or not os.access(rf, os.X_OK):
+            continue
+        if (st_f.st_mode & 0o022) != 0 or st_f.st_uid not in (0, euid):
+            continue
+        if any(os.path.commonpath([rf, root_r]) == root_r for root_r in (primary_real, wt_real)):
+            continue
+        resolved_funes = rf
+        break
+    if resolved_funes:
+        try:
+            rec_env = _git_env()
+            rec_env["FUNES_HOME"] = str(funes_home)
+            subprocess.run(
+                [resolved_funes, "config", "record-worktree", wt_real, "--from-checkout", primary_real],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=rec_env,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     # 1. Claude native transcripts
     for cpath in _discover_claude_transcripts(claude_dir, wt_real, raw_wt):
         opened = _open_regular_nofollow(cpath, MAX_TRANSCRIPT_BYTES)
@@ -1456,7 +1747,7 @@ def preserve(
             continue
         raw_bytes, st = opened
         recs = _parse_jsonl_objects(raw_bytes)
-        res = _convert_claude_records(recs, cpath.stem, wt_real, primary_real, _format_epoch_utc(st.st_mtime))
+        res = _convert_claude_records(recs, cpath.stem, wt_real, target_cwd, _format_epoch_utc(st.st_mtime))
         if res is None:
             continue
         sid, turns = res
@@ -1471,7 +1762,7 @@ def preserve(
             continue
         raw_bytes, st = opened
         recs = _parse_jsonl_objects(raw_bytes)
-        res = _convert_pi_records(recs, ppath.stem, wt_real, primary_real, _format_epoch_utc(st.st_mtime))
+        res = _convert_pi_records(recs, ppath.stem, wt_real, target_cwd, _format_epoch_utc(st.st_mtime))
         if res is None:
             continue
         sid, turns = res
@@ -1486,7 +1777,7 @@ def preserve(
             continue
         raw_bytes, st = opened
         recs = _parse_jsonl_objects(raw_bytes)
-        turns_opt = _convert_agy_records(recs, sid, primary_real, _format_epoch_utc(st.st_mtime))
+        turns_opt = _convert_agy_records(recs, sid, target_cwd, _format_epoch_utc(st.st_mtime))
         if turns_opt is None:
             continue
         payload = "".join(json.dumps(t, ensure_ascii=False, separators=(",", ":")) + "\n" for t in turns_opt).encode("utf-8")
@@ -1506,8 +1797,8 @@ def preserve(
             if _atomic_write_turns(out_dir / fname, payload, st):
                 written_files += 1
 
-    # 4. Pending spool cwd rewrite
-    rewritten_spools = _rewrite_pending_spools(funes_home, wt_real, primary_real, warnings)
+    # 4. Pending spool cwd rewrite (skipped under --keep-live-cwd while <wt> remains active).
+    rewritten_spools = 0 if keep_live_cwd else _rewrite_pending_spools(funes_home, wt_real, primary_real, warnings)
 
     return {
         "enabled": True,
@@ -1564,7 +1855,7 @@ def _selfcheck() -> int:
             )
             assert p_bad.returncode == 2 and not git_marker.exists(), (p_bad.returncode, p_bad.stderr)
 
-            # 2. Unset / 0 SM_FUNES_MEMORY exits 0 immediately without git.
+            # 2. Unset (untrusted) or 0 SM_FUNES_MEMORY exits 0 immediately without git.
             p_off = subprocess.run(
                 [sys.executable, "-B", __file__, "--repo", str(primary), "--worktree", str(wt)],
                 env={**os.environ, "SM_FUNES_MEMORY": "0", "PATH": f"{bad_bin}:{os.environ.get('PATH', '')}"},
@@ -1572,6 +1863,26 @@ def _selfcheck() -> int:
                 text=True,
             )
             assert p_off.returncode == 0 and not git_marker.exists(), (p_off.returncode, p_off.stderr)
+
+            untrusted_fhome = root / "untrusted-fhome"
+            untrusted_fhome.mkdir()
+            p_untrusted = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    __file__,
+                    "--repo",
+                    str(primary),
+                    "--worktree",
+                    str(wt),
+                    "--funes-home",
+                    str(untrusted_fhome),
+                ],
+                env={**os.environ, "SM_FUNES_MEMORY": "", "PATH": f"{bad_bin}:{os.environ.get('PATH', '')}"},
+                capture_output=True,
+                text=True,
+            )
+            assert p_untrusted.returncode == 0 and not git_marker.exists(), (p_untrusted.returncode, p_untrusted.stderr)
 
             # 3. Seed native Claude, Pi, Agy transcripts + sibling prefix trap + pending spools.
             cdir = root / "claude"
@@ -1656,6 +1967,62 @@ def _selfcheck() -> int:
             assert rewritten_turn["cwd"] == primary_real
             assert int(spool_file.stat().st_mtime) == fixed_mtime
 
+            # --keep-live-cwd preserves wt_real on converted turns and skips spool rewrite.
+            live_out = root / "live-out"
+            spool_live = fhome / "spool" / "agy" / "spooled-live.funes.jsonl"
+            spool_live.write_text(
+                json.dumps({"format": 1, "session_id": "splive", "cwd": f"{wt_real}/nested", "turn_uuid": "t1", "seq": 0, "ts": "2026-12-01T10:03:00Z", "role": "user", "blocks": [{"block_type": "text", "text": "live"}], "harness": "agy"}) + "\n",
+                encoding="utf-8",
+            )
+            res_live = preserve(
+                raw_repo=str(primary),
+                raw_wt=str(wt),
+                raw_out_dir=str(live_out),
+                raw_funes_home=str(fhome),
+                raw_claude_dir=str(cdir),
+                raw_pi_dir=str(pdir),
+                raw_gemini_dir=str(gdir),
+                keep_live_cwd=True,
+            )
+            assert res_live["rewritten_spools"] == 0, res_live
+            for of in sorted(live_out.glob("*.funes.jsonl")):
+                for line in _split_jsonl_lines(of.read_text(encoding="utf-8")):
+                    assert json.loads(line)["cwd"] == wt_real
+            assert json.loads(_split_jsonl_lines(spool_live.read_text(encoding="utf-8"))[0])["cwd"] == f"{wt_real}/nested"
+
+            # Auto-enabled when SM_FUNES_MEMORY="" and repo is trusted in config.toml [repo_remotes].
+            (fhome / "config.toml").write_text('[repo_remotes]\n"acme/demo" = "gs://team-bucket/demo"\n', encoding="utf-8")
+            auto_out = root / "auto-out"
+            p_auto = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    __file__,
+                    "--repo",
+                    str(primary),
+                    "--worktree",
+                    str(wt),
+                    "--out-dir",
+                    str(auto_out),
+                    "--funes-home",
+                    str(fhome),
+                    "--claude-dir",
+                    str(cdir),
+                    "--pi-dir",
+                    str(pdir),
+                    "--gemini-dir",
+                    str(gdir),
+                    "--keep-live-cwd",
+                    "--json",
+                ],
+                env={**os.environ, "SM_FUNES_MEMORY": ""},
+                capture_output=True,
+                text=True,
+            )
+            assert p_auto.returncode == 0, p_auto.stderr
+            auto_summary = json.loads(p_auto.stdout)
+            assert auto_summary["enabled"] is True and auto_summary["preserved_files"] == 3, auto_summary
+
             # Primary checkout refused as --worktree.
             try:
                 preserve(
@@ -1696,11 +2063,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--claude-dir", default=None, help="Override Claude config dir (default: $CLAUDE_CONFIG_DIR or ~/.claude)")
     ap.add_argument("--pi-dir", default=None, help="Override Pi dir (default: ~/.pi)")
     ap.add_argument("--gemini-dir", default=None, help="Override Gemini/Antigravity dir (default: ~/.gemini)")
+    ap.add_argument("--keep-live-cwd", action="store_true", help="Keep live worktree cwd instead of rewriting to primary")
     ap.add_argument("--force", action="store_true", help="Run even when SM_FUNES_MEMORY is unset/0")
     ap.add_argument("--json", action="store_true", help="Print JSON summary on stdout")
     args = ap.parse_args(argv)
 
-    if env_mode in ("", "0") and not args.force:
+    enabled = args.force or env_mode == "1" or (
+        env_mode == "" and _pure_python_is_trusted_repo(args.repo, args.funes_home)
+    )
+    if not enabled:
         if args.json:
             print(json.dumps({"enabled": False, "preserved_files": 0, "rewritten_spools": 0, "warnings": []}, sort_keys=True))
         return 0
@@ -1714,6 +2085,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raw_claude_dir=args.claude_dir,
             raw_pi_dir=args.pi_dir,
             raw_gemini_dir=args.gemini_dir,
+            keep_live_cwd=args.keep_live_cwd,
         )
     except PreserveError as exc:
         sys.stderr.write(f"preserve-worktree-traces: {exc}\n")

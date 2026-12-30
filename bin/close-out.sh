@@ -213,7 +213,7 @@ if [ -n "$wt_path" ] && [ -d "$wt_path" ]; then
     if [ -n "$(_git -C "$wt_path" status --porcelain 2>/dev/null)" ]; then
         refuse "worktree ${wt_path} is dirty -- refusing removal (bank or discard the diff first)"
     elif [ "$merged" = "1" ]; then
-        if [ "${SM_FUNES_MEMORY:-}" = "1" ]; then
+        if [ "${SM_FUNES_MEMORY:-}" != "0" ]; then
             PYTHONDONTWRITEBYTECODE=1 python3 -B "$(dirname "$SCRIPT_PATH")/preserve-worktree-traces.py" \
                 --repo "$repo_abs" --worktree "$wt_path" >/dev/null \
                 || echo "WARNING: preserve-worktree-traces failed for ${wt_path} (continuing teardown)" >&2
@@ -316,7 +316,7 @@ fi
 # claim-ledger.py ships next to this script (harness repo) but resolves the
 # ledger per the target repo's git-common-dir, so run it from the repo cwd.
 # An unmerged branch keeps the claim open: the task is still owned work.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
 if [ "$merged" = "0" ]; then
     echo "claim ${task_id}: kept (branch unmerged)"
 elif python3 -B "$SCRIPT_DIR/claim-ledger.py" release --task-id "$task_id" --owner "$owner" --token "$token" >/dev/null 2>&1; then
@@ -335,5 +335,9 @@ if [ "${#failures[@]}" -gt 0 ]; then
     echo "REFUSE:" >&2
     printf '%s\n' "${failures[@]}" >&2
     exit 1
+fi
+if [ "${SM_FUNES_MEMORY:-}" != "0" ] && [ "${SM_FUNES_AUTO_SYNC:-}" != "0" ] && [ -f "$SCRIPT_DIR/auto-sync-memory.py" ]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -B -S "$SCRIPT_DIR/auto-sync-memory.py" \
+        --trigger close-out --repo "$repo_abs" >/dev/null 2>&1 || true
 fi
 echo "close-out complete: ${task_id} (branch ${branch}, base ${base})"

@@ -22,7 +22,7 @@ _git() {
 
 if [ "${1:-}" = "--selfcheck" ]; then
   unset SM_FUNES_MEMORY
-  t="$(mktemp -d)"; git init -q -b main "$t/proj" >/dev/null
+  t="$(mktemp -d)"; export FUNES_HOME="$t/fhome"; git init -q -b main "$t/proj" >/dev/null
   git -C "$t/proj" config user.email a@a; git -C "$t/proj" config user.name a
   echo x > "$t/proj/f"; git -C "$t/proj" add -A; git -C "$t/proj" commit -qm init
   git -C "$t/proj" worktree add -q -b feat "$t/wt" main
@@ -52,7 +52,7 @@ EOF
   rc=0; PATH="$t/badgit:$PATH" SM_FUNES_MEMORY=bogus SM_MARKER_ROOT="$t/markers" "$0" --cwd "$t/wt" >/dev/null 2>&1 || rc=$?
   [ "$rc" = 2 ] && [ ! -e "$t/git.called" ] || { echo "FAIL: invalid SM_FUNES_MEMORY rc=$rc or git ran"; fails=1; }
 
-  # SM_FUNES_MEMORY=1 silently no-ops on funes v1.17.0 (record-worktree --help exits 2) and calls record-worktree on v1.18+.
+  # SM_FUNES_MEMORY!=0 silently no-ops on funes v1.17.0 (record-worktree --help exits 2), calls record-worktree on v1.18+ even when unset, and skips when SM_FUNES_MEMORY=0.
   mkdir -p "$t/f117" "$t/f118"
   cat > "$t/f117/funes" <<'EOF'
 #!/bin/sh
@@ -67,8 +67,10 @@ EOF
   chmod +x "$t/f117/funes" "$t/f118/funes"
   rc=0; SM_FUNES_MEMORY=1 SM_FUNES_INSTALL_DIR="$t/f117" PATH="$t/f117:$PATH" SM_MARKER_ROOT="$t/markers" "$0" --cwd "$t/wt" >/dev/null 2>&1 || rc=$?
   [ "$rc" = 0 ] && [ ! -e "$t/rw.called" ] || { echo "FAIL: v1.17.0 record-worktree no-op failed (rc=$rc)"; fails=1; }
-  rc=0; SM_FUNES_MEMORY=1 SM_FUNES_INSTALL_DIR="$t/f118" PATH="$t/f118:$PATH" SM_MARKER_ROOT="$t/markers" "$0" --cwd "$t/wt" >/dev/null 2>&1 || rc=$?
-  [ "$rc" = 0 ] && [ -f "$t/rw.called" ] || { echo "FAIL: v1.18+ record-worktree not called (rc=$rc)"; fails=1; }
+  rc=0; SM_FUNES_MEMORY=0 SM_FUNES_INSTALL_DIR="$t/f118" PATH="$t/f118:$PATH" SM_MARKER_ROOT="$t/markers" "$0" --cwd "$t/wt" >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 0 ] && [ ! -e "$t/rw.called" ] || { echo "FAIL: SM_FUNES_MEMORY=0 did not suppress record-worktree (rc=$rc)"; fails=1; }
+  rc=0; SM_FUNES_INSTALL_DIR="$t/f118" PATH="$t/f118:$PATH" SM_MARKER_ROOT="$t/markers" "$0" --cwd "$t/wt" >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 0 ] && [ -f "$t/rw.called" ] || { echo "FAIL: unset SM_FUNES_MEMORY v1.18+ record-worktree not called (rc=$rc)"; fails=1; }
 
   rm -rf "$t"; [ "$fails" = 0 ] && echo ok; exit "$fails"
 fi
@@ -118,8 +120,8 @@ mkdir -p "$(dirname "$marker")"
 printf 'root=%s\n' "$root" > "$marker"
 echo "marked: $root -> $marker"
 
-# Opportunistically record the linked worktree lease in funes (v1.18.0+); <10ms silent no-op on v1.17.0.
-if [ "${SM_FUNES_MEMORY:-}" = "1" ]; then
+# Opportunistically record the linked worktree lease in funes (v1.18.0+) whenever SM_FUNES_MEMORY != 0; <10ms silent no-op on v1.17.0.
+if [ "${SM_FUNES_MEMORY:-}" != "0" ]; then
   funes_bin=""
   for cand in "${SM_FUNES_INSTALL_DIR:-$HOME/.local/bin}/funes" "$(command -v funes 2>/dev/null || true)"; do
     if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ]; then

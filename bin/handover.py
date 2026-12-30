@@ -3295,6 +3295,8 @@ def _perform_verify(
                 coding_sessions.append((cm.start_ts, cm.end_ts, cm, st_list))
             elif role_lbl == "Coding Session" and cm.harness in CODING_HARNESSES:
                 coding_sessions.append((cm.start_ts, cm.end_ts, cm, st_list))
+            if "-event-hold-" in cm.sid.lower():
+                has_hold_step = True
             if role_lbl == "Supervisor":
                 for st_s in st_list:
                     for tc_s in st_s.get("tool_calls") or []:
@@ -4202,6 +4204,25 @@ def cmd_complete(args: argparse.Namespace) -> int:
     updated.update({"status": "completed", "completed_at": comp_ts, "last_event_id": comp_eid})
     _write_local_state(ctx, slug, updated)
 
+    if (
+        not os.environ.get("FAKE_SHARED_REMOTE_FILE")
+        and os.environ.get("SM_FUNES_AUTO_SYNC", "").strip() != "0"
+        and os.environ.get("SM_FUNES_MEMORY", "") != "0"
+    ):
+        auto_py = _script_dir() / "auto-sync-memory.py"
+        if auto_py.is_file():
+            try:
+                subprocess.run(
+                    [sys.executable, "-B", "-S", str(auto_py), "--trigger", "handover", "--repo", str(ctx.primary_root)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
+
     out_obj = {
         "action": "completed",
         "target": raw_target,
@@ -4358,6 +4379,25 @@ def cmd_release(args: argparse.Namespace) -> int:
         updated = dict(local_state)
         updated.update({"status": "released", "released_at": rel_ts, "last_event_id": rel_eid})
         _write_local_state(ctx, slug, updated)
+
+    if (
+        not os.environ.get("FAKE_SHARED_REMOTE_FILE")
+        and os.environ.get("SM_FUNES_AUTO_SYNC", "").strip() != "0"
+        and os.environ.get("SM_FUNES_MEMORY", "") != "0"
+    ):
+        auto_py = _script_dir() / "auto-sync-memory.py"
+        if auto_py.is_file():
+            try:
+                subprocess.run(
+                    [sys.executable, "-B", "-S", str(auto_py), "--trigger", "handover", "--repo", str(ctx.primary_root)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
 
     out_obj = {
         "action": "released",

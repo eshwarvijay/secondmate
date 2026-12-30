@@ -1323,14 +1323,37 @@ except Exception as e:
   printf 'python3 -c %q %q %q %q' "$py_script" "$root_p" "$prefix_path" "$name"
 }
 
-# --- Funes team memory opt-in gate (SM_FUNES_MEMORY=1) ---
-# Legacy Secondmate workflows (decisions.jsonl + audit/) stay 100% untouched unless SM_FUNES_MEMORY=1.
+# --- Funes team memory gate (tri-state SM_FUNES_MEMORY: 1=on, 0=off, unset=auto in trusted repos) ---
+# Legacy Secondmate workflows stay 100% untouched when SM_FUNES_MEMORY=0 or outside a trusted repo.
 # Invalid values fail closed (exit 2), mirroring SM_TEAM_MODE.
 _funes_memory_enabled() {
   case "${SM_FUNES_MEMORY:-}" in
-    ""|0) return 1 ;;
-    1)    return 0 ;;
-    *)    echo "doctor: invalid SM_FUNES_MEMORY='${SM_FUNES_MEMORY}' (expected unset, 0, or 1)" >&2; exit 2 ;;
+    0) return 1 ;;
+    1) return 0 ;;
+    "")
+      have git || return 1
+      local _top
+      _top="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE GIT_TERMINAL_PROMPT=0 git -c core.fsmonitor=false -c core.hooksPath=/dev/null rev-parse --show-toplevel 2>/dev/null || true)"
+      [ -n "$_top" ] || return 1
+      local _chk
+      _chk="$("$script_dir/init-repo-funes.sh" --repo "$_top" --check 2>/dev/null || true)"
+      case "$_chk" in
+        TRUSTED:*|OVERRIDDEN:*) return 0 ;;
+        ABSENT)
+          if [ -f "$script_dir/auto-sync-memory.py" ]; then
+            local _as_tr
+            _as_tr="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -S "$script_dir/auto-sync-memory.py" --status --repo "$_top" --json 2>/dev/null \
+              | python3 -c 'import json,sys
+try:
+    print("1" if json.load(sys.stdin).get("trust_state") in ("TRUSTED","BOUND_SAFE") else "0")
+except Exception:
+    print("0")' 2>/dev/null || echo "0")"
+            [ "$_as_tr" = "1" ] && return 0
+          fi
+          return 1 ;;
+        *) return 1 ;;
+      esac ;;
+    *) echo "doctor: invalid SM_FUNES_MEMORY='${SM_FUNES_MEMORY}' (expected unset, 0, or 1)" >&2; exit 2 ;;
   esac
 }
 
@@ -1442,11 +1465,54 @@ _detect_funes_repo_config() {
   fi
   case "$repo_root" in *$'\n'*|*$'\r'*|*"|"*) return 0 ;; esac
 
+  local _emit_auto_sync_row
+  _emit_auto_sync_row() {
+    [ -f "$script_dir/auto-sync-memory.py" ] || return 0
+    local as_json as_last as_uri auth_hint
+    as_json="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -S "$script_dir/auto-sync-memory.py" --status --repo "$repo_root" --json 2>/dev/null || true)"
+    as_last="$(printf '%s' "$as_json" | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin).get("last_status","never"))
+except Exception:
+    print("never")' 2>/dev/null || echo "never")"
+    as_last="$(printf '%s' "$as_last" | tr '\n\r|' '   ')"
+    as_uri="$(printf '%s' "$as_json" | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin).get("target_uri",""))
+except Exception:
+    print("")' 2>/dev/null || true)"
+    case "$as_last" in
+      secret_held)
+        add MISSING "funes auto-sync (secret_held)" companion "funes scrub"
+        ;;
+      auth_expired)
+        if [[ "$as_uri" == gs://* ]]; then
+          auth_hint="gcloud auth application-default login"
+        else
+          auth_hint="hf auth login"
+        fi
+        add MISSING "funes auto-sync (auth_expired)" companion "$auth_hint"
+        ;;
+      overridden)
+        add MISSING "funes auto-sync (overridden .funes.toml)" companion ""
+        ;;
+      *)
+        add OK "funes auto-sync ($as_last)" companion ""
+        ;;
+    esac
+  }
+
   local status
   status="$("$script_dir/init-repo-funes.sh" --repo "$repo_root" --check 2>/dev/null || echo "INVALID:check failed")"
   case "$status" in
     TRUSTED:*)
       add OK "funes repo config (.funes.toml)" companion ""
+      _emit_auto_sync_row
+      ;;
+    OVERRIDDEN:*)
+      local expected_local="${status#OVERRIDDEN:}"
+      expected_local="$(printf '%s' "$expected_local" | tr '\n\r|' '   ')"
+      add MISSING "funes repo config (.funes.toml overridden vs $expected_local)" companion ""
       ;;
     UNTRUSTED:*)
       local declared_remote="${status#UNTRUSTED:}"
@@ -1459,14 +1525,28 @@ _detect_funes_repo_config() {
       add MISSING "funes repo config (.funes.toml needs git origin)" companion ""
       ;;
     ABSENT)
-      local remote="${SM_FUNES_REMOTE:-}"
-      if [ -n "$remote" ]; then
-        local init_fix
-        init_fix="$(printf '%q ' "$script_dir/init-repo-funes.sh" --repo "$repo_root" --remote "$remote" --trust)"
-        init_fix="${init_fix% }"
-        add MISSING "funes repo config (.funes.toml)" companion "$init_fix"
+      local local_mapped="0"
+      if [ -f "$script_dir/auto-sync-memory.py" ]; then
+        local_mapped="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -S "$script_dir/auto-sync-memory.py" --status --repo "$repo_root" --json 2>/dev/null \
+          | python3 -c 'import json,sys
+try:
+    print("1" if json.load(sys.stdin).get("trust_state") in ("TRUSTED","BOUND_SAFE") else "0")
+except Exception:
+    print("0")' 2>/dev/null || echo "0")"
+      fi
+      if [ "$local_mapped" = "1" ]; then
+        add OK "funes repo config ([repo_remotes])" companion ""
+        _emit_auto_sync_row
       else
-        add MISSING "funes repo config (.funes.toml)" companion ""
+        local remote="${SM_FUNES_REMOTE:-}"
+        if [ -n "$remote" ]; then
+          local init_fix
+          init_fix="$(printf '%q ' "$script_dir/init-repo-funes.sh" --repo "$repo_root" --remote "$remote" --trust)"
+          init_fix="${init_fix% }"
+          add MISSING "funes repo config (.funes.toml)" companion "$init_fix"
+        else
+          add MISSING "funes repo config (.funes.toml)" companion ""
+        fi
       fi
       ;;
     *)
@@ -1524,6 +1604,35 @@ detect() {
 
   # SECONDMATE PLUGIN STALENESS — check if the running copy is stale compared to marketplace checkout
   _detect_secondmate_staleness
+  _detect_agy_plugin_staleness
+}
+
+_detect_agy_plugin_staleness() {
+  # Only check real user environment unless SM_AGY_PLUGIN_DIR is explicitly supplied (keeps hermetic
+  # Claude plugin staleness tests that set SM_INSTALLED_PLUGINS_JSON isolated from host ~/.gemini).
+  local agy_dir="${SM_AGY_PLUGIN_DIR:-}"
+  if [ -z "$agy_dir" ]; then
+    [ -z "${SM_INSTALLED_PLUGINS_JSON:-}" ] || return 0
+    agy_dir="$HOME/.gemini/config/plugins/secondmate"
+  fi
+  [ -d "$agy_dir" ] || return 0
+  have agy || return 0
+  local agy_pjson="$agy_dir/plugin.json"
+  [ -f "$agy_pjson" ] || return 0
+  local agy_ver=""
+  agy_ver="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$agy_pjson" 2>/dev/null || true)"
+  agy_ver="$(printf '%s' "$agy_ver" | tr '\n\r|' '   ')"
+  [ -n "$agy_ver" ] && [ -n "$version_line" ] || return 0
+  if [ "$agy_ver" = "$version_line" ]; then
+    add OK "secondmate agy plugin ($agy_ver)" companion ""
+  else
+    local src_root
+    src_root="$(dirname "$script_dir")"
+    local agy_fix
+    agy_fix="$(printf 'agy plugin install %q' "$src_root")"
+    agy_fix="$(printf '%s' "$agy_fix" | tr '\n\r|' '   ')"
+    add STALE "secondmate agy plugin ($agy_ver -> $version_line)" companion "$agy_fix"
+  fi
 }
 
 emit_json() {
@@ -1597,9 +1706,17 @@ heal() {
     return 1
   fi
   
-  # Then heal other missing items
+  # Then heal other missing items (and stale agy plugin installs)
   while IFS='|' read -r st name cat fix; do
-    [ "$st" = MISSING ] || continue
+    case "$st" in
+      MISSING) ;;
+      STALE)
+        case "$name" in
+          "secondmate agy plugin ("*) ;;
+          *) continue ;;
+        esac ;;
+      *) continue ;;
+    esac
     # Skip secondmate here since we already handled it above
     [ "$name" = "secondmate plugin (marketplace)" ] && continue
     [ "$name" = "secondmate plugin (stale)" ] && continue
@@ -1616,6 +1733,10 @@ heal() {
     if [ "$yes" = 1 ]; then
       if [ "$name" = "funes repo config (.funes.toml untrusted)" ]; then
         echo "SKIP  $name — refusing to silently auto-trust .funes.toml under --yes (TOFU). Inspect .funes.toml and run: $fix"
+        continue
+      fi
+      if [ "$name" = "funes auto-sync (auth_expired)" ]; then
+        echo "SKIP  $name — interactive cloud login cannot run unattended under --yes; run manually: $fix"
         continue
       fi
       echo ">> healing $name: $fix"
@@ -1665,7 +1786,8 @@ heal() {
 
 # --- selfcheck (no installs) ---
 if [ "${1:-}" = "--selfcheck" ]; then
-  unset SM_FUNES_MEMORY SM_TEAM_MODE
+  export SM_FUNES_MEMORY=0
+  unset SM_TEAM_MODE
   # assert version line is present and non-empty
   [ -n "$version_line" ] || { echo "FAIL: version line is empty or missing"; exit 1; }
   out="$("$0" --json)" || { echo "FAIL: --json errored"; exit 1; }

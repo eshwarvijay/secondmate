@@ -6,6 +6,7 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ "${1:-}" = "--selfcheck" ]; then
+  export SM_FUNES_AUTO_SYNC=0
   # Exercises the REAL CLI path (this exact script, invoked as a real subprocess, calling the REAL
   # hold.py against a scratch ledger) -- never a reimplementation of hold.py's own open/render logic.
   t="$(mktemp -d)"; fails=0

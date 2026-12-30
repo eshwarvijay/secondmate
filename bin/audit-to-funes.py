@@ -98,7 +98,7 @@ def _sanitize_id(raw: str, max_len: int = 80) -> str:
 
 def _git_env() -> Dict[str, str]:
     env = os.environ.copy()
-    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"):
         env.pop(k, None)
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
@@ -381,19 +381,76 @@ def _discover_from_git(
     entries.sort(key=lambda e: e[1])
     if len(entries) > MAX_FILES:
         raise ConvertError(f"audit tree has {len(entries)} files, exceeding MAX_FILES={MAX_FILES}")
+    if not entries:
+        return []
 
-    out: List[Tuple[str, str, bytes, Optional[str]]] = []
-    for category, rel_path, blob_sha, author in entries:
-        sz = _git(repo_dir, "cat-file", "-s", blob_sha)
-        if sz.returncode != 0:
+    stdin_payload = "".join(f"{blob_sha}\n" for _, _, blob_sha, _ in entries).encode("ascii")
+    chk = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_dir),
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ],
+        input=stdin_payload,
+        capture_output=True,
+        env=_git_env(),
+    )
+    if chk.returncode != 0:
+        raise ConvertError(f"git cat-file --batch-check failed: {chk.stderr.decode('utf-8', errors='replace').strip()}")
+    chk_lines = [ln for ln in chk.stdout.decode("ascii", errors="replace").splitlines() if ln.strip()]
+    if len(chk_lines) != len(entries):
+        raise ConvertError(f"git cat-file --batch-check returned {len(chk_lines)} lines for {len(entries)} entries")
+    expected_sizes: List[int] = []
+    for (_, rel_path, blob_sha, _), line in zip(entries, chk_lines):
+        parts = line.split()
+        if len(parts) != 3 or parts[1] != "blob":
             raise ConvertError(f"{rel_path}: git cat-file -s failed for {blob_sha}")
-        nbytes = int(sz.stdout.decode("ascii").strip())
+        nbytes = int(parts[2])
         if nbytes > MAX_FILE_BYTES:
             raise ConvertError(f"{rel_path}: exceeds {MAX_FILE_BYTES} byte cap ({nbytes} bytes)")
-        blob = _git(repo_dir, "cat-file", "blob", blob_sha)
-        if blob.returncode != 0:
+        expected_sizes.append(nbytes)
+
+    batch = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_dir),
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "cat-file",
+            "--batch",
+        ],
+        input=stdin_payload,
+        capture_output=True,
+        env=_git_env(),
+    )
+    if batch.returncode != 0:
+        raise ConvertError(f"git cat-file --batch failed: {batch.stderr.decode('utf-8', errors='replace').strip()}")
+
+    out: List[Tuple[str, str, bytes, Optional[str]]] = []
+    raw_stream = batch.stdout
+    pos = 0
+    for (category, rel_path, blob_sha, author), expected_len in zip(entries, expected_sizes):
+        nl = raw_stream.find(b"\n", pos)
+        if nl < 0:
             raise ConvertError(f"{rel_path}: git cat-file blob failed for {blob_sha}")
-        out.append((category, rel_path, blob.stdout, author))
+        hdr = raw_stream[pos:nl].decode("ascii", errors="replace").split()
+        if len(hdr) != 3 or hdr[1] != "blob" or int(hdr[2]) != expected_len:
+            raise ConvertError(f"{rel_path}: git cat-file blob failed for {blob_sha}")
+        start = nl + 1
+        end = start + expected_len
+        if end + 1 > len(raw_stream) or raw_stream[end : end + 1] != b"\n":
+            raise ConvertError(f"{rel_path}: truncated git cat-file --batch stream for {blob_sha}")
+        out.append((category, rel_path, raw_stream[start:end], author))
+        pos = end + 1
     return out
 
 

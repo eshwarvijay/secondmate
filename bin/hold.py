@@ -601,7 +601,9 @@ def _selfcheck_live():
     global LEDGER
     orig_ledger = LEDGER
     orig_mode = os.environ.get("SM_TEAM_MODE")
+    orig_auto = os.environ.get("SM_FUNES_AUTO_SYNC")
     os.environ["SM_TEAM_MODE"] = "0"   # hermetic: the selfcheck sets its OWN valid (legacy) mode
+    os.environ["SM_FUNES_AUTO_SYNC"] = "0"
     tmpdir = tempfile.mkdtemp(prefix="hold-selfcheck-")
     LEDGER = pathlib.Path(tmpdir) / "decisions.jsonl"
     def mk(argv):
@@ -945,6 +947,10 @@ def _selfcheck_live():
             os.environ.pop("SM_TEAM_MODE", None)
         else:
             os.environ["SM_TEAM_MODE"] = orig_mode
+        if orig_auto is None:
+            os.environ.pop("SM_FUNES_AUTO_SYNC", None)
+        else:
+            os.environ["SM_FUNES_AUTO_SYNC"] = orig_auto
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -1027,6 +1033,27 @@ def main(argv):
             _append(rec)
         print(did)
         print(f"token: {_token(rec)}")
+        # Best-effort background memory flush at durable human-gate checkpoints (skipping
+        # internal handover holds under `secondmate-handover/` or when explicitly disabled).
+        if (
+            os.environ.get("SM_FUNES_AUTO_SYNC", "").strip() != "0"
+            and os.environ.get("SM_FUNES_MEMORY", "") in ("", "1")
+        ):
+            try:
+                ledger_abs = pathlib.Path(os.path.abspath(str(LEDGER)))
+                if "secondmate-handover" not in ledger_abs.parts:
+                    auto_script = pathlib.Path(__file__).resolve().parent / "auto-sync-memory.py"
+                    if auto_script.is_file():
+                        subprocess.run(
+                            [sys.executable, "-B", "-S", str(auto_script), "--trigger", "hold"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3,
+                            check=False,
+                        )
+            except Exception:
+                pass
     elif args.cmd == "answer":
         with _ledger_lock():   # C-fix: read-check-append is atomic vs concurrent answers
             recs = _recs()
