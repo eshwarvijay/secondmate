@@ -416,15 +416,19 @@ export SM_AGENT_ROLE=checker
 
 _herr="$(mktemp "${TMPDIR:-/tmp}/sm-checker-err.XXXXXX")"
 chmod 0600 "$_herr"
+: >"$_herr"
 set +e
-"$harness_abs" "${main_args[@]}" "$@" --mode json 2>"$_herr" | python3 -B "$progress_filter" 2>>"$_herr"
+"$harness_abs" "${main_args[@]}" "$@" --mode json 2>>"$_herr" | python3 -B "$progress_filter" 2>>"$_herr"
 _pipe_rc=$?
 set -e
 if [ -s "$_herr" ]; then
   cat "$_herr" >&2
 fi
-if grep -Eiq "AccessDeniedException|bedrock-access-cutoff|ExpiredTokenException|UnrecognizedClientException|ValidationException|checker: error --" "$_herr" 2>/dev/null; then
-  if grep -Eiq "AccessDeniedException|bedrock-access-cutoff|ExpiredTokenException|UnrecognizedClientException|ValidationException" "$_herr" 2>/dev/null; then
+_non_progress_err="$(grep -v '^checker: ' "$_herr" 2>/dev/null || true)"
+_has_proto_err=0
+grep -Eq '^checker_provider_error:' "$_herr" 2>/dev/null && _has_proto_err=1
+if { [ "$_pipe_rc" -ne 0 ] || [ "$_has_proto_err" -eq 1 ]; } && [ -n "$_non_progress_err" ]; then
+  if printf '%s\n' "$_non_progress_err" | grep -Eiq "AccessDeniedException|bedrock-access-cutoff|ExpiredTokenException|UnrecognizedClientException|ValidationException"; then
     rm -f "$_herr"
     if ! _check_r1_fallback; then
       echo "SM_STUCK_NEED_HUMAN:provider-cutoff-r1-conflict (provider cutoff on '$harness' and fallback violates models.py R1/R2)" >&2
@@ -433,9 +437,9 @@ if grep -Eiq "AccessDeniedException|bedrock-access-cutoff|ExpiredTokenException|
     echo "SM_PROVIDER_CUTOFF: checker harness hit non-retryable provider cutoff; verify fallback with models.py check-fallback before switching" >&2
     exit 3
   fi
-  if [ "$_pipe_rc" -eq 0 ]; then
-    _pipe_rc=1
-  fi
+fi
+if [ "$_has_proto_err" -eq 1 ] && [ "$_pipe_rc" -eq 0 ]; then
+  _pipe_rc=1
 fi
 rm -f "$_herr"
 exit "$_pipe_rc"

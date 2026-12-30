@@ -405,37 +405,79 @@ def _classify_path_risk(path: str) -> Tuple[str, List[str], List[str]]:
     return tier, lenses, reasons
 
 
-def _parse_diff_hunks(diff_text: str) -> Dict[str, List[Tuple[List[str], List[str]]]]:
-    """Map path -> list of (added_lines, removed_lines) per hunk."""
+def _parse_diff_hunks(diff_text: str) -> Tuple[Dict[str, List[Tuple[List[str], List[str]]]], Dict[str, Set[int]]]:
+    """Map path -> list of (added_lines, removed_lines) per hunk and path -> set of 1-based added line numbers.
+    Uses exact @@ hunk line counters so added lines starting with '++ b/...' or '++n' inside a hunk
+    are never misclassified as file headers or dropped."""
     by_file: Dict[str, List[Tuple[List[str], List[str]]]] = {}
+    added_linenos: Dict[str, Set[int]] = {}
     cur_path: Optional[str] = None
     cur_add: Optional[List[str]] = None
     cur_rem: Optional[List[str]] = None
+    rem_left = 0
+    add_left = 0
+    cur_new_lineno = 0
+    hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+    def flush():
+        nonlocal cur_add, cur_rem, rem_left, add_left
+        if cur_path is not None and cur_add is not None and cur_rem is not None:
+            by_file.setdefault(cur_path, []).append((cur_add, cur_rem))
+        cur_add, cur_rem = None, None
+        rem_left = 0
+        add_left = 0
 
     for line in diff_text.splitlines():
+        if cur_add is not None and cur_rem is not None and (rem_left > 0 or add_left > 0):
+            if line.startswith("+") and add_left > 0:
+                cur_add.append(line[1:])
+                if cur_path is not None:
+                    added_linenos.setdefault(cur_path, set()).add(cur_new_lineno)
+                cur_new_lineno += 1
+                add_left -= 1
+                continue
+            if line.startswith("-") and rem_left > 0:
+                cur_rem.append(line[1:])
+                rem_left -= 1
+                continue
+            if line.startswith(" ") and rem_left > 0 and add_left > 0:
+                cur_new_lineno += 1
+                rem_left -= 1
+                add_left -= 1
+                continue
+            if line.startswith("\\"):
+                continue
+            flush()
+
         if line.startswith("diff --git "):
-            if cur_path is not None and cur_add is not None and cur_rem is not None:
-                by_file.setdefault(cur_path, []).append((cur_add, cur_rem))
-            cur_add, cur_rem = None, None
+            flush()
             m = re.match(r"^diff --git a/(.+?) b/(.+)$", line)
             cur_path = m.group(2) if m else None
         elif line.startswith("+++ b/"):
             cur_path = line[6:]
         elif line.startswith("@@ "):
-            if cur_path is not None and cur_add is not None and cur_rem is not None:
-                by_file.setdefault(cur_path, []).append((cur_add, cur_rem))
+            flush()
+            hm = hunk_re.match(line)
             cur_add, cur_rem = [], []
-        elif cur_add is not None and cur_rem is not None:
-            if line.startswith("+") and not line.startswith("+++"):
-                cur_add.append(line[1:])
-            elif line.startswith("-") and not line.startswith("---"):
-                cur_rem.append(line[1:])
-    if cur_path is not None and cur_add is not None and cur_rem is not None:
-        by_file.setdefault(cur_path, []).append((cur_add, cur_rem))
-    return by_file
+            if hm:
+                rem_left = int(hm.group(2)) if hm.group(2) is not None else 1
+                cur_new_lineno = int(hm.group(3))
+                add_left = int(hm.group(4)) if hm.group(4) is not None else 1
+            else:
+                rem_left = 10**9
+                add_left = 10**9
+                cur_new_lineno = 1
+    flush()
+    return by_file, added_linenos
 
 
-def _inspect_py_ast_slop(path: str, blob_source: str, added_lines_joined: str, all_added_text: str) -> List[Dict[str, object]]:
+def _inspect_py_ast_slop(
+    path: str,
+    blob_source: str,
+    added_lines_joined: str,
+    all_added_text: str,
+    added_line_numbers: Optional[Set[int]] = None,
+) -> List[Dict[str, object]]:
     signals: List[Dict[str, object]] = []
     try:
         tree = ast.parse(blob_source, filename=path)
@@ -529,8 +571,12 @@ def _inspect_py_ast_slop(path: str, blob_source: str, added_lines_joined: str, a
         if isinstance(node, ast.ExceptHandler):
             is_broad = node.type is None or (isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"))
             if is_broad and len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
-                # Check if inside added lines
-                if "except" in added_lines_joined and "pass" in added_lines_joined:
+                in_added = (
+                    (node.lineno in added_line_numbers or node.body[0].lineno in added_line_numbers)
+                    if added_line_numbers is not None
+                    else ("except" in added_lines_joined and "pass" in added_lines_joined)
+                )
+                if in_added:
                     signals.append({
                         "kind": "slop_error_swallow",
                         "path": path,
@@ -648,17 +694,22 @@ def verify_diff(
         try:
             sig = rs.analyze_repo(worktree, paths=committed_paths, base_sha=diff_base, max_commits=200)
             for h in sig.get("hotspots", []) if isinstance(sig, dict) else []:
-                if isinstance(h, dict) and h.get("is_top_5pct") is True:
+                if (
+                    isinstance(h, dict)
+                    and h.get("is_top_5pct") is True
+                    and int(sig.get("commits_scanned", 0)) >= 5
+                    and (int(h.get("churn", 0)) >= 4 or int(h.get("loc", 0)) >= 150)
+                ):
                     tier = _raise_tier(tier, "critical")
                     escalation_reasons.append(f"hotspot_top_5pct:{h.get('path')}")
                     risk_signals.append({"kind": "hotspot_top_5pct", "path": h.get("path")})
                     lenses.add("architecture/coupling")
-        except Exception:
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             pass
 
     # 5. Andon-style net hunk regex growth + conftest/__init__ exfil check
     diff_u0 = _git(worktree, "diff", "-U0", "--no-renames", "--no-ext-diff", "--no-textconv", diff_base, head_sha).stdout
-    hunks_by_file = _parse_diff_hunks(diff_u0)
+    hunks_by_file, added_linenos_by_file = _parse_diff_hunks(diff_u0)
     all_added_chunks: List[str] = []
 
     for p_str, hunks in sorted(hunks_by_file.items()):
@@ -769,7 +820,9 @@ def verify_diff(
         if cat_proc.returncode != 0 or len(cat_proc.stdout) > 512 * 1024:
             continue
         added_joined = "\n".join(ln for a, _ in hunks_by_file[p_str] for ln in a)
-        found_slop = _inspect_py_ast_slop(p_str, cat_proc.stdout, added_joined, all_added_text)
+        found_slop = _inspect_py_ast_slop(
+            p_str, cat_proc.stdout, added_joined, all_added_text, added_linenos_by_file.get(p_str)
+        )
         if found_slop:
             slop_signals.extend(found_slop)
             lenses.add("architecture/coupling")

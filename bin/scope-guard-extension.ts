@@ -322,20 +322,82 @@ function check_bash(command: string | undefined, cwd: string, root: string, _dep
   return { allowed: true, reason: "" };
 }
 
+const _SUPERVISOR_ONLY_SCRIPTS = [
+  "spawn-sub-sup.sh",
+  "merge-sequencer.sh",
+  "plan-committee.sh",
+  "verify-gate.sh",
+  "close-out.sh",
+  "launch-checker.sh",
+];
+
+function _frozen_sha_for_cwd(cwd: string): string {
+  try {
+    const { execFileSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const br = execFileSync("git", ["-C", cwd, "symbolic-ref", "-q", "--short", "HEAD"], {
+      encoding: "utf-8",
+      timeout: 3000,
+    }).trim();
+    if (!br.startsWith("sm/")) return "";
+    const taskId = br.slice(3);
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(taskId)) return "";
+    const overrideRoot = (process.env.SM_KERNEL_STATE_ROOT ?? "").trim();
+    let sfile = "";
+    if (overrideRoot && path.isAbsolute(overrideRoot)) {
+      sfile = path.join(overrideRoot, taskId, "state.json");
+    } else {
+      const cdirRaw = execFileSync("git", ["-C", cwd, "rev-parse", "--git-common-dir"], {
+        encoding: "utf-8",
+        timeout: 3000,
+      }).trim();
+      if (!cdirRaw) return "";
+      const cdir = path.isAbsolute(cdirRaw) ? cdirRaw : path.resolve(cwd, cdirRaw);
+      sfile = path.join(cdir, "secondmate-state", taskId, "state.json");
+    }
+    if (!fs.existsSync(sfile) || fs.lstatSync(sfile).isSymbolicLink()) return "";
+    const doc = JSON.parse(fs.readFileSync(sfile, "utf-8"));
+    return typeof doc?.frozen_sha === "string" ? doc.frozen_sha : "";
+  } catch {
+    return "";
+  }
+}
+
 function decide(
   toolName: string,
   toolInput: Record<string, unknown>,
   cwd: string,
   root: string,
 ): { allowed: boolean; reason: string } {
+  const lower = toolName.toLowerCase();
+  const role = (process.env.SM_AGENT_ROLE ?? "").trim();
+  if ((role === "checker" || role === "researcher") && (lower === "write" || lower === "edit" || lower === "notebookedit")) {
+    return { allowed: false, reason: `read-only SM_AGENT_ROLE=${role} cannot invoke '${toolName}'` };
+  }
+  if (lower === "write" || lower === "edit" || lower === "notebookedit" || lower === "bash") {
+    const fsha = _frozen_sha_for_cwd(cwd);
+    if (fsha) {
+      return {
+        allowed: false,
+        reason: `review-freeze active at ${fsha.slice(0, 12)}: supervisor must run gate-kernel.py reopen before '${toolName}'`,
+      };
+    }
+  }
   // Use lowercase tool names (what pi actually emits)
-  if (toolName === "bash") {
+  if (lower === "bash") {
     const command = (toolInput["command"] as string | undefined) ?? "";
+    for (const sup of _SUPERVISOR_ONLY_SCRIPTS) {
+      const escaped = sup.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`(?:^|[\\s/"'])${escaped}(?:$|[\\s"'])`).test(command)) {
+        return { allowed: false, reason: `maker/child session cannot invoke supervisor-only script '${sup}'` };
+      }
+    }
     return check_bash(command, cwd, root);
   }
 
   // Use 'path' (not 'file_path' or 'notebook_path') - what pi's built-in tools actually use
-  if (toolName === "read" || toolName === "write" || toolName === "edit" || toolName === "notebookedit") {
+  if (lower === "read" || lower === "write" || lower === "edit" || lower === "notebookedit") {
     const pathValue = (toolInput["path"] as string | undefined);
     return _is_path_violation(pathValue, cwd, root);
   }

@@ -192,7 +192,7 @@ ${CLAUDE_PLUGIN_ROOT}/bin/plan-committee.sh --mode plan-of-3 --task "<task descr
 `--mode plan-of-3` spawns 3 orthogonal headless lenses in parallel (*Minimalist*, *Adversarial Security &
 Concurrency*, *Boundary/Zero-Overlap*), shuffles candidate order into blind `Candidate 1..3` labels to
 eliminate position bias, and runs a blind Judge synthesis emitting `hybrid_grafts` into
-`.secondmate/planning/synthesis.json`. `--mode full` spawns all 6 headless pi planners in parallel
+`.secondmate/planning/judge.json` and `.secondmate/planning/synthesis.md`. `--mode full` spawns all 6 headless pi planners in parallel
 (resolved via `models.py resolve-slot --kind planner --slot <label>`). Fatal provider cutoffs (`403` /
 `AccessDeniedException` / `ValidationException`, `committee-output.py` exit `3`) fast-fail in `<2s` without
 retry storms. Outputs: `.secondmate/planning/<label>.md`.
@@ -625,8 +625,8 @@ prompt line from the boilerplate.
      evidence and CI context, not by itself a bypass of an untrusted PR's required GitHub Check Run.
 
 5. **Gate** — before integrating anything:
-   `${CLAUDE_PLUGIN_ROOT}/bin/verify-gate.sh --worktree <wt> --base <branch> --checked-sha <the exact sha the checker reviewed> [--test "<cmd>"]`
-   — integrate only on `PASS`. Passing `--checked-sha` is mandatory: it catches a maker pushing commits after the checker approved.
+   `${CLAUDE_PLUGIN_ROOT}/bin/verify-gate.sh --worktree <wt> --base <branch> --checked-sha <the exact sha the checker reviewed> [--verdict-file <last-verdict.md>] [--freeze-task <task-id>] [--test "<cmd>"]`
+   — integrate only on `PASS`. Passing `--checked-sha` is mandatory: it catches a maker pushing commits after the checker approved; `--verdict-file` proves a passing checker envelope BEFORE `--test` executes in a credential-scrubbed subshell; `--freeze-task <task-id>` engages `gate-kernel.py freeze` so `scope-guard.py` / `scope-guard-extension.ts` block any post-LGTM maker mutations unless explicitly reopened via `gate-kernel.py reopen`.
 
 6. **Hold** — every human-gate decision (merge / risky / outward-facing) is durable, not chat memory:
    `${CLAUDE_PLUGIN_ROOT}/bin/hold.py hold --task <id> --q "..." [--opts "a|b|c"]` prints the hold's id and

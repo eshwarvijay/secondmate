@@ -139,7 +139,7 @@ def _process_line(line: str, out_file, err_file, text_start_printed: list):
         for msg in reversed(msgs):
             if isinstance(msg, dict) and msg.get("role") == "assistant":
                 if msg.get("stopReason") == "error" and msg.get("errorMessage"):
-                    print(f"checker: error -- {msg.get('errorMessage')}", file=err_file, flush=True)
+                    print(f"checker_provider_error: {msg.get('errorMessage')}", file=err_file, flush=True)
                 break
         final_text = _extract_final_text(msgs)
         # Print when we found an assistant message (even if text is empty string)

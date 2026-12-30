@@ -14,7 +14,7 @@
 set -euo pipefail
 
 GATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-worktree="" base="main" checked_sha="" test_cmd="" verdict_file="" selfcheck=0
+worktree="" base="main" checked_sha="" test_cmd="" verdict_file="" freeze_task="" selfcheck=0
 allow_paths=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
     --checked-sha) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; checked_sha="$2"; shift 2;;
     --test) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; test_cmd="$2"; shift 2;;
     --verdict-file) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; verdict_file="$2"; shift 2;;
+    --freeze-task) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; freeze_task="$2"; shift 2;;
     --allow) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; allow_paths+=("$2"); shift 2;;
     --selfcheck) selfcheck=1; shift;;
     *) echo "unknown arg: $1" >&2; exit 2;;
@@ -155,6 +156,12 @@ os.execvp("bash", ["bash", "-c", sys.argv[1]])
     fi
   fi
   if [ "${#fail[@]}" -eq 0 ]; then
+    if [ -n "${freeze_task:-}" ]; then
+      python3 -B "$GATE_DIR/gate-kernel.py" freeze --repo "$wt" --task-id "$freeze_task" --checked-sha "$head" >/dev/null || {
+        echo "REFUSE: failed to set review-freeze for task '$freeze_task'" >&2
+        return 1
+      }
+    fi
     local sc="scope-unchecked"; [ "${#allow[@]}" -gt 0 ] && sc="scope-ok"
     echo "PASS: head=$head clean, non-empty vs $base, checker-current, $sc${tcmd:+, tests green}"
     return 0

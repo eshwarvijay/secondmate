@@ -27,7 +27,7 @@
         ],
         "PreToolUse": [
             {
-                "matcher": "Bash|Read|Edit|Write|NotebookEdit",
+                "matcher": "Bash|Read|Edit|Write|NotebookEdit|Agent|Task|dispatch_agent|spawn_agent",
                 "hooks": [
                     {
                         "type": "command",

@@ -571,6 +571,7 @@ def record_round(
     prev_count = int(prev_round["finding_count"]) if prev_round is not None else None
     cur_count = len(parsed_findings)
     net_progress = (cur_count - prev_count) if prev_count is not None else 0
+    no_net_progress = bool(round_num >= 2 and prev_count is not None and verdict_word == "fail" and net_progress >= 0)
 
     prev_grade = prev_round.get("grade_score") if prev_round is not None else None
     grade_regressed = bool(
@@ -580,17 +581,13 @@ def record_round(
     err_sig = _normalize_error_sig(error_text)
     error_stagnation = False
     action_frustration = False
-    if len(prior_rounds) >= 2:
+    if len(prior_rounds) >= 1:
         e_prev1 = str(prior_rounds[-1].get("error_sig", ""))
-        e_prev2 = str(prior_rounds[-2].get("error_sig", ""))
-        if err_sig and e_prev1 and e_prev2:
-            error_stagnation = trigram_jaccard(err_sig, e_prev1) >= 0.85 and trigram_jaccard(e_prev1, e_prev2) >= 0.85
+        if err_sig and e_prev1:
+            error_stagnation = trigram_jaccard(err_sig, e_prev1) >= 0.85
         a_prev1 = str(prior_rounds[-1].get("action_summary", ""))
-        a_prev2 = str(prior_rounds[-2].get("action_summary", ""))
-        if action_summary and a_prev1 and a_prev2:
-            action_frustration = (
-                trigram_jaccard(action_summary, a_prev1) >= 0.85 and trigram_jaccard(a_prev1, a_prev2) >= 0.85
-            )
+        if action_summary and a_prev1:
+            action_frustration = trigram_jaccard(action_summary, a_prev1) >= 0.85
 
     # Arbitrate deterministic loop decision
     tripwires: List[str] = []
@@ -604,6 +601,8 @@ def record_round(
         tripwires.append("verify_no_diff")
     if fix_scope_churn:
         tripwires.append("fix_scope_churn")
+    if no_net_progress:
+        tripwires.append("no_net_progress")
     if grade_regressed:
         tripwires.append("grade_regressed")
     if error_stagnation:
@@ -627,19 +626,15 @@ def record_round(
         reason = f"checker returned non-pass/non-fail verdict '{verdict_word}'"
     else:
         # verdict == fail
-        if int(traj.get("pivot_count", 0)) >= 1 and round_num >= 2:
-            decision = "HARD_STOP"
-            reason = "SM_STUCK_NEED_HUMAN:post-pivot-failed"
+        if int(traj.get("pivot_count", 0)) >= 1:
+            # Attempt 2 post-pivot budget: max 2 rounds (round 1 may get 1 fix round iff zero tripwires; round >=2 stops)
+            if round_num >= 2 or bool(tripwires):
+                decision = "HARD_STOP"
+                reason = "SM_STUCK_NEED_HUMAN:post-pivot-failed"
         elif round_num >= 4:
             decision = "HARD_STOP"
             reason = "SM_STUCK_NEED_HUMAN:round4-cleanup-failed"
-        elif round_num == 2 and (
-            tree_oscillation
-            or patch_id_oscillation
-            or verify_no_diff
-            or grade_regressed
-            or (fix_scope_churn and net_progress >= 0)
-        ):
+        elif round_num == 2 and bool(tripwires):
             decision = "TRIGGER_ESCAPE_DIAGNOSTIC"
             reason = f"early Round-2 tripwire fired: {', '.join(tripwires)}"
         elif round_num == 3:
@@ -647,7 +642,7 @@ def record_round(
             counts = [int(r.get("finding_count", 0)) for r in prior_rounds[-2:]] + [cur_count]
             strict_monotonic = len(counts) == 3 and counts[0] > counts[1] > counts[2] and (1 <= counts[2] <= 2)
             full_1to1_lineage = len(unlinked_findings) == 0 and len(reopened_findings) == 0 and len(matched_map) == cur_count
-            no_oscillation = not (tree_oscillation or patch_id_oscillation or findings_oscillation or verify_no_diff)
+            no_tripwires = len(tripwires) == 0
             if (
                 effective_tier != "critical"
                 and not traj.get("round4_used")
@@ -655,7 +650,7 @@ def record_round(
                 and strict_monotonic
                 and not has_noloc_blocker
                 and full_1to1_lineage
-                and no_oscillation
+                and no_tripwires
                 and not has_security_or_test_reality
             ):
                 traj["round4_used"] = True
@@ -673,8 +668,8 @@ def record_round(
                     why_blocked.append("has_noloc_blocker")
                 if not full_1to1_lineage:
                     why_blocked.append(f"unlinked={len(unlinked_findings)},reopened={len(reopened_findings)}")
-                if not no_oscillation:
-                    why_blocked.append(f"oscillation={tripwires}")
+                if not no_tripwires:
+                    why_blocked.append(f"tripwires={tripwires}")
                 if has_security_or_test_reality:
                     why_blocked.append("security_or_test_reality_defect")
                 reason = "3-Strike Architectural Rule triggered (" + "; ".join(why_blocked) + ")"
@@ -1038,14 +1033,7 @@ def prepare_pivot(
     if dirty_recs:
         raise LoopControllerError("REFUSE: worktree has uncommitted/untracked changes; commit or inspect before pivot", exit_code=2)
 
-    # 1. Emit pivot_started heartbeat & persist pivot_count = 1 BEFORE mutating git
-    _emit_progress_heartbeat(repo, task_id, owner or f"sm-{task_id}", "pivot_started", "yes", "attempt-2-clean-slate", batch_id)
-    traj["pivot_count"] = 1
-    traj["attempt1_head_sha"] = attempt1_head
-    traj["pivoted_at"] = _utc_now()
-    gk.write_state_json(sdir, "trajectory.json", traj)
-
-    # 2. Quarantine <wt>/.secondmate/{round-state.md,feature-list.json,last-verdict.md} & merge deferred.md
+    # 1. Quarantine <wt>/.secondmate/{round-state.md,feature-list.json,last-verdict.md} & merge deferred.md
     wt_sm = pathlib.Path(worktree) / ".secondmate"
     attempt1_dir = sdir / "attempt-1"
     wt_attempt1_dir = wt_sm / "attempt-1"
@@ -1056,7 +1044,6 @@ def prepare_pivot(
             raise LoopControllerError(f"refusing symlinked .secondmate directory: {wt_sm}", exit_code=3)
         for fname in ("round-state.md", "feature-list.json", "last-verdict.md"):
             if _safe_quarantine_file(wt_sm / fname, attempt1_dir):
-                # Also mirror into <wt>/.secondmate/attempt-1/ with O_NOFOLLOW 0600
                 wt_attempt1_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 os.chmod(str(wt_attempt1_dir), 0o700)
                 qdata = (attempt1_dir / fname).read_bytes()
@@ -1068,16 +1055,13 @@ def prepare_pivot(
                 quarantined.append(fname)
         _merge_deferred_observations(gk, repo, worktree, task_id)
 
-    # 3. Forward clean-slate tree restoration on sm/<task-id> (ZERO git reset --hard; safe for Draft PRs!)
+    # 2. Forward clean-slate tree restoration on sm/<task-id> (ZERO git reset --hard; safe for Draft PRs!)
     added_since_base_raw = gk._git(
         worktree, "diff", "--no-renames", "--diff-filter=A", "--name-only", "-z", base_commit, attempt1_head, text=False
     ).stdout
     added_paths = [p.decode("utf-8", "strict") for p in added_since_base_raw.split(b"\x00") if p]
 
-    gk._git(worktree, "read-tree", "--empty")
-    gk._git(worktree, "read-tree", base_commit)
-    gk._git(worktree, "checkout-index", "-f", "-a")
-
+    # Unlink Attempt-1 added files/dirs BEFORE checkout-index so file->dir replacements in Attempt 1 never collide
     wt_real = os.path.realpath(worktree)
     for rel_p in added_paths:
         cand = os.path.join(wt_real, rel_p)
@@ -1085,7 +1069,11 @@ def prepare_pivot(
             parent_real = os.path.realpath(os.path.dirname(cand))
             if parent_real == wt_real or parent_real.startswith(wt_real + os.sep):
                 os.unlink(cand)
-    # Remove any empty directories left behind (git clean -fd leaves ignored /.secondmate/ untouched!)
+    gk._git(worktree, "clean", "-fd")
+
+    gk._git(worktree, "read-tree", "--empty")
+    gk._git(worktree, "read-tree", base_commit)
+    gk._git(worktree, "checkout-index", "-f", "-a")
     gk._git(worktree, "clean", "-fd")
 
     written_tree = gk._git(worktree, "write-tree").stdout.strip()
@@ -1110,6 +1098,15 @@ def prepare_pivot(
     anc = gk._git(worktree, "merge-base", "--is-ancestor", attempt1_head, new_head, check=False)
     if anc.returncode != 0:
         raise LoopControllerError("forward clean-slate commit failed ancestry invariant", exit_code=3)
+
+    # 3. Persist pivot_count = 1, archive Attempt-1 rounds, and reset rounds for Attempt 2 AFTER git succeeded
+    _emit_progress_heartbeat(repo, task_id, owner or f"sm-{task_id}", "pivot_started", "yes", "attempt-2-clean-slate", batch_id)
+    traj["pivot_count"] = 1
+    traj["attempt1_head_sha"] = attempt1_head
+    traj["attempt1_rounds"] = list(traj.get("rounds") or [])
+    traj["rounds"] = []
+    traj["pivoted_at"] = _utc_now()
+    gk.write_state_json(sdir, "trajectory.json", traj)
 
     # 4. Write Attempt-2 Root-Cause Brief + Anti-Memo outside worktree
     persona = (traj.get("tried_personas") or ["ARCHITECT"])[-1]

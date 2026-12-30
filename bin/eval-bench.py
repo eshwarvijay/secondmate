@@ -605,9 +605,7 @@ def run_live_canary(
                             "reason": "claude binary not found on PATH",
                             "exit_code": 3,
                         }
-                    cmd = [claude_bin, "-p", "--tools", ""]
-                    if checker_model:
-                        cmd.extend(["--model", checker_model])
+                    cmd = [claude_bin, "-p", "--tools", "", "--model", eff_checker]
                     proc = subprocess.run(cmd, input=prompt_txt, capture_output=True, text=True, timeout=timeout_sec)
                 else:
                     return 2, {"mode": "live", "status": "INVALID_HARNESS", "reason": chosen_harness, "exit_code": 2}
@@ -620,8 +618,18 @@ def run_live_canary(
                 }
 
             call_ms = round((time.monotonic() - t_call) * 1000.0, 2)
-            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            if PROVIDER_FATAL_RE.search(combined) or proc.returncode != 0:
+            stdout_str = proc.stdout or ""
+            stderr_str = proc.stderr or ""
+            combined = stdout_str + "\n" + stderr_str
+            # Only treat as PROVIDER_UNAVAILABLE when the harness exited nonzero OR produced no valid verdict envelope
+            # alongside a provider/error signature on stderr (never false-positive on valid review prose mentioning HTTP 403/EPERM!)
+            vword, vcode, env_obj = vd.read_verdict_with_envelope(stdout_str)
+            has_valid_envelope = vcode in (0, 1) and isinstance(env_obj, dict)
+            is_provider_fail = (
+                proc.returncode != 0
+                or (not has_valid_envelope and bool(PROVIDER_FATAL_RE.search(stderr_str or combined)))
+            )
+            if is_provider_fail:
                 # If auto selected pi and Bedrock is cut off on the very first case, try claude if cross-family!
                 if idx == 0 and harness == "auto" and chosen_harness == "pi" and shutil.which("claude") and maker_fam != "anthropic":
                     return run_live_canary(
@@ -645,8 +653,6 @@ def run_live_canary(
                     "reason": snippet or f"harness exited {proc.returncode}",
                     "exit_code": 3,
                 }
-
-            vword, vcode, env_obj = vd.read_verdict_with_envelope(proc.stdout or "")
             latencies_ms.append(call_ms)
             est_tok = max(1, (len(prompt_txt) + len(proc.stdout or "")) // 4)
             est_tokens_list.append(est_tok)
@@ -765,7 +771,8 @@ def build_passive_scorecard(repo_path: str, plugin_root: pathlib.Path = REPO_ROO
     repo = pathlib.Path(repo_path).resolve()
 
     rounds_per_task: List[int] = []
-    confirmed_fixed = 0
+    seen_task_ids = set()
+    raw_findings_total = 0
     contested_or_refuted = 0
     post_lgtm_reopens = 0
     passed_tasks = 0
@@ -781,6 +788,8 @@ def build_passive_scorecard(repo_path: str, plugin_root: pathlib.Path = REPO_ROO
                 att = json.loads(jf.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
+            tid = str(att.get("task_id") or jf.stem.partition("--")[2] or jf.stem)
+            seen_task_ids.add(tid)
             rlist = list(att.get("review_rounds") or [])
             if rlist:
                 rounds_per_task.append(len(rlist))
@@ -788,7 +797,7 @@ def build_passive_scorecard(repo_path: str, plugin_root: pathlib.Path = REPO_ROO
                 passed_tasks += 1
             for r in rlist:
                 flist = list(r.get("findings") or [])
-                confirmed_fixed += len(flist)
+                raw_findings_total += len(flist)
                 diag = str(r.get("diagnostic") or "")
                 contested_or_refuted += len(re.findall(r"refuted by guard at", diag, re.I))
 
@@ -806,7 +815,33 @@ def build_passive_scorecard(repo_path: str, plugin_root: pathlib.Path = REPO_ROO
             if re.search(r"post[-_ ]lgtm[-_ ](?:escape|reopen|regression)", txt, re.I):
                 post_lgtm_reopens += 1
 
-    # 3. Inspect outside-worktree state trajectories (<git-common-dir>/secondmate-state/*/)
+    # 3. Inspect SM_TEAM_MODE=1 immutable trajectory events under <repo>/audit/events/trajectory/*.json
+    traj_ev_dir = repo / "audit" / "events" / "trajectory"
+    if traj_ev_dir.is_dir() and not traj_ev_dir.is_symlink():
+        by_tid: Dict[str, List[Dict[str, object]]] = {}
+        for ef in sorted(traj_ev_dir.glob("*.json")):
+            if ef.is_symlink():
+                continue
+            try:
+                ev = json.loads(ef.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(ev, dict) and ev.get("task_id"):
+                by_tid.setdefault(str(ev["task_id"]), []).append(ev)
+        for tid, evs in sorted(by_tid.items()):
+            escape_pivots = max(escape_pivots, 0) + max((int(e.get("pivot_count", 0)) for e in evs), default=0)
+            if tid in seen_task_ids:
+                continue
+            seen_task_ids.add(tid)
+            r_evs = [e for e in evs if e.get("ev") == "round_recorded"]
+            if r_evs:
+                rounds_per_task.append(len(r_evs))
+                for e in r_evs:
+                    raw_findings_total += int(e.get("finding_count", 0))
+                if any(e.get("verdict") == "pass" for e in r_evs):
+                    passed_tasks += 1
+
+    # 4. Inspect outside-worktree state trajectories (<git-common-dir>/secondmate-state/*/)
     try:
         sdir_probe = gk.state_dir_for_task(str(repo), "probe-readonly", create=False)
         sroot = sdir_probe.parent
@@ -816,21 +851,25 @@ def build_passive_scorecard(repo_path: str, plugin_root: pathlib.Path = REPO_ROO
         for tdir in sorted(sroot.iterdir()):
             if not tdir.is_dir() or tdir.is_symlink():
                 continue
+            tid = tdir.name
             traj = gk.read_state_json(tdir, "trajectory.json", default=None)
             if isinstance(traj, dict):
-                rlist = list(traj.get("rounds") or [])
-                if rlist and not reviews_dir.is_dir():
+                if tid not in by_tid if traj_ev_dir.is_dir() else True:
+                    escape_pivots += int(traj.get("pivot_count", 0))
+                rlist = list(traj.get("rounds") or []) + list(traj.get("attempt1_rounds") or [])
+                if rlist and tid not in seen_task_ids:
+                    seen_task_ids.add(tid)
                     rounds_per_task.append(len(rlist))
-                escape_pivots += int(traj.get("pivot_count", 0))
-                for r in rlist:
-                    if not reviews_dir.is_dir():
-                        confirmed_fixed += int(r.get("finding_count", 0))
-                if any(r.get("verdict") == "pass" for r in rlist) and not reviews_dir.is_dir():
-                    passed_tasks += 1
+                    for r in rlist:
+                        raw_findings_total += int(r.get("finding_count", 0))
+                    if any(r.get("verdict") == "pass" for r in rlist):
+                        passed_tasks += 1
             st_doc = gk.read_state_json(tdir, "state.json", default=None)
             if isinstance(st_doc, dict) and st_doc.get("reopen_history"):
                 post_lgtm_reopens += len(list(st_doc.get("reopen_history") or []))
 
+    # Subtract supervisor-refuted items from raw findings so a refuted finding is counted ONLY in contested_or_refuted
+    confirmed_fixed = max(0, raw_findings_total - contested_or_refuted)
     denom = confirmed_fixed + contested_or_refuted
     hist_precision = round(float(confirmed_fixed) / float(denom), 4) if denom > 0 else None
     avg_rounds = round(statistics.mean(rounds_per_task), 2) if rounds_per_task else None
@@ -891,9 +930,10 @@ def _selfcheck() -> int:
         rev_dir.mkdir(parents=True, exist_ok=True)
         (rev_dir / "T-1--demo.json").write_text(
             json.dumps({
+                "task_id": "demo",
                 "verdict": "pass",
                 "review_rounds": [
-                    {"number": 1, "verdict": "fail", "findings": ["a.py:1 bug"], "diagnostic": "refuted by guard at b.py:2"},
+                    {"number": 1, "verdict": "fail", "findings": ["a.py:1 bug", "b.py:2 fp"], "diagnostic": "refuted by guard at b.py:2"},
                     {"number": 2, "verdict": "pass", "findings": [], "diagnostic": ""},
                 ],
             }),

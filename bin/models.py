@@ -352,26 +352,34 @@ def cmd_resolve_slot(args):
 def cmd_check_fallback(args):
     tier = args.tier or DEFAULT_TIER
     try:
+        fb_raw = (args.fallback_model or "").strip()
+        if not fb_raw:
+            raise Refused("--fallback-model must be a non-empty model KEY, ARN, or id")
         cfg = _load_optional_config_for_slot()
         if cfg is not None:
             maker, checker = resolve_pair(
                 cfg,
                 tier,
                 args.maker_model,
-                args.fallback_model,
+                fb_raw,
                 allow_light=args.allow_light_checker,
                 reason=args.reason,
             )
         else:
-            maker_raw = args.maker_model or os.environ.get("SM_MAKER_MODEL") or ""
+            maker_raw = (args.maker_model or os.environ.get("SM_MAKER_MODEL") or "").strip()
             if not maker_raw:
                 raise Refused("no models config loaded and no --maker-model/SM_MAKER_MODEL supplied")
             maker = lookup_model(None, maker_raw)
-            checker = lookup_model(None, args.fallback_model)
+            checker = lookup_model(None, fb_raw)
             check_rules(tier, maker, checker, args.allow_light_checker, args.reason)
+        if maker["family"] == "unknown" or checker["family"] == "unknown":
+            raise Refused(
+                f"cannot verify R1 family diversity when family is unknown "
+                f"(maker={maker['family']!r}, checker={checker['family']!r})"
+            )
     except Refused as e:
         msg = str(e)
-        if "same family" in msg:
+        if "same family" in msg or "unknown" in msg:
             print(f"SM_STUCK_NEED_HUMAN:provider-cutoff-r1-conflict ({msg})", file=sys.stderr)
             return 2
         return _refuse(msg)

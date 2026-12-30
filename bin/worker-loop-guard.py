@@ -221,6 +221,8 @@ def evaluate_turn(
     known_tools: Optional[Iterable[str]] = None,
 ) -> Dict[str, object]:
     """Evaluate a worker turn (pre-dispatch + post-result when results are present) across all 5 layers."""
+    if not isinstance(tool_calls, list) or not all(isinstance(c, dict) for c in tool_calls):
+        raise ValueError("tool_calls must be a JSON array of call objects")
     state["turns"] = int(state.get("turns", 0)) + 1
     known_set: Optional[Set[str]] = set(known_tools) if known_tools is not None else None
     budgets = dict(op_budgets or {})
@@ -303,14 +305,16 @@ def evaluate_turn(
         raw_out = str(call.get("error") if is_err and call.get("error") is not None else call.get("result", call.get("output", "")))
 
         if is_err:
-            esig = normalize_tool_error(raw_out)
-            if esig:
-                turn_error_sigs.append(esig)
+            esig = normalize_tool_error(raw_out) or f"<empty_error:{tname or 'unknown'}>"
+            turn_error_sigs.append(esig)
         else:
             any_success_in_turn = True
             if tname in MUTATING_TOOLS:
                 state["novel_results"] = int(state.get("novel_results", 0)) + 1
+                seen_pairs.clear()
+                stale_table.clear()
                 recent_stale_sigs.clear()
+                continue
 
             stripped_sig = call_signature(tname, targs, strip_labels=True)
             res_hash = result_signature(raw_out)
@@ -326,17 +330,30 @@ def evaluate_turn(
                     "stale_hits": 0,
                     "compacted": False,
                 }
-                if tname not in MUTATING_TOOLS:
-                    recent_stale_sigs.append(stripped_sig)
-                    if len(recent_stale_sigs) > 8:
-                        recent_stale_sigs = recent_stale_sigs[-8:]
+                recent_stale_sigs.append(stripped_sig)
+                if len(recent_stale_sigs) > 8:
+                    recent_stale_sigs = recent_stale_sigs[-8:]
             elif isinstance(prev_entry, dict) and prev_entry.get("compacted") is True:
                 # Prior result was compacted away: legitimate re-read restores visibility without penalty
                 prev_entry["compacted"] = False
                 prev_entry["result_hash"] = res_hash
                 prev_entry["last_novel_epoch"] = int(state.get("novel_results", 0))
+                prev_entry["stale_hits"] = 0
             else:
                 cur_epoch = int(state.get("novel_results", 0))
+                last_epoch = int((prev_entry or {}).get("last_novel_epoch", cur_epoch))
+                if cur_epoch - last_epoch > 2:
+                    # >=3 novel non-mutating tool results arrived since prior call: refresh baseline, 0 stale penalty
+                    stale_table[stripped_sig] = {
+                        "result_hash": res_hash,
+                        "last_novel_epoch": cur_epoch,
+                        "stale_hits": 0,
+                        "compacted": False,
+                    }
+                    recent_stale_sigs.append(stripped_sig)
+                    if len(recent_stale_sigs) > 8:
+                        recent_stale_sigs = recent_stale_sigs[-8:]
+                    continue
                 hits = int((prev_entry or {}).get("stale_hits", 0)) + 1
                 stale_table[stripped_sig] = {
                     "result_hash": res_hash,
