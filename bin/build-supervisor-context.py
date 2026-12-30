@@ -33,7 +33,7 @@ _sig_spec = importlib.util.spec_from_file_location("repo_signals", pathlib.Path(
 repo_signals = importlib.util.module_from_spec(_sig_spec); _sig_spec.loader.exec_module(repo_signals)
 
 BYTES_PER_TOKEN = 3
-DEFAULT_TOKENS, MIN_TOKENS, MAX_TOKENS = 350000, 3000, 800000   # documented once, in README's "Context caps" table
+DEFAULT_TOKENS, MIN_TOKENS, MAX_TOKENS = 350000, 3000, 800000   # documented once, in docs/REFERENCE.md's "Context caps" table
 DEFAULT_MAX_PATHS = 20000
 DELIVERED_CAP = 5000        # delivered ids / changed paths kept in the report (render treats a truncated list conservatively)
 MIN_BYTES = 8192            # internal --max-bytes floor

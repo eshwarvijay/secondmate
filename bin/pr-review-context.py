@@ -17,7 +17,7 @@ _spec = importlib.util.spec_from_file_location("pr_review_state", pathlib.Path(_
 prs = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(prs)
 
 DELIVERED_CAP = 5000   # delivered ids kept in the report (a truncated list makes unlisted citations unverifiable downstream)
-# The ONLY copy of the context caps (README's "Context caps" table documents them; tests/test_docs_defaults.py keeps both in sync).
+# The ONLY copy of the context caps (docs/REFERENCE.md's "Context caps" table documents them; tests/test_docs_defaults.py keeps both in sync).
 CAP_DEFAULTS = (("desc-cap", 100000), ("ac-cap", 50000), ("comment-cap", 30000), ("max-full", 1000), ("total-cap", 600000), ("max-listed", 2000))
 MAX_IDS = 50      # ids listed per cut/report line; the remainder is only counted
 TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}

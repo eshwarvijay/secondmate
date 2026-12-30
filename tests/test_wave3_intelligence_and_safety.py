@@ -72,13 +72,13 @@ def _write_models_cfg(dst: pathlib.Path) -> pathlib.Path:
 def test_wave3_specialist_lenses_registered_and_loadable(role: str, sublens: str, tmp_path: pathlib.Path) -> None:
     lens_md = BIN / "lenses" / role / f"{sublens}.md"
     router_md = BIN / "lenses" / role / "ROUTER.md"
-    readme_md = ROOT / "README.md"
+    reference_md = ROOT / "docs" / "REFERENCE.md"
 
     assert lens_md.is_file()
     txt = lens_md.read_text(encoding="utf-8")
     assert txt.startswith("# "), f"{lens_md} must start with H1 header (no YAML frontmatter)"
     assert f"[{sublens}]({sublens}.md)" in router_md.read_text(encoding="utf-8")
-    assert sublens in readme_md.read_text(encoding="utf-8")
+    assert sublens in reference_md.read_text(encoding="utf-8")
 
     models_cfg = _write_models_cfg(tmp_path / "models.json")
     env = _clean_env(SM_MODELS_CONFIG=str(models_cfg), SM_CHECKER_DRYRUN="1")

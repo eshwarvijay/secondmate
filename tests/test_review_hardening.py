@@ -206,8 +206,8 @@ def test_integration_seams_lens_exists_registered_and_loadable(tmp_path):
     lens_file = BIN / "lenses" / "qa" / "integration-seams.md"
     assert lens_file.is_file()
     router = (BIN / "lenses" / "qa" / "ROUTER.md").read_text(encoding="utf-8")
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "integration-seams" in router and "integration-seams" in readme
+    reference = (ROOT / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
+    assert "integration-seams" in router and "integration-seams" in reference
     assert "qa/integration-seams" in ATT._known_lenses()
     r = subprocess.run(
         [
@@ -325,11 +325,11 @@ def test_review_attestation_create_enforces_strict_lenses_by_default_with_opt_ou
 
 def test_architecture_lenses_exist_registered_and_loadable(tmp_path):
     router = (BIN / "lenses" / "architecture" / "ROUTER.md").read_text(encoding="utf-8")
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    reference = (ROOT / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
     assert (BIN / "lenses" / "architecture" / "coupling.md").is_file()
     assert (BIN / "lenses" / "architecture" / "boundaries.md").is_file()
     assert "coupling" in router and "boundaries" in router
-    assert "architecture" in readme and "coupling" in readme and "boundaries" in readme
+    assert "architecture" in reference and "coupling" in reference and "boundaries" in reference
     known = ATT._known_lenses()
     assert "architecture/coupling" in known and "architecture/boundaries" in known
     r = subprocess.run(

@@ -28,7 +28,7 @@ Scripts live in `${CLAUDE_PLUGIN_ROOT}/bin/` (a `${CLAUDE_PLUGIN_ROOT}/bin/reaso
 If `$CLAUDE_PLUGIN_ROOT` is unset in your shell, resolve it once: it is this plugin's install dir
 (under `~/.claude/plugins/marketplaces/secondmate` or your skills dir). All scripts carry `--selfcheck`/
 `selfcheck` and are harness-neutral; the checker/reasoning harness + model are set by env
-(see the Config section of the plugin README). You (the supervisor) invoke these — the user does not.
+(see the Configuration section of `docs/REFERENCE.md`). You (the supervisor) invoke these — the user does not.
 
 ## Roles
 - **Top-level supervisor** (you, when a human is directly present) — recognizes the trigger test, dispatches

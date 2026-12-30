@@ -112,7 +112,7 @@ repo_owner="${REPO%%/*}"; repo_name="${REPO#*/}"
 
 asset="$(platform_asset)"
 pinfile="$pins/funes-$version.sha256"
-[ -f "$pinfile" ] && [ ! -L "$pinfile" ] || die "no pin file $pinfile (add it to the reviewed tools repo; see README)"
+[ -f "$pinfile" ] && [ ! -L "$pinfile" ] || die "no pin file $pinfile (add it to the reviewed tools repo; see docs/REFERENCE.md)"
 want="$(awk -v n="$asset" '$2 == n { print $1 }' "$pinfile")"
 [ "$(printf '%s\n' "$want" | grep -c .)" = 1 ] && printf '%s' "$want" | grep -Eq '^[0-9a-f]{64}$' \
   || die "no (unique) sha256 pin for $asset in $pinfile"
