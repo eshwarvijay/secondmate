@@ -28,6 +28,11 @@
  * DOCUMENTATION: This is a best-effort deterrent, not a sandbox. See bin/scope-guard.py for full details.
  */
 
+import { execFileSync as _nodeExecFileSync } from "child_process";
+import * as _nodeCrypto from "crypto";
+import * as _nodeFs from "fs";
+import * as _nodeOs from "os";
+import * as _nodePath from "path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const _SHELL_INTERPRETERS = ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh"];
@@ -45,34 +50,34 @@ const _EMBEDDED_PATH_RE = /~?\/[^\s'"()]+|~[^\s'"()]*/g;
 // Resolve symlinks like Python's os.path.realpath: follow symlinks through existing path
 // components, and for non-existent components, pass them through unresolved.
 function resolveSymlinks(filepath: string, baseDir: string): string {
-  const resolved = require("path").resolve(baseDir, filepath);
-  const parts = resolved.split(require("path").sep).filter(p => p);
+  const resolved = _nodePath.resolve(baseDir, filepath);
+  const parts = resolved.split(_nodePath.sep).filter(p => p);
 
   if (parts.length === 0) {
-    return resolved.startsWith(require("path").sep) ? resolved : "/";
+    return resolved.startsWith(_nodePath.sep) ? resolved : "/";
   }
 
   // Start with the root
-  const sep = require("path").sep;
+  const sep = _nodePath.sep;
   let current = resolved.startsWith(sep) ? sep : "/";
 
   for (const part of parts) {
-    const candidate = require("path").join(current, part);
+    const candidate = _nodePath.join(current, part);
 
     try {
       // Use lstat to check if it's a symlink without following it
-      const stat = require("fs").lstatSync(candidate);
+      const stat = _nodeFs.lstatSync(candidate);
 
       if (stat.isSymbolicLink()) {
         // Resolve the symlink target
-        const target = require("fs").readlinkSync(candidate);
-        const resolvedTarget = require("path").isAbsolute(target) ? target : require("path").join(current, target);
+        const target = _nodeFs.readlinkSync(candidate);
+        const resolvedTarget = _nodePath.isAbsolute(target) ? target : _nodePath.join(current, target);
 
         // Now we need to continue with the resolved target + remaining parts
         const remainingParts = parts.slice(parts.indexOf(part) + 1);
         if (remainingParts.length > 0) {
-          const remainingPath = require("path").join(...remainingParts);
-          const fullPath = require("path").join(resolvedTarget, remainingPath);
+          const remainingPath = _nodePath.join(...remainingParts);
+          const fullPath = _nodePath.join(resolvedTarget, remainingPath);
           // Recursively resolve the full path
           return resolveSymlinks(fullPath, "/");
         } else {
@@ -85,7 +90,7 @@ function resolveSymlinks(filepath: string, baseDir: string): string {
     } catch (e) {
       // Component doesn't exist yet, or some other error
       // Just continue building the path (this handles new files that don't exist yet)
-      current = require("path").join(current, part);
+      current = _nodePath.join(current, part);
     }
   }
 
@@ -97,8 +102,7 @@ function _marker_root(): string {
 }
 
 function _marker_path_for(root: string): string {
-  const crypto = require("crypto");
-  const key = crypto.createHash("sha256").update(root).digest("hex");
+  const key = _nodeCrypto.createHash("sha256").update(root).digest("hex");
   return `${_marker_root()}/${key}.marker`;
 }
 
@@ -132,10 +136,10 @@ function _has_unresolvable_ref(tok: string): boolean {
 function _resolve_token(tok: string, cwd: string): string {
   let t = tok;
   if (t.startsWith("~")) {
-    t = require("os").homedir() + t.slice(1);
+    t = _nodeOs.homedir() + t.slice(1);
   }
   if (t.includes("$HOME")) {
-    t = t.replace("$HOME", process.env.HOME || process.env.USERPROFILE || require("os").homedir());
+    t = t.replace("$HOME", process.env.HOME || process.env.USERPROFILE || _nodeOs.homedir());
   }
   if (!t.startsWith("/")) {
     t = `${cwd}/${t}`;
@@ -148,12 +152,12 @@ function _within_root(path: string, root: string): boolean {
   // Resolve both paths to their real values (follows symlinks like macOS /tmp -> /private/tmp)
   // Use resolveSymlinks-like logic to handle non-existent paths gracefully
   try {
-    const realPath = require("fs").realpathSync(path);
-    const realRoot = require("fs").realpathSync(root);
-    return realPath === realRoot || realPath.startsWith(realRoot + require("path").sep);
+    const realPath = _nodeFs.realpathSync(path);
+    const realRoot = _nodeFs.realpathSync(root);
+    return realPath === realRoot || realPath.startsWith(realRoot + _nodePath.sep);
   } catch {
     // If realpath fails (e.g., path doesn't exist), fall back to simpler comparison
-    return path === root || path.startsWith(root + require("path").sep);
+    return path === root || path.startsWith(root + _nodePath.sep);
   }
 }
 
@@ -194,7 +198,7 @@ function _embedded_code_violation(code: string | undefined, cwd: string, root: s
 
 function _interpreter_inline_code_violation(tokens: string[], cwd: string, root: string): string | null {
   for (let i = 0; i < tokens.length; i++) {
-    const flag = _INTERPRETER_CODE_FLAG[require("path").basename(tokens[i])];
+    const flag = _INTERPRETER_CODE_FLAG[_nodePath.basename(tokens[i])];
     if (!flag) continue;
     for (let j = i + 1; j < tokens.length; j++) {
       if (tokens[j] === flag && j + 1 < tokens.length) {
@@ -221,8 +225,8 @@ function _pipeline_into_shell(tokens: string[]): string | null {
   segments.push(current);
   if (segments.length < 2) return null;
   const last = segments[segments.length - 1];
-  if (last.length > 0 && _SHELL_INTERPRETERS.includes(require("path").basename(last[0]))) {
-    return `pipeline's final stage is a shell interpreter ('${require("path").basename(last[0])}') -- denied by default (what a piped-in script will do can't be verified without executing it)`;
+  if (last.length > 0 && _SHELL_INTERPRETERS.includes(_nodePath.basename(last[0]))) {
+    return `pipeline's final stage is a shell interpreter ('${_nodePath.basename(last[0])}') -- denied by default (what a piped-in script will do can't be verified without executing it)`;
   }
   return null;
 }
@@ -230,7 +234,7 @@ function _pipeline_into_shell(tokens: string[]): string | null {
 function _nested_command_violation(tokens: string[], cwd: string, root: string, depth: number): string | null {
   if (depth >= _MAX_NESTED_DEPTH) return null;
   for (let i = 0; i < tokens.length; i++) {
-    const name = require("path").basename(tokens[i]);
+    const name = _nodePath.basename(tokens[i]);
     let nested_code: string | undefined, label: string | undefined;
     if (_SHELL_C_WRAPPERS.includes(name)) {
       for (let j = i + 1; j < tokens.length; j++) {
@@ -322,20 +326,124 @@ function check_bash(command: string | undefined, cwd: string, root: string, _dep
   return { allowed: true, reason: "" };
 }
 
+const _SUBAGENT_TOOLS = new Set([
+  "task",
+  "agent",
+  "dispatch_agent",
+  "spawn_agent",
+  "invoke_subagent",
+  "swarm",
+  "define_subagent",
+]);
+
+const _SUPERVISOR_ONLY_SCRIPTS = [
+  "spawn-sub-sup.sh",
+  "merge-sequencer.sh",
+  "plan-committee.sh",
+  "verify-gate.sh",
+  "close-out.sh",
+  "launch-checker.sh",
+];
+
+const _READONLY_BASH_MUTATION_RE =
+  /(?:^|[;&|]\s*)(?:rm|mv|cp|chmod|chown|truncate|tee|git\s+(?:commit|merge|push|reset|checkout|clean|rebase|cherry-pick|am|apply))\b/;
+
+function _frozen_sha_for_cwd(cwd: string): string {
+  try {
+    const br = _nodeExecFileSync("git", ["-C", cwd, "symbolic-ref", "-q", "--short", "HEAD"], {
+      encoding: "utf-8",
+      timeout: 3000,
+    }).trim();
+    if (!br.startsWith("sm/")) return "";
+    const taskId = br.slice(3);
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(taskId)) return "";
+    const overrideRoot = (process.env.SM_KERNEL_STATE_ROOT ?? "").trim();
+    let sfile = "";
+    if (overrideRoot && _nodePath.isAbsolute(overrideRoot)) {
+      sfile = _nodePath.join(overrideRoot, taskId, "state.json");
+    } else {
+      const cdirRaw = _nodeExecFileSync("git", ["-C", cwd, "rev-parse", "--git-common-dir"], {
+        encoding: "utf-8",
+        timeout: 3000,
+      }).trim();
+      if (!cdirRaw) return "";
+      const cdir = _nodePath.isAbsolute(cdirRaw) ? cdirRaw : _nodePath.resolve(cwd, cdirRaw);
+      sfile = _nodePath.join(cdir, "secondmate-state", taskId, "state.json");
+    }
+    if (!_nodeFs.existsSync(sfile) || _nodeFs.lstatSync(sfile).isSymbolicLink()) return "";
+    const doc = JSON.parse(_nodeFs.readFileSync(sfile, "utf-8"));
+    return typeof doc?.frozen_sha === "string" ? doc.frozen_sha : "";
+  } catch {
+    return "";
+  }
+}
+
+function _pre_worktree_fence(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  cwd: string,
+): { allowed: boolean; reason: string } {
+  const lower = toolName.toLowerCase();
+  const role = (process.env.SM_AGENT_ROLE ?? "").trim();
+  if (role === "maker" || role === "checker" || role === "researcher") {
+    if (_SUBAGENT_TOOLS.has(lower)) {
+      return { allowed: false, reason: `SM_AGENT_ROLE=${role} cannot spawn subagents via '${toolName}'` };
+    }
+    if (lower === "bash") {
+      const command = typeof toolInput?.["command"] === "string" ? (toolInput["command"] as string) : "";
+      for (const sup of _SUPERVISOR_ONLY_SCRIPTS) {
+        const escaped = sup.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(`(?:^|[\\s/"'])${escaped}(?:$|[\\s"'])`).test(command)) {
+          return { allowed: false, reason: `SM_AGENT_ROLE=${role} cannot invoke supervisor-only script '${sup}'` };
+        }
+      }
+      if ((role === "checker" || role === "researcher") && _READONLY_BASH_MUTATION_RE.test(command)) {
+        return { allowed: false, reason: `read-only SM_AGENT_ROLE=${role} cannot execute mutating Bash command` };
+      }
+    }
+    if ((role === "checker" || role === "researcher") && (lower === "write" || lower === "edit" || lower === "notebookedit")) {
+      return { allowed: false, reason: `read-only SM_AGENT_ROLE=${role} cannot mutate files via '${toolName}'` };
+    }
+  }
+  if ((lower === "write" || lower === "edit" || lower === "notebookedit" || lower === "bash") && role !== "supervisor") {
+    const fsha = _frozen_sha_for_cwd(cwd);
+    if (fsha) {
+      return {
+        allowed: false,
+        reason: `review-freeze active at ${fsha.slice(0, 12)}: supervisor must run gate-kernel.py reopen before '${toolName}'`,
+      };
+    }
+  }
+  return { allowed: true, reason: "" };
+}
+
 function decide(
   toolName: string,
   toolInput: Record<string, unknown>,
   cwd: string,
   root: string,
 ): { allowed: boolean; reason: string } {
+  const lower = toolName.toLowerCase();
+  if (_SUBAGENT_TOOLS.has(lower)) {
+    return { allowed: false, reason: `child/maker session cannot invoke subagent orchestration tool '${toolName}'` };
+  }
+  const pre = _pre_worktree_fence(toolName, toolInput, cwd);
+  if (!pre.allowed) return pre;
+
   // Use lowercase tool names (what pi actually emits)
-  if (toolName === "bash") {
+  if (lower === "bash") {
     const command = (toolInput["command"] as string | undefined) ?? "";
+    for (const sup of _SUPERVISOR_ONLY_SCRIPTS) {
+      const escaped = sup.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`(?:^|[\\s/"'])${escaped}(?:$|[\\s"'])`).test(command)) {
+        return { allowed: false, reason: `maker/child session cannot invoke supervisor-only script '${sup}'` };
+      }
+    }
     return check_bash(command, cwd, root);
   }
 
   // Use 'path' (not 'file_path' or 'notebook_path') - what pi's built-in tools actually use
-  if (toolName === "read" || toolName === "write" || toolName === "edit" || toolName === "notebookedit") {
+  if (lower === "read" || lower === "write" || lower === "edit" || lower === "notebookedit") {
     const pathValue = (toolInput["path"] as string | undefined);
     return _is_path_violation(pathValue, cwd, root);
   }
@@ -346,21 +454,20 @@ function decide(
 
 function is_maker_worktree(cwd: string): string | null {
   try {
-    const { execFileSync } = require("child_process");
     // Use argv array instead of shell string to avoid shell metacharacter interpretation
     // (e.g., quotes in cwd causing parse errors, leading to fail-OPEN security bypass)
-    const top = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+    const top = _nodeExecFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
       encoding: "utf-8",
       timeout: 3000,
     }).trim();
     if (!top) return null;
-    const root = require("path").resolve(top);
+    const root = _nodePath.resolve(top);
 
     const marker_path = _marker_path_for(root);
-    if (!require("fs").existsSync(marker_path)) return null;
+    if (!_nodeFs.existsSync(marker_path)) return null;
 
     // Defensive: marker must be outside worktree
-    if (_within_root(require("path").resolve(marker_path), root)) return null;
+    if (_within_root(_nodePath.resolve(marker_path), root)) return null;
 
     return root;
   } catch {
@@ -370,14 +477,23 @@ function is_maker_worktree(cwd: string): string | null {
 
 export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
-    // Only enforce in maker sessions (marked worktrees)
-    const root = is_maker_worktree(ctx.cwd);
+    const cwd = ctx.cwd;
+    const pre = _pre_worktree_fence(event.toolName, (event.input ?? {}) as Record<string, unknown>, cwd);
+    if (!pre.allowed) {
+      if (ctx.hasUI) {
+        ctx.ui.notify(`Scope guard: ${pre.reason}`, "warning");
+      }
+      return { block: true, reason: pre.reason };
+    }
+
+    // Only enforce worktree path confinement in marked maker sessions
+    const root = is_maker_worktree(cwd);
     if (!root) return undefined;
 
-    // Only act on specific tools (lowercase - what pi actually emits)
-    if (!["bash", "read", "write", "edit", "notebookedit"].includes(event.toolName.toLowerCase())) return undefined;
-
-    const cwd = ctx.cwd;
+    const lowerName = event.toolName.toLowerCase();
+    if (!_SUBAGENT_TOOLS.has(lowerName) && !["bash", "read", "write", "edit", "notebookedit"].includes(lowerName)) {
+      return undefined;
+    }
     let allowed: boolean, reason: string;
     try {
       ({ allowed, reason } = decide(event.toolName, event.input, cwd, root));

@@ -16,6 +16,7 @@
 #   0 SM_DONE_MERGED   1 SM_REFUSED   2 SM_STUCK_NEED_HUMAN (also: batch self-merge violation)
 #   3 no tag found     4 SM_READY_UNMERGED
 #   5 claude subprocess crashed/was killed -- dispatch-report.py is NEVER invoked on this path
+#   6 SM_DONE_REPORT   (zero-diff verified spike / audit-only report completion)
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -227,6 +228,14 @@ case "${FAKE_CLAUDE_BEHAVIOR:-ok}" in
   short_sha_ready)
     echo '{"type":"system"}'
     echo '{"type":"result","result":"SM_READY_UNMERGED:deadbeef"}'
+    ;;
+  done_report)
+    echo '{"type":"system"}'
+    echo '{"type":"result","result":"SM_DONE_REPORT:spike-auth-01"}'
+    ;;
+  bad_done_report)
+    echo '{"type":"system"}'
+    echo '{"type":"result","result":"SM_DONE_REPORT:bad id with spaces!"}'
     ;;
   *)
     echo '{"type":"system"}'
@@ -490,6 +499,18 @@ FAKECAT
   [ "$rc" = 3 ] || { echo "FAIL: non-full-sha SM_READY_UNMERGED should be treated as malformed, exit 3 (got $rc)"; fails=1; }
   echo "$out" | grep -q '^malformed$' || { echo "FAIL: non-full-sha SM_READY_UNMERGED not reported as malformed, got: $out"; fails=1; }
 
+  # 14) Wave 4: SM_DONE_REPORT:<id> relays exit 6 for zero-diff spike/audit-only runs (solo & batch),
+  #     rejects malformed report ids with spaces -> exit 3, and SM_AGENT_ROLE=maker refuses -> exit 2.
+  log_dir="$t/run_rep1"; mkdir -p "$log_dir"
+  rc=0; out="$(PATH="$fakebin:$PATH" FAKE_CLAUDE_BEHAVIOR=done_report "$0" --task-id rep1 --mode solo --repo "$repo_dir" --log-dir "$log_dir" 2>"$t/run_rep1.err")" || rc=$?
+  [ "$rc" = 6 ] && [ "$out" = "SM_DONE_REPORT:spike-auth-01" ] || { echo "FAIL: SM_DONE_REPORT solo exit ($rc, want 6): $out"; fails=1; }
+  log_dir="$t/run_rep2"; mkdir -p "$log_dir"
+  rc=0; out="$(PATH="$fakebin:$PATH" FAKE_CLAUDE_BEHAVIOR=bad_done_report "$0" --task-id rep2 --mode solo --repo "$repo_dir" --log-dir "$log_dir" 2>"$t/run_rep2.err")" || rc=$?
+  [ "$rc" = 3 ] && [ "$out" = "malformed" ] || { echo "FAIL: malformed SM_DONE_REPORT should exit 3, got ($rc): $out"; fails=1; }
+  log_dir="$t/run_roleguard"; mkdir -p "$log_dir"
+  rc=0; SM_AGENT_ROLE=maker PATH="$fakebin:$PATH" "$0" --task-id rg1 --mode solo --repo "$repo_dir" --log-dir "$log_dir" >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 2 ] || { echo "FAIL: SM_AGENT_ROLE=maker should refuse with exit 2, got $rc"; fails=1; }
+
   # --- drift tripwire: SKILL.md's own numbered/lettered step counts must still match the templates ---
   skill="$SCRIPT_DIR/../skills/secondmate/SKILL.md"
   solo_skill_n="$(sed -n '/^### Solo dispatch/,/^### Batch dispatch/p' "$skill" | grep -cE '^[0-9]+\. ')"
@@ -505,6 +526,17 @@ FAKECAT
 fi
 
 task_id="" mode="" batch_id="" repo="$(pwd)" log_dir="/tmp" prompt_file_override=""
+case "${SM_AGENT_ROLE:-}" in
+  ""|supervisor) ;;
+  maker|checker|researcher)
+    echo "SPAWN-SUB-SUP: refused -- child session role '${SM_AGENT_ROLE}' cannot dispatch sub-supervisors" >&2
+    exit 2
+    ;;
+  *)
+    echo "SPAWN-SUB-SUP: invalid SM_AGENT_ROLE='${SM_AGENT_ROLE}' (want supervisor|maker|checker|researcher)" >&2
+    exit 2
+    ;;
+esac
 
 # Context hygiene for batch scale (10-25 concurrent tasks): suppress Claude Code's per-project
 # auto-memory for this process tree. Auto-memory reads/writes ~/.claude/projects/<cwd-slug>/memory/
@@ -665,6 +697,11 @@ fi
 # dispatch-report.py's own malformed/no-tag case ("malformed", exit 3), never relay it as success.
 if [[ "$dispatch_out" == SM_DONE_MERGED:* || "$dispatch_out" == SM_READY_UNMERGED:* ]] \
    && [[ ! "$dispatch_out" =~ ^(SM_DONE_MERGED|SM_READY_UNMERGED):[0-9a-fA-F]{40}$ ]]; then
+  dispatch_out="malformed"
+  dispatch_rc=3
+fi
+if [[ "$dispatch_out" == SM_DONE_REPORT:* ]] \
+   && [[ ! "$dispatch_out" =~ ^SM_DONE_REPORT:[A-Za-z0-9._/-]{1,200}$ ]]; then
   dispatch_out="malformed"
   dispatch_rc=3
 fi

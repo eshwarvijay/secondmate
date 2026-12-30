@@ -12,7 +12,7 @@ inside fenced blocks. If there are none, we fall back to scanning TOP-LEVEL {...
 ones, so a stray "verdict" key buried in prose or structured data can't be mistaken for the envelope.
 Conflicting verdicts fail closed (ambiguous). The supervisor branches on the exit code, not the prose.
 """
-import json, re, sys, os, time, argparse, pathlib, contextlib, subprocess
+import json, re, sys, os, time, argparse, pathlib, posixpath, contextlib, subprocess
 sys.dont_write_bytecode = True
 try:
     import fcntl
@@ -231,6 +231,304 @@ def _record_lens_coverage(requested, covered, missing, verdict):
 
 MAX_OWNER_DECISIONS = 20
 MAX_OWNER_DECISION_CHARS = 500
+SEVERITY_RANK = {"low": 1, "minor": 1, "medium": 2, "moderate": 2, "important": 3, "high": 3, "critical": 4}
+
+
+def _norm_quote_ws(text):
+    """Normalize horizontal whitespace per line while preserving \\x00 hunk/side sentinels."""
+    if not isinstance(text, str):
+        return ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    parts = []
+    for seg in text.split("\x00"):
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in seg.split("\n")]
+        lines = [ln for ln in lines if ln]
+        parts.append("\n".join(lines))
+    return "\x00".join(parts)
+
+
+class QuoteGrounder:
+    """Roast-style per-side ('old' vs 'new') \\x00-sentinel diff & target-blob quote grounder.
+
+    Prevents confabulated quotes that stitch non-adjacent diff hunks together, interleave '-' and '+'
+    lines that never coexisted, or cite code from a different file than claimed.
+    """
+
+    def __init__(self, diff_text="", blobs=None, repo=None, head_tree=None):
+        self.old_by_file = {}
+        self.new_by_file = {}
+        self.blob_by_file = {}
+        self.repo = repo
+        self.head_tree = head_tree
+        if isinstance(blobs, dict):
+            for p, content in blobs.items():
+                if isinstance(p, str) and isinstance(content, str):
+                    self.blob_by_file[self._norm_repo_path(p)] = _norm_quote_ws(content.replace("\x00", ""))
+        if diff_text:
+            self._parse_diff(diff_text)
+
+    @staticmethod
+    def _norm_repo_path(path):
+        p = str(path or "").strip()
+        while p.startswith("./"):
+            p = p[2:]
+        return posixpath.normpath(p) if p else ""
+
+    @staticmethod
+    def _norm_diff_hdr_path(path):
+        p = str(path or "").strip()
+        if p.startswith(("a/", "b/")):
+            p = p[2:]
+        while p.startswith("./"):
+            p = p[2:]
+        return posixpath.normpath(p) if p else ""
+
+    @staticmethod
+    def _unquote_diff_hdr(raw_val):
+        s = str(raw_val or "").strip("\r\n").lstrip(" ")
+        if s.startswith('"'):
+            out = bytearray()
+            i = 1
+            while i < len(s):
+                ch = s[i]
+                if ch == '"':
+                    break
+                if ch == "\\" and i + 1 < len(s):
+                    nxt = s[i + 1]
+                    if "0" <= nxt <= "7" and i + 3 < len(s) and all("0" <= c <= "7" for c in s[i + 1 : i + 4]):
+                        out.append(int(s[i + 1 : i + 4], 8))
+                        i += 4
+                        continue
+                    esc_map = {"n": ord("\n"), "t": ord("\t"), "r": ord("\r"), "\\": ord("\\"), '"': ord('"')}
+                    if nxt in esc_map:
+                        out.append(esc_map[nxt])
+                        i += 2
+                        continue
+                out.extend(ch.encode("utf-8"))
+                i += 1
+            s = out.decode("utf-8", "replace")
+        else:
+            s = s.split("\t", 1)[0]
+        if s == "/dev/null":
+            return ""
+        return QuoteGrounder._norm_diff_hdr_path(s)
+
+    def _parse_diff(self, diff_text):
+        import posixpath as _pp
+        cur_old_path = ""
+        cur_new_path = ""
+        old_hunks = {}
+        new_hunks = {}
+        cur_old = None
+        cur_new = None
+        rem_left = 0
+        add_left = 0
+        hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+        def flush_hunk():
+            nonlocal cur_old, cur_new, rem_left, add_left
+            if cur_old is not None and cur_old_path:
+                old_hunks.setdefault(cur_old_path, []).append("\n".join(cur_old))
+            if cur_new is not None and cur_new_path:
+                new_hunks.setdefault(cur_new_path, []).append("\n".join(cur_new))
+            cur_old = None
+            cur_new = None
+            rem_left = 0
+            add_left = 0
+
+        for raw in diff_text.replace("\r\n", "\n").split("\n"):
+            if cur_old is not None and cur_new is not None and (rem_left > 0 or add_left > 0):
+                if raw.startswith("-") and rem_left > 0:
+                    cur_old.append(raw[1:].replace("\x00", ""))
+                    rem_left -= 1
+                    continue
+                if raw.startswith("+") and add_left > 0:
+                    cur_new.append(raw[1:].replace("\x00", ""))
+                    add_left -= 1
+                    continue
+                if raw.startswith(" ") and rem_left > 0 and add_left > 0:
+                    clean = raw[1:].replace("\x00", "")
+                    cur_old.append(clean)
+                    cur_new.append(clean)
+                    rem_left -= 1
+                    add_left -= 1
+                    continue
+                if raw.startswith("\\"):
+                    continue
+                flush_hunk()
+
+            if raw.startswith("diff --git "):
+                flush_hunk()
+                m = re.match(r'^diff --git ("a/.+?"|a/.+?) ("b/.+?"|b/.+)$', raw)
+                if m:
+                    cur_old_path = self._unquote_diff_hdr(m.group(1))
+                    cur_new_path = self._unquote_diff_hdr(m.group(2))
+                else:
+                    cur_old_path = cur_new_path = ""
+            elif raw.startswith("--- "):
+                p_old = self._unquote_diff_hdr(raw[4:])
+                if p_old:
+                    cur_old_path = p_old
+            elif raw.startswith("+++ "):
+                p_new = self._unquote_diff_hdr(raw[4:])
+                if p_new:
+                    cur_new_path = p_new
+            elif raw.startswith("@@ "):
+                flush_hunk()
+                hm = hunk_re.match(raw)
+                cur_old = []
+                cur_new = []
+                if hm:
+                    rem_left = int(hm.group(2)) if hm.group(2) is not None else 1
+                    add_left = int(hm.group(4)) if hm.group(4) is not None else 1
+                else:
+                    rem_left = 10**9
+                    add_left = 10**9
+        flush_hunk()
+
+        for p, hlist in old_hunks.items():
+            self.old_by_file[p] = _norm_quote_ws("\x00".join(hlist))
+        for p, hlist in new_hunks.items():
+            self.new_by_file[p] = _norm_quote_ws("\x00".join(hlist))
+
+    def _load_git_blob(self, norm_p):
+        if norm_p in self.blob_by_file:
+            return self.blob_by_file[norm_p]
+        if not (self.repo and self.head_tree and norm_p and ".." not in norm_p.split("/")):
+            return ""
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(self.repo), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                 "cat-file", "blob", f"{self.head_tree}:{norm_p}"],
+                capture_output=True,
+                timeout=10,
+            )
+            if proc.returncode == 0 and len(proc.stdout) <= 1024 * 1024 and b"\x00" not in proc.stdout:
+                norm_blob = _norm_quote_ws(proc.stdout.decode("utf-8", "replace"))
+                self.blob_by_file[norm_p] = norm_blob
+                return norm_blob
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return ""
+
+    def verify_quote(self, code_quote, path=None, allow_old=True):
+        if not isinstance(code_quote, str) or "\x00" in code_quote or not code_quote.strip():
+            return {"grounded": False, "matched_in": None, "reason": "empty_or_nul_quote"}
+        needle = _norm_quote_ws(code_quote)
+        if not needle:
+            return {"grounded": False, "matched_in": None, "reason": "whitespace_only_quote"}
+
+        if path is not None:
+            norm_p = self._norm_repo_path(path)
+            if not norm_p or norm_p == "." or norm_p.startswith(("/", "../")) or "/../" in f"/{norm_p}/":
+                return {"grounded": False, "matched_in": None, "reason": "invalid_target_path"}
+            new_s = self.new_by_file.get(norm_p, "")
+            if new_s and needle in new_s:
+                return {"grounded": True, "matched_in": "new_diff", "path": norm_p, "reason": "ok"}
+            if allow_old:
+                old_s = self.old_by_file.get(norm_p, "")
+                if old_s and needle in old_s:
+                    return {"grounded": True, "matched_in": "old_diff", "path": norm_p, "reason": "ok"}
+            blob_s = self._load_git_blob(norm_p)
+            if blob_s and needle in blob_s:
+                return {"grounded": True, "matched_in": "blob", "path": norm_p, "reason": "ok"}
+            return {"grounded": False, "matched_in": None, "path": norm_p, "reason": "quote_not_in_diff_side_or_blob"}
+
+        for p, new_s in self.new_by_file.items():
+            if needle in new_s:
+                return {"grounded": True, "matched_in": "new_diff", "path": p, "reason": "ok"}
+        if allow_old:
+            for p, old_s in self.old_by_file.items():
+                if needle in old_s:
+                    return {"grounded": True, "matched_in": "old_diff", "path": p, "reason": "ok"}
+        for p, blob_s in self.blob_by_file.items():
+            if needle in blob_s:
+                return {"grounded": True, "matched_in": "blob", "path": p, "reason": "ok"}
+        return {"grounded": False, "matched_in": None, "reason": "quote_not_found"}
+
+
+def _extract_first_location_path(text):
+    """Extract the repo-relative file path from the first valid file:line token in text."""
+    if not isinstance(text, str):
+        return ""
+    for m in re.finditer(r"(?<![A-Za-z0-9_://])([^\s:`\"'<>()\[\]{}]+):(\d+)", text):
+        cand = m.group(1).lstrip("`\"'([")
+        if any(ch.isalpha() for ch in cand) and "://" not in cand and not cand.startswith("http"):
+            return cand
+    return ""
+
+
+def adjudicate_refutation(finding, verification, grounder=None):
+    """Cross-family anti-handwaving refutation rule (Roast verify.go fail-open contract):
+    - Rejects any 'refuted' status or severity downgrade that lacks concrete file:line grounding
+      (never [NOLOC]) or fails QuoteGrounder against current code (new_diff or HEAD blob, NEVER deleted old_diff).
+    - Rejects verifier severity upgrades (schema-forbidden).
+    - Converts rejected refutations to status='insufficient_context' (undecided=True, keep_blocking=True)
+      so budget exhaustion or handwaving NEVER silently drops a bug!"""
+    orig_sev = str((finding.get("severity") if isinstance(finding, dict) else None) or "high").lower()
+    if not isinstance(verification, dict):
+        return {"status": "insufficient_context", "undecided": True, "keep_blocking": True, "reason": "malformed_verification"}
+
+    status = str(verification.get("status") or "").strip().lower()
+    grounding = str(verification.get("grounding") or "").strip()
+    code_quote = verification.get("code_quote")
+    explicit_path = verification.get("path") or (finding.get("path") if isinstance(finding, dict) else None)
+    bound_path = explicit_path or _extract_first_location_path(grounding)
+    recal = verification.get("recalibrated_severity")
+
+    if recal is not None:
+        new_rank = SEVERITY_RANK.get(str(recal).strip().lower(), 99)
+        old_rank = SEVERITY_RANK.get(orig_sev, 3)
+        if new_rank > old_rank:
+            return {
+                "status": "insufficient_context",
+                "undecided": True,
+                "keep_blocking": True,
+                "reason": "severity_upgrade_forbidden",
+            }
+
+    is_downgrade = recal is not None and SEVERITY_RANK.get(str(recal).strip().lower(), 3) < SEVERITY_RANK.get(orig_sev, 3)
+    if status == "refuted" or is_downgrade:
+        if not grounding or "[NOLOC]" in grounding or not _finding_has_location(grounding):
+            return {
+                "status": "insufficient_context",
+                "undecided": True,
+                "keep_blocking": True,
+                "reason": "empty_or_unlocated_refutation_grounding",
+            }
+        if grounder is not None:
+            if not bound_path:
+                return {
+                    "status": "insufficient_context",
+                    "undecided": True,
+                    "keep_blocking": True,
+                    "reason": "missing_target_path_for_refutation",
+                }
+            if not isinstance(code_quote, str) or not code_quote.strip():
+                return {
+                    "status": "insufficient_context",
+                    "undecided": True,
+                    "keep_blocking": True,
+                    "reason": "missing_code_quote_for_grounded_refutation",
+                }
+            qres = grounder.verify_quote(code_quote, path=bound_path, allow_old=False)
+            if not qres.get("grounded"):
+                return {
+                    "status": "insufficient_context",
+                    "undecided": True,
+                    "keep_blocking": True,
+                    "reason": f"ungrounded_refutation_quote:{qres.get('reason')}",
+                }
+        return {
+            "status": status or "recalibrated",
+            "undecided": False,
+            "keep_blocking": status != "refuted",
+            "reason": "verified_with_grounding",
+        }
+
+    if status == "confirmed":
+        return {"status": "confirmed", "undecided": False, "keep_blocking": True, "reason": "confirmed"}
+    return {"status": "insufficient_context", "undecided": True, "keep_blocking": True, "reason": "undecided_keep_open"}
 
 
 def _valid_single_line_text(item, max_chars=MAX_OWNER_DECISION_CHARS):
@@ -247,6 +545,19 @@ def _valid_single_line_text(item, max_chars=MAX_OWNER_DECISION_CHARS):
 
 def _validate_envelope_fields(verdict_word, envelope):
     """Validate envelope fields consistently across fenced and bare JSON paths."""
+    if envelope is not None:
+        # Incomplete / budget-cutoff / forceFinish runs must NEVER pass silently!
+        if (
+            envelope.get("incomplete") is True
+            or envelope.get("stopped_at_limit") is True
+            or envelope.get("assessment") == "INCOMPLETE_NO_SUBMISSION"
+        ):
+            if verdict_word == "pass":
+                return False
+    if envelope is not None and "refutations" in envelope:
+        refs = envelope.get("refutations")
+        if not isinstance(refs, list) or not all(isinstance(r, dict) for r in refs):
+            return False
     if envelope is not None and "owner_decisions" in envelope:
         od = envelope.get("owner_decisions")
         if not isinstance(od, list) or len(od) > MAX_OWNER_DECISIONS:
@@ -325,6 +636,9 @@ def main(argv):
     parser.add_argument("file", nargs="?", help="checker output file (default: stdin)")
     parser.add_argument("--lenses", help="comma-separated list of lens names to require coverage for")
     parser.add_argument("--owner-decisions", action="store_true", help="print extracted owner_decisions JSON array to stdout")
+    parser.add_argument("--ground-diff", help="optional unified diff file to verify finding/refutation code quotes against")
+    parser.add_argument("--ground-repo", help="optional git repo for target blob quote fallback")
+    parser.add_argument("--ground-tree", help="optional git tree/commit ref for target blob quote fallback")
     args = parser.parse_args(argv)
     
     if argv and argv[0] == "selfcheck":
@@ -649,6 +963,50 @@ def main(argv):
         )
         assert od_bad_cli.returncode == 2 and json.loads(od_bad_cli.stdout.decode()) == [], od_bad_cli
 
+        # Wave 4: QuoteGrounder (\x00 per-side diff streams) + fail-open refutation + incomplete cutoff guard
+        sample_diff = (
+            "diff --git a/src/auth.py b/src/auth.py\n"
+            "--- a/src/auth.py\n"
+            "+++ b/src/auth.py\n"
+            "@@ -10,3 +10,3 @@\n"
+            " def check_user(u):\n"
+            "-    return u.is_admin\n"
+            "+    return bool(u and u.is_authenticated)\n"
+            "     # end\n"
+            "@@ -80,2 +80,2 @@\n"
+            " def logout(u):\n"
+            "+    u.clear()\n"
+        )
+        qg = QuoteGrounder(sample_diff)
+        assert qg.verify_quote("def check_user(u):\n    return bool(u and u.is_authenticated)", path="src/auth.py")["grounded"] is True
+        assert qg.verify_quote("def check_user(u):\n    return u.is_admin", path="src/auth.py")["matched_in"] == "old_diff"
+        # Interleaved '-' and '+' lines never coexisted -> must NOT ground!
+        assert qg.verify_quote("return u.is_admin\nreturn bool(u and u.is_authenticated)", path="src/auth.py")["grounded"] is False
+        # Cross-hunk quote separated by \x00 sentinel -> must NOT ground!
+        assert qg.verify_quote("# end\ndef logout(u):", path="src/auth.py")["grounded"] is False
+        # Wrong file path -> must NOT ground!
+        assert qg.verify_quote("def check_user(u):", path="src/other.py")["grounded"] is False
+
+        # Empty-grounding or ungrounded refutation rejected fail-open (keeps finding blocking!)
+        r_empty = adjudicate_refutation({"severity": "critical"}, {"status": "refuted", "grounding": ""}, grounder=qg)
+        assert r_empty["status"] == "insufficient_context" and r_empty["keep_blocking"] is True
+        r_bad_q = adjudicate_refutation(
+            {"severity": "high", "path": "src/auth.py"},
+            {"status": "refuted", "grounding": "src/auth.py:10", "code_quote": "fabricated_guard(u)"},
+            grounder=qg,
+        )
+        assert r_bad_q["status"] == "insufficient_context" and r_bad_q["keep_blocking"] is True
+        r_good_ref = adjudicate_refutation(
+            {"severity": "high", "path": "src/auth.py"},
+            {"status": "refuted", "grounding": "refuted by guard at src/auth.py:11", "code_quote": "return bool(u and u.is_authenticated)"},
+            grounder=qg,
+        )
+        assert r_good_ref["status"] == "refuted" and r_good_ref["keep_blocking"] is False
+
+        # Incomplete submission cutoff must NEVER pass
+        assert rv('```json\n{"verdict":"pass","findings":[],"assessment":"INCOMPLETE_NO_SUBMISSION"}\n```') == ("ambiguous", 2)
+        assert rv('```json\n{"verdict":"fail","findings":["src/auth.py:11 salvaged bug [CONFIRMED]"],"incomplete":true}\n```') == ("fail", 1)
+
         print("ok")
         return
     
@@ -675,6 +1033,27 @@ def main(argv):
             verdict_word = "ambiguous"
             exit_code = EXIT["ambiguous"]
     
+    if args.ground_diff and envelope and exit_code in (0, 1):
+        try:
+            if os.path.islink(args.ground_diff) or not os.path.isfile(args.ground_diff):
+                raise OSError(f"invalid --ground-diff: {args.ground_diff}")
+            diff_txt = pathlib.Path(args.ground_diff).read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            sys.stderr.write(f"error: {e}\n")
+            sys.exit(EXIT["error"])
+        qg = QuoteGrounder(diff_txt, repo=args.ground_repo, head_tree=args.ground_tree)
+        refs_raw = envelope.get("refutations", [])
+        if not isinstance(refs_raw, list):
+            verdict_word = "ambiguous"
+            exit_code = EXIT["ambiguous"]
+        else:
+            for ref_item in refs_raw:
+                adj = adjudicate_refutation({}, ref_item, grounder=qg)
+                if adj["keep_blocking"] and verdict_word == "pass":
+                    verdict_word = "ambiguous"
+                    exit_code = EXIT["ambiguous"]
+                    break
+
     if args.owner_decisions:
         od_out = envelope.get("owner_decisions", []) if (envelope and exit_code in (0, 1)) else []
         print(json.dumps(od_out))

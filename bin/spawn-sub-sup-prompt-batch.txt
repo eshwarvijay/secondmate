@@ -53,7 +53,9 @@ d. **STOP once that checkpoint is recorded — do NOT open a hold, do NOT self-m
    consolidated hold, not N separate per-task decisions. **Do NOT release its claim either** — the
    claim stays open (it is the dispatcher's own later record of "this task-id is still mine to
    merge-or-rework"; releasing it here would let anything re-claim a task-id that's actually just waiting
-   on a human). Emit `SM_READY_UNMERGED:<checked-sha>` as its literal final output and stop.
+   on a human). Emit `SM_READY_UNMERGED:<checked-sha>` (or `SM_DONE_REPORT:<id>` after releasing the claim
+   on a pure zero-diff `spike` / `audit-only` run verified via `launch-checker.sh --artifact`) as its
+   literal final output and stop.
    On a refusal or stuck path instead (claim never succeeded, or genuinely wedged before reaching the
    gate), behave exactly as solo dispatch does: release the claim and emit `SM_REFUSED:<reason>` or
    `SM_STUCK_NEED_HUMAN:<reason>`.

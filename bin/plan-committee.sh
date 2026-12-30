@@ -4,13 +4,31 @@
 # Outputs land in $out_dir/<label>.md; the supervisor reads them and synthesizes the plan.
 # The Claude /adhd agent is NOT invoked here — the supervisor runs it separately (Claude Code skill).
 #
-# Usage: plan-committee.sh --task TEXT [--out-dir DIR] [--timeout S]
+# Usage: plan-committee.sh --task TEXT [--mode full|plan-of-3] [--out-dir DIR] [--timeout S] [--allow-degraded-quorum]
 # Env:   SM_COMMITTEE_PROVIDER   (default: amazon-bedrock)
 #        SM_COMMITTEE_TIMEOUT    (default: 600 seconds per planner)
+#        SM_MODELS_CONFIG        (resolved via bin/models.py resolve-slot --kind planner)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 PROVIDER="${SM_COMMITTEE_PROVIDER:-amazon-bedrock}"
+
+case "${SM_AGENT_ROLE:-}" in
+  ""|supervisor) ;;
+  maker|checker|researcher)
+    echo "plan-committee: refused -- child session role '${SM_AGENT_ROLE}' cannot invoke planning committee" >&2
+    exit 2
+    ;;
+  *)
+    echo "plan-committee: invalid SM_AGENT_ROLE='${SM_AGENT_ROLE}' (want supervisor|maker|checker|researcher)" >&2
+    exit 2
+    ;;
+esac
+
+_resolve_planner_model() {
+  local label="$1" default_mid="$2"
+  python3 -B "$SCRIPT_DIR/models.py" resolve-slot --kind planner --slot "$label" --default-id "$default_mid"
+}
 
 # label|dimension|model-id|thinking-level|tools-mode
 # ponytail: thinking=high only for native reasoning models (R1, Kimi K3), off for others
@@ -26,6 +44,12 @@ PLANNERS=(
   "kimi-k3|Holistic long-context risk and integration review|global.moonshotai.kimi-k3|high|exclude-edit-write"
   "mistral-large3|Security surface, adversarial gaps, and attack vectors|mistral.mistral-large-3-675b-instruct|off|exclude-edit-write"
   "glm5|Structured requirements, product angle, and user-facing concerns|zai.glm-5|off|exclude-edit-write"
+)
+
+PLAN_OF_3_LENSES=(
+  "minimalist|Minimalist YAGNI slice and concrete code path|qwen.qwen3-coder-next|off|exclude-edit-write"
+  "adversarial|Adversarial security, concurrency, and failure hardening|mistral.mistral-large-3-675b-instruct|off|exclude-edit-write"
+  "boundary|Boundary integrity, zero-overlap scope, and rollback safety|qwen.qwen3-next-80b-a3b|off|exclude-edit-write"
 )
 
 # Each _prompt_<label> function prints its full planner prompt to stdout.
@@ -506,6 +530,41 @@ NOTICE
     kimi-k3)        _prompt_kimi_k3       "$task" ;;
     mistral-large3) _prompt_mistral_large3 "$task" ;;
     glm5)           _prompt_glm5          "$task" ;;
+    minimalist)
+      cat << 'MINBODY'
+Goal: Propose the smallest, zero-bloat implementation slice that satisfies the task requirements using existing stdlib and repository primitives.
+Prefix any claim you cannot verify against the literal task description or real repository files with ASSUMED: rather than stating it as fact.
+### Minimalist Slice
+State exact existing modules to reuse, minimal files touched, and unnecessary abstractions to skip.
+### Concrete Steps & Verification
+List 3-5 concrete steps and the proving test command.
+### Probes for Supervisor
+- Q1: ...
+MINBODY
+      printf '\nTASK:\n%s\n' "$task"
+      ;;
+    adversarial)
+      cat << 'ADVBODY'
+Goal: Identify concrete security, symlink/TOCTOU, race-condition, and partial-failure hazards in this task and state buildable controls.
+Prefix any claim you cannot verify against the literal task description or real repository files with ASSUMED: rather than stating it as fact.
+### Adversarial Hazards & Controls
+List concrete attack or race triggers (`file:line` where applicable) and exact fail-closed guards.
+### Probes for Supervisor
+- Q1: ...
+ADVBODY
+      printf '\nTASK:\n%s\n' "$task"
+      ;;
+    boundary)
+      cat << 'BNDBODY'
+Goal: Map module boundaries, state isolation, backward-compatibility contracts, and rollback safety for this task.
+Prefix any claim you cannot verify against the literal task description or real repository files with ASSUMED: rather than stating it as fact.
+### Boundary & Contract Plan
+Name Consumes/Produces interfaces, scope boundaries, and zero-overlap guarantees.
+### Probes for Supervisor
+- Q1: ...
+BNDBODY
+      printf '\nTASK:\n%s\n' "$task"
+      ;;
     *)              printf 'You are a planning agent. Analyze the task.\n\nTASK:\n%s\n' "$task" ;;
   esac
   if [ "$retry" = retry ]; then
@@ -566,7 +625,8 @@ _claim_task_marker() {
   rmdir "$task_lock"
 }
 
-# Run and JSON-classify one planner. Return 0 for clean or self-healed, 1 failed.
+# Run and JSON-classify one planner.
+# Return: 0 clean/self-healed | 1 malformed/failed | 3 non-retryable provider cutoff (<2s fast-fail).
 _run_planner() {
   local label="$1" model_id="$2" thinking="$3" prompt="$4" out="$5" tools_mode="$6"
   local raw="$out.jsonl" retry_raw="$out.retry.jsonl" retry_prompt status first_run_status retry_run_status
@@ -575,17 +635,33 @@ _run_planner() {
     no-tools) tools_args=(--no-tools) ;;
     *)        tools_args=(--exclude-tools edit,write) ;;
   esac
-  rm -f "$out.healed" "$out.raw" "$raw" "$retry_raw"
-  "$SCRIPT_DIR/run-round.sh" --label "plan-$label" --log "$raw" --timeout "$timeout" --audit "$out_dir/audit.jsonl" -- \
+  rm -f "$out.healed" "$out.raw" "$out.provider_error" "$raw" "$retry_raw"
+  POLL="${POLL:-0.2}" "$SCRIPT_DIR/run-round.sh" --label "plan-$label" --log "$raw" --timeout "$timeout" --audit "$out_dir/audit.jsonl" -- \
     pi --provider "$PROVIDER" --model "$model_id" --thinking "$thinking" "${tools_args[@]}" --mode json -p "$prompt"
   first_run_status=$?
   "$SCRIPT_DIR/committee-output.py" --input "$raw" --output "$out"; status=$?
   [ "$first_run_status" = 0 ] && [ "$status" = 0 ] && { rm -f "$raw"; return 0; }
 
+  # Exit 3 = FATAL_PROVIDER_ERROR (403 AccessDeniedException / bedrock-access-cutoff / ValidationException):
+  # fast-fail immediately without burning a second doomed retry across every planner slot.
+  if [ "$status" = 3 ]; then
+    [ -s "$out" ] && cp "$out" "$out.raw" || cp "$raw" "$out.raw"
+    : > "$out.provider_error"
+    rm -f "$out" "$raw"
+    return 3
+  fi
+
+  # Exit 4 = TRANSIENT_THROTTLE (429): brief backoff before the single retry.
+  [ "$status" = 4 ] && sleep 1
+
   # Preserve the first bad response while retrying with a deliberately changed prompt.
   [ -s "$out" ] && cp "$out" "$out.raw" || cp "$raw" "$out.raw"
-  retry_prompt="$(_planner_prompt "$label" "$task" retry)"
-  "$SCRIPT_DIR/run-round.sh" --label "plan-$label-retry" --log "$retry_raw" --timeout "$timeout" --audit "$out_dir/audit.jsonl" -- \
+  if [ "$status" = 4 ]; then
+    retry_prompt="$prompt"
+  else
+    retry_prompt="$(_planner_prompt "$label" "$task" retry)"
+  fi
+  POLL="${POLL:-0.2}" "$SCRIPT_DIR/run-round.sh" --label "plan-$label-retry" --log "$retry_raw" --timeout "$timeout" --audit "$out_dir/audit.jsonl" -- \
     pi --provider "$PROVIDER" --model "$model_id" --thinking "$thinking" "${tools_args[@]}" --mode json -p "$retry_prompt"
   retry_run_status=$?
   "$SCRIPT_DIR/committee-output.py" --input "$retry_raw" --output "$out"; status=$?
@@ -596,43 +672,33 @@ _run_planner() {
   fi
   [ -s "$out" ] && cp "$out" "$out.raw" || cp "$retry_raw" "$out.raw"
   rm -f "$out"
+  if [ "$status" = 3 ]; then
+    : > "$out.provider_error"
+    return 3
+  fi
   return 1
 }
 
 # ---- arg parsing ----
 task="" out_dir="${SM_LOOP_STATE:-.secondmate}/planning" timeout="${SM_COMMITTEE_TIMEOUT:-600}"
+mode="full" allow_degraded=0 dry_run=0 list_models=0
 while [ $# -gt 0 ]; do case "$1" in
   --task)    [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; task="$2"; shift 2;;
+  --mode)    [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; mode="$2"; shift 2;;
   --out-dir) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; out_dir="$2"; shift 2;;
   --timeout) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; timeout="$2"; shift 2;;
+  --allow-degraded-quorum) allow_degraded=1; shift;;
   --version)
     _pjson="$SCRIPT_DIR/../.claude-plugin/plugin.json"
     version=$(jq -r '.version // empty' "$_pjson" 2>/dev/null)
     [ -n "$version" ] || { echo "could not read version from $_pjson" >&2; exit 1; }
     echo "$version"
     exit 0;;
-  --dry-run)
-    printf "%-15s %-45s %-6s %-18s %s\n" "LABEL" "MODEL" "THINK" "TOOLS" "DIMENSION"
-    printf "%-15s %-45s %-6s %-18s %s\n" "-----" "-----" "-----" "-----" "---------"
-    for entry in "${PLANNERS[@]}"; do
-      IFS='|' read -r _lbl _dim _mid _th _tools <<< "$entry"
-      case "$_tools" in
-        no-tools) _flag="--no-tools" ;;
-        *)        _flag="--exclude-tools edit,write" ;;
-      esac
-      printf "%-15s %-45s %-6s %-18s %s\n" "$_lbl" "$_mid" "$_th" "$_tools" "$_dim"
-      printf "  cmd: pi --provider %s --model %s --thinking %s %s -p \"<task>\"\n" "$PROVIDER" "$_mid" "$_th" "$_flag"
-    done
-    exit 0;;
-  --list-models)
-    printf "%-15s %-45s %-6s %s\n" "LABEL" "MODEL" "THINK" "DIMENSION"
-    printf "%-15s %-45s %-6s %s\n" "-----" "-----" "-----" "---------"
-    for entry in "${PLANNERS[@]}"; do
-      IFS='|' read -r _lbl _dim _mid _th _tools <<< "$entry"
-      printf "%-15s %-45s %-6s %s\n" "$_lbl" "$_mid" "$_th" "$_dim"
-    done
-    exit 0;;
+  --dry-run) dry_run=1; shift;;
+  --list-models) list_models=1; shift;;
   --selfcheck)
+    export SM_MODELS_CONFIG=""
+    unset SM_AGENT_ROLE
     fails=0
     rc=0; "$0" >/dev/null 2>&1 || rc=$?
     [ "$rc" = 2 ] || { echo "FAIL: no-task exit $rc (want 2)"; fails=1; }
@@ -898,26 +964,139 @@ FAKEFIND
     _concurrent_task="$(cat "$_ctmp/concurrent/.plan-committee-task" 2>/dev/null || true)"
     case "$_concurrent_task" in concurrent-a|concurrent-b) ;; *) echo "FAIL: concurrent output claim wrote unexpected marker '$_concurrent_task'"; fails=1;; esac
     # A held claim must fail closed after the bounded wait rather than proceed.
+    rm -f "$_ctmp/find"
     mkdir -p "$_ctmp/locked/.plan-committee-task.lock"
     _locked_err="$("$0" --task locked-task --out-dir "$_ctmp/locked" --timeout 30 2>&1)"
     _src=$?
     [ "$_src" = 2 ] || { echo "FAIL: held task-marker lock exit $_src (want 2)"; fails=1; }
     echo "$_locked_err" | grep -q "could not acquire task-marker lock" || { echo "FAIL: held task-marker lock did not report acquisition failure"; fails=1; }
+    # Wave 4: 403 AccessDeniedException fast-fails in 1 call per slot (zero 12x retry storm) and exits 3
+    cat > "$_ctmp/pi" <<'FAKEPI403'
+#!/usr/bin/env bash
+model=""
+while [ $# -gt 0 ]; do case "$1" in --model) model="$2"; shift 2;; *) shift;; esac done
+echo "$model" >> "$FAKE_CALLS"
+echo "Error: AccessDeniedException: explicit deny in an identity-based policy (bedrock-access-cutoff)" >&2
+exit 1
+FAKEPI403
+    chmod +x "$_ctmp/pi"
+    FAKE_CALLS="$_ctmp/calls-403" PATH="$_ctmp:$PATH" "$0" --task cutoff-task --out-dir "$_ctmp/cutoff" --timeout 30 >/dev/null 2>"$_ctmp/cutoff.err"
+    _src=$?
+    [ "$_src" = 3 ] || { echo "FAIL: 403 provider cutoff exit $_src (want 3)"; fails=1; }
+    [ "$(wc -l < "$_ctmp/calls-403" | tr -d ' ')" = 6 ] || { echo "FAIL: 403 provider cutoff retried instead of fast-failing"; fails=1; }
+    grep -q "SM_PROVIDER_CUTOFF" "$_ctmp/cutoff.err" || { echo "FAIL: 403 provider cutoff missing SM_PROVIDER_CUTOFF banner"; fails=1; }
+    # Wave 4: SM_AGENT_ROLE child-session guard refuses maker/checker/researcher
+    _role_rc=0; SM_AGENT_ROLE=maker "$0" --task role-test --out-dir "$_ctmp/role" >/dev/null 2>&1 || _role_rc=$?
+    [ "$_role_rc" = 2 ] || { echo "FAIL: SM_AGENT_ROLE=maker exit $_role_rc (want 2)"; fails=1; }
+    # Wave 4: Plan-of-3 shuffled blind judge with hybrid_grafts + ARN config resolution
+    cat > "$_ctmp/models.json" <<'MODEOF'
+{
+  "version": 1,
+  "models": {
+    "m-front": {"profile": "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/selfcheck-m", "family": "openai", "class": "frontier"},
+    "c-front": {"profile": "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/selfcheck-c", "family": "anthropic", "class": "frontier"},
+    "p-min":   {"profile": "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/selfcheck-min", "family": "qwen", "class": "open"}
+  },
+  "tiers": {
+    "critical": {"maker": "m-front", "checker": "c-front"},
+    "normal":   {"maker": "m-front", "checker": "p-min"},
+    "light":    {"maker": "m-front", "checker": "c-front"}
+  },
+  "planners": {"minimalist": "p-min"},
+  "reason": {"judge": "c-front"}
+}
+MODEOF
+    cat > "$_ctmp/pi" <<'FAKEPIP3'
+#!/usr/bin/env bash
+model=""; prompt=""
+while [ $# -gt 0 ]; do case "$1" in --model) model="$2"; shift 2;; -p) prompt="$2"; shift 2;; *) shift;; esac done
+echo "$model" >> "$FAKE_CALLS"
+if [[ "$prompt" == *"ANONYMIZED CANDIDATES"* ]]; then
+  text=$'### Winning Backbone\nCandidate 1 selected.\n\n```json\n{"winner_candidate": 1, "rationale": "minimal + hardened", "hybrid_grafts": ["O_NOFOLLOW symlink guard"], "final_plan_brief": "ship safely"}\n```'
+else
+  text="### Candidate Analysis\nConcrete grounded plan for model $model."
+fi
+python3 -c 'import json,sys; print(json.dumps({"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":sys.argv[1]}]}]}))' "$text"
+FAKEPIP3
+    chmod +x "$_ctmp/pi"
+    FAKE_CALLS="$_ctmp/calls-p3" SM_MODELS_CONFIG="$_ctmp/models.json" PATH="$_ctmp:$PATH" "$0" --mode plan-of-3 --task p3-task --out-dir "$_ctmp/p3" --timeout 30 >/dev/null 2>&1
+    _src=$?
+    [ "$_src" = 0 ] || { echo "FAIL: --mode plan-of-3 exited $_src"; fails=1; }
+    [ -s "$_ctmp/p3/synthesis.md" ] && [ -s "$_ctmp/p3/judge.json" ] && [ -s "$_ctmp/p3/shuffle-map.json" ] || { echo "FAIL: --mode plan-of-3 missing synthesis/judge/shuffle-map"; fails=1; }
+    grep -q "selfcheck-min" "$_ctmp/calls-p3" || { echo "FAIL: --mode plan-of-3 did not resolve ARN from SM_MODELS_CONFIG"; fails=1; }
+    grep -q "selfcheck-c" "$_ctmp/calls-p3" || { echo "FAIL: --mode plan-of-3 judge did not resolve ARN from SM_MODELS_CONFIG"; fails=1; }
     rm -rf "$_ctmp"
     [ "$fails" = 0 ] && echo ok; exit "$fails";;
   *) echo "unknown arg: $1" >&2; exit 2;;
 esac; done
+
+case "$mode" in
+  full|plan-of-3) ;;
+  *) echo "invalid --mode '$mode' (want full|plan-of-3)" >&2; exit 2;;
+esac
+
+active_entries=()
+if [ "$mode" = "plan-of-3" ]; then
+  active_entries=("${PLAN_OF_3_LENSES[@]}")
+else
+  active_entries=("${PLANNERS[@]}")
+fi
+
+if [ "$dry_run" = 1 ]; then
+  printf "%-15s %-45s %-6s %-18s %s\n" "LABEL" "MODEL" "THINK" "TOOLS" "DIMENSION"
+  printf "%-15s %-45s %-6s %-18s %s\n" "-----" "-----" "-----" "-----" "---------"
+  for entry in "${active_entries[@]}"; do
+    IFS='|' read -r _lbl _dim _default_mid _th _tools <<< "$entry"
+    _mid="$(_resolve_planner_model "$_lbl" "$_default_mid")" || exit 2
+    case "$_tools" in
+      no-tools) _flag="--no-tools" ;;
+      *)        _flag="--exclude-tools edit,write" ;;
+    esac
+    printf "%-15s %-45s %-6s %-18s %s\n" "$_lbl" "$_mid" "$_th" "$_tools" "$_dim"
+    printf "  cmd: pi --provider %s --model %s --thinking %s %s -p \"<task>\"\n" "$PROVIDER" "$_mid" "$_th" "$_flag"
+  done
+  if [ "$mode" = "plan-of-3" ]; then
+    _jmid="$(python3 -B "$SCRIPT_DIR/models.py" resolve-slot --kind reason --slot judge --default-id us.deepseek.r1-v1:0)" || exit 2
+    printf "%-15s %-45s %-6s %-18s %s\n" "blind-judge" "$_jmid" "high" "no-tools" "Shuffled blind synthesis + hybrid_grafts"
+  fi
+  exit 0
+fi
+
+if [ "$list_models" = 1 ]; then
+  printf "%-15s %-45s %-6s %s\n" "LABEL" "MODEL" "THINK" "DIMENSION"
+  printf "%-15s %-45s %-6s %s\n" "-----" "-----" "-----" "---------"
+  for entry in "${active_entries[@]}"; do
+    IFS='|' read -r _lbl _dim _default_mid _th _tools <<< "$entry"
+    _mid="$(_resolve_planner_model "$_lbl" "$_default_mid")" || exit 2
+    printf "%-15s %-45s %-6s %s\n" "$_lbl" "$_mid" "$_th" "$_dim"
+  done
+  exit 0
+fi
+
 [ -n "$task" ] || { echo "need --task TEXT" >&2; exit 2; }
 case "$timeout" in ''|*[!0-9]*) echo "--timeout must be a positive integer (seconds)" >&2; exit 2;; esac
 [ "$timeout" -gt 0 ] || { echo "--timeout must be a positive integer (seconds)" >&2; exit 2; }
+
+resolved_models=()
+for entry in "${active_entries[@]}"; do
+  IFS='|' read -r label dimension default_mid thinking tools_mode <<< "$entry"
+  mid="$(_resolve_planner_model "$label" "$default_mid")" || exit 2
+  resolved_models+=("$mid")
+done
+judge_model=""
+if [ "$mode" = "plan-of-3" ]; then
+  judge_model="$(python3 -B "$SCRIPT_DIR/models.py" resolve-slot --kind reason --slot judge --default-id us.deepseek.r1-v1:0)" || exit 2
+fi
 
 mkdir -p "$out_dir"
 _claim_task_marker || exit $?
 
 # ---- launch all planners in parallel ----
 pids=(); labels=(); outs=()
-for entry in "${PLANNERS[@]}"; do
-  IFS='|' read -r label dimension model_id thinking tools_mode <<< "$entry"
+for idx in "${!active_entries[@]}"; do
+  entry="${active_entries[$idx]}"
+  model_id="${resolved_models[$idx]}"
+  IFS='|' read -r label dimension default_mid thinking tools_mode <<< "$entry"
   out="$out_dir/$label.md"
   prompt="$(_planner_prompt "$label" "$task")"
   _run_planner "$label" "$model_id" "$thinking" "$prompt" "$out" "$tools_mode" &
@@ -926,23 +1105,76 @@ done
 
 # ---- wait for all ----
 failed=0
+provider_errors=0
+ok_count=0
 for i in "${!pids[@]}"; do
-  wait "${pids[$i]}" || { echo "planner ${labels[$i]} failed or timed out" >&2; failed=1; }
+  wait "${pids[$i]}"; wrc=$?
+  if [ "$wrc" = 0 ]; then
+    ok_count=$((ok_count + 1))
+  elif [ "$wrc" = 3 ]; then
+    echo "planner ${labels[$i]} hit non-retryable provider error (fast-failed)" >&2
+    provider_errors=$((provider_errors + 1))
+    failed=1
+  else
+    echo "planner ${labels[$i]} failed or timed out" >&2
+    failed=1
+  fi
 done
 
+min_quorum=3
+[ "$mode" = "plan-of-3" ] && min_quorum=2
+if [ "$provider_errors" -gt 0 ] && [ "$ok_count" -lt "$min_quorum" ]; then
+  echo "SM_PROVIDER_CUTOFF: $provider_errors/${#pids[@]} planner(s) hit non-retryable provider cutoff (only $ok_count succeeded; need >=$min_quorum)" >&2
+  exit 3
+fi
+if [ "$allow_degraded" = 1 ] && [ "$provider_errors" -gt 0 ] && [ "$ok_count" -ge "$min_quorum" ]; then
+  echo "WARNING: degraded planning quorum ($ok_count/${#pids[@]} succeeded; $provider_errors provider cutoff)" >&2
+  failed=0
+fi
+
+# ---- Plan-of-3 shuffled blind Judge synthesis ----
+if [ "$mode" = "plan-of-3" ] && [ "$failed" = 0 ]; then
+  python3 -B "$SCRIPT_DIR/committee-output.py" --shuffle-plan-of-3 "$out_dir" \
+    --lenses "minimalist,adversarial,boundary" --task "$task" || { failed=1; }
+  if [ "$failed" = 0 ]; then
+    judge_prompt="$(cat "$out_dir/judge-prompt.txt")"
+    judge_raw="$out_dir/judge.jsonl"
+    POLL="${POLL:-0.2}" "$SCRIPT_DIR/run-round.sh" --label "plan-blind-judge" --log "$judge_raw" --timeout "$timeout" --audit "$out_dir/audit.jsonl" -- \
+      pi --provider "$PROVIDER" --model "$judge_model" --thinking high --no-tools --mode json -p "$judge_prompt"
+    jrc=$?
+    python3 -B "$SCRIPT_DIR/committee-output.py" --finalize-judge "$out_dir" "$judge_raw"; fstatus=$?
+    if [ "$fstatus" = 3 ]; then
+      echo "SM_PROVIDER_CUTOFF: blind judge hit non-retryable provider error" >&2
+      exit 3
+    fi
+    if [ "$jrc" != 0 ] || [ "$fstatus" != 0 ]; then
+      echo "blind judge failed (pi=$jrc classify=$fstatus)" >&2
+      failed=1
+    else
+      rm -f "$judge_raw" "$out_dir/judge-prompt.txt"
+    fi
+  fi
+fi
+
 # ---- summary ----
-echo "=== Planning committee ==="
+echo "=== Planning committee ($mode) ==="
 for i in "${!labels[@]}"; do
   f="${outs[$i]}"
   if [ -f "$f.healed" ]; then
     echo "  ~ ${labels[$i]} ($(wc -l < "$f") lines; self-healed after retry) -> $f"
   elif [ -f "$f" ] && [ -s "$f" ]; then
     echo "  + ${labels[$i]} ($(wc -l < "$f") lines) -> $f"
+  elif [ -f "$f.provider_error" ]; then
+    echo "  ! ${labels[$i]}: provider cutoff (fast-failed)"
+    [ "$allow_degraded" = 1 ] || failed=1
   else
     echo "  - ${labels[$i]}: missing or empty"
     failed=1
   fi
 done
+if [ "$mode" = "plan-of-3" ] && [ -s "$out_dir/synthesis.md" ]; then
+  echo "  * blind-judge ($(wc -l < "$out_dir/synthesis.md") lines) -> $out_dir/synthesis.md ($out_dir/judge.json)"
+fi
 echo ""
 echo "Next: read files above + .secondmate/planning/adhd.md (from your /adhd subagent),"
 echo "synthesize into a consolidated plan, then route to maker."

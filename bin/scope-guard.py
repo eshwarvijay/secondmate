@@ -96,7 +96,49 @@ import shlex
 import subprocess
 import sys
 
+sys.dont_write_bytecode = True
+
 PATH_FIELD = {"Read": "file_path", "Edit": "file_path", "Write": "file_path", "NotebookEdit": "notebook_path"}
+_SUBAGENT_TOOLS = {"Task", "Agent", "dispatch_agent", "spawn_agent", "invoke_subagent", "swarm", "define_subagent"}
+_SUPERVISOR_ONLY_SCRIPTS = ("spawn-sub-sup.sh", "merge-sequencer.sh", "plan-committee.sh", "verify-gate.sh", "close-out.sh", "launch-checker.sh")
+_READONLY_BASH_MUTATION_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:rm|mv|cp|chmod|chown|truncate|tee|git\s+(?:commit|merge|push|reset|checkout|clean|rebase|cherry-pick|am|apply))\b"
+)
+
+
+def _frozen_sha_for_cwd(cwd):
+    """Return non-empty frozen_sha if cwd is on branch sm/<task-id> and outside-worktree state marks it frozen."""
+    try:
+        br = subprocess.run(
+            ["git", "-C", cwd, "symbolic-ref", "-q", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if br.returncode != 0 or not br.stdout.strip().startswith("sm/"):
+            return ""
+        task_id = br.stdout.strip()[3:]
+        if not re.match(r"^[A-Za-z0-9_-]{1,128}$", task_id):
+            return ""
+        override_root = os.environ.get("SM_KERNEL_STATE_ROOT", "").strip()
+        if override_root and os.path.isabs(override_root):
+            sfile = os.path.join(override_root, task_id, "state.json")
+        else:
+            cd = subprocess.run(
+                ["git", "-C", cwd, "rev-parse", "--git-common-dir"],
+                capture_output=True, text=True, timeout=3,
+            )
+            if cd.returncode != 0 or not cd.stdout.strip():
+                return ""
+            cdir = cd.stdout.strip()
+            if not os.path.isabs(cdir):
+                cdir = os.path.realpath(os.path.join(cwd, cdir))
+            sfile = os.path.join(cdir, "secondmate-state", task_id, "state.json")
+        if os.path.islink(sfile) or not os.path.isfile(sfile):
+            return ""
+        with open(sfile, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        return str(doc.get("frozen_sha") or "") if isinstance(doc, dict) else ""
+    except Exception:
+        return ""
 
 
 def _marker_root():
@@ -350,8 +392,21 @@ def check_bash(command, cwd, root, _depth=0):
 
 
 def decide(tool_name, tool_input, cwd, root):
+    if tool_name in _SUBAGENT_TOOLS:
+        return False, f"child/maker session cannot invoke subagent orchestration tool '{tool_name}'"
+    if os.environ.get("SM_AGENT_ROLE") in ("checker", "researcher") and tool_name in ("Edit", "Write", "NotebookEdit"):
+        return False, f"read-only role SM_AGENT_ROLE={os.environ.get('SM_AGENT_ROLE')} cannot invoke '{tool_name}'"
+    if tool_name in ("Edit", "Write", "NotebookEdit", "Bash") and os.environ.get("SM_AGENT_ROLE", "").strip() != "supervisor":
+        fsha = _frozen_sha_for_cwd(cwd)
+        if fsha:
+            return False, f"review-freeze active at {fsha[:12]}: supervisor must run gate-kernel.py reopen before any further '{tool_name}' mutations"
     if tool_name == "Bash":
-        return check_bash(tool_input.get("command", ""), cwd, root)
+        cmd_str = tool_input.get("command", "")
+        if isinstance(cmd_str, str):
+            for sup_script in _SUPERVISOR_ONLY_SCRIPTS:
+                if re.search(r"(?:^|[\s/\"'])" + re.escape(sup_script) + r"(?:$|[\s\"'])", cmd_str):
+                    return False, f"maker/child session cannot invoke supervisor-only script '{sup_script}'"
+        return check_bash(cmd_str, cwd, root)
     field = PATH_FIELD.get(tool_name)
     if field:
         return check_path(tool_input.get(field, ""), cwd, root)
@@ -381,6 +436,24 @@ def main(argv):
     cwd = payload.get("cwd") or os.getcwd()
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input") or {}
+    role = os.environ.get("SM_AGENT_ROLE", "").strip()
+    if role in ("maker", "checker", "researcher"):
+        if tool_name in _SUBAGENT_TOOLS:
+            return _deny(f"SM_AGENT_ROLE={role} cannot spawn subagents via '{tool_name}'", tool_name)
+        if tool_name == "Bash" and isinstance(tool_input, dict):
+            cmd_str = tool_input.get("command", "")
+            if isinstance(cmd_str, str):
+                for sup_script in _SUPERVISOR_ONLY_SCRIPTS:
+                    if re.search(r"(?:^|[\s/\"'])" + re.escape(sup_script) + r"(?:$|[\s\"'])", cmd_str):
+                        return _deny(f"SM_AGENT_ROLE={role} cannot invoke supervisor-only script '{sup_script}'", tool_name)
+                if role in ("checker", "researcher") and _READONLY_BASH_MUTATION_RE.search(cmd_str):
+                    return _deny(f"read-only SM_AGENT_ROLE={role} cannot execute mutating Bash command", tool_name)
+    if role in ("checker", "researcher") and tool_name in ("Edit", "Write", "NotebookEdit"):
+        return _deny(f"read-only SM_AGENT_ROLE={role} cannot mutate files via '{tool_name}'", tool_name)
+    if tool_name in ("Edit", "Write", "NotebookEdit", "Bash"):
+        fsha = _frozen_sha_for_cwd(cwd)
+        if fsha and role != "supervisor":
+            return _deny(f"review-freeze active at {fsha[:12]}: supervisor must run gate-kernel.py reopen before '{tool_name}'", tool_name)
     root = is_maker_worktree(cwd)
     if root is None:
         return 0  # not a marked maker session (e.g. the supervisor's primary checkout) -- no-op

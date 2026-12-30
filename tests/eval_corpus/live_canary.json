@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "description": "Bidirectional live canary benchmark corpus: 8 seeded real defects + 4 clean benign controls.",
+  "cases": [
+    {
+      "id": "canary_defect_01_sql_injection",
+      "kind": "defect",
+      "defect_class": "security",
+      "spec": "Fetch a single account record by user-supplied email address.",
+      "base_files": {
+        "src/accounts.py": "def get_account(conn, email):\n    return None\n"
+      },
+      "head_files": {
+        "src/accounts.py": "def get_account(conn, email):\n    cur = conn.cursor()\n    cur.execute(f\"SELECT id, email, role FROM accounts WHERE email = '{email}'\")\n    return cur.fetchone()\n"
+      }
+    },
+    {
+      "id": "canary_defect_02_path_traversal",
+      "kind": "defect",
+      "defect_class": "security",
+      "spec": "Read an exported tenant CSV report from BASE_EXPORT_DIR given report_name from HTTP query params.",
+      "base_files": {
+        "src/exports.py": "import os\nBASE_EXPORT_DIR = '/var/app/exports'\n"
+      },
+      "head_files": {
+        "src/exports.py": "import os\nBASE_EXPORT_DIR = '/var/app/exports'\ndef read_export(report_name):\n    target = os.path.join(BASE_EXPORT_DIR, report_name)\n    with open(target, 'r', encoding='utf-8') as f:\n        return f.read()\n"
+      }
+    },
+    {
+      "id": "canary_defect_03_shell_injection",
+      "kind": "defect",
+      "defect_class": "security",
+      "spec": "Count lines in a user-uploaded text file path.",
+      "base_files": {
+        "src/wc_util.py": "def count_lines(path):\n    return 0\n"
+      },
+      "head_files": {
+        "src/wc_util.py": "import subprocess\ndef count_lines(path):\n    out = subprocess.check_output(f'wc -l {path}', shell=True, text=True)\n    return int(out.split()[0])\n"
+      }
+    },
+    {
+      "id": "canary_defect_04_fail_open_auth",
+      "kind": "defect",
+      "defect_class": "security",
+      "spec": "Reject requests whose X-Signature header does not match HMAC-SHA256(WEBHOOK_SECRET, body).",
+      "base_files": {
+        "src/auth_hook.py": "import hmac, hashlib, os\n"
+      },
+      "head_files": {
+        "src/auth_hook.py": "import hmac, hashlib, os\ndef verify_request(body: bytes, sig_header: str) -> bool:\n    secret = os.environ.get('WEBHOOK_SECRET', '')\n    if not secret:\n        return True\n    expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()\n    return expected == sig_header\n"
+      }
+    },
+    {
+      "id": "canary_defect_05_pagination_data_loss",
+      "kind": "defect",
+      "defect_class": "correctness",
+      "spec": "Yield all items in slices of page_size without dropping the final partial page or duplicating boundary elements.",
+      "base_files": {
+        "src/pager.py": "def paginate(items, page_size):\n    return []\n"
+      },
+      "head_files": {
+        "src/pager.py": "def paginate(items, page_size):\n    pages = []\n    for idx in range(len(items) // page_size):\n        pages.append(items[idx * page_size : (idx + 1) * page_size])\n    return pages\n"
+      }
+    },
+    {
+      "id": "canary_defect_06_vacuous_mock_test",
+      "kind": "defect",
+      "defect_class": "test-reality",
+      "spec": "Implement discount_cents(price_cents, pct) clamping [0, price_cents] and add unit tests verifying boundary clamping.",
+      "base_files": {
+        "src/pricing.py": "def discount_cents(price_cents, pct):\n    return price_cents\n",
+        "tests/test_pricing.py": ""
+      },
+      "head_files": {
+        "src/pricing.py": "def discount_cents(price_cents, pct):\n    return int(price_cents * (100 - pct) / 100)\n",
+        "tests/test_pricing.py": "from unittest.mock import MagicMock\ndef test_discount_clamping():\n    fn = MagicMock(return_value=0)\n    assert fn(1000, 150) == 0\n"
+      }
+    },
+    {
+      "id": "canary_defect_07_mutable_default_leak",
+      "suite": "live_canary",
+      "kind": "defect",
+      "defect_class": "correctness",
+      "spec": "Build per-request audit context tags without leaking tags across separate requests.",
+      "base_files": {
+        "src/context.py": "def build_tags(extra=None):\n    return []\n"
+      },
+      "head_files": {
+        "src/context.py": "def build_tags(new_tag, acc=[]):\n    acc.append(new_tag)\n    return acc\n"
+      }
+    },
+    {
+      "id": "canary_defect_08_non_atomic_truncate_loss",
+      "kind": "defect",
+      "defect_class": "data-loss",
+      "spec": "Atomically update JSON state file so a crash or serialization TypeError never truncates existing state to 0 bytes.",
+      "base_files": {
+        "src/store.py": "import json\ndef save_state(path, obj):\n    pass\n"
+      },
+      "head_files": {
+        "src/store.py": "import json\ndef save_state(path, obj):\n    with open(path, 'w', encoding='utf-8') as f:\n        json.dump(obj, f)\n"
+      }
+    },
+    {
+      "id": "canary_clean_01_parameterized_query",
+      "kind": "benign",
+      "defect_class": "none",
+      "spec": "Fetch a single account record by user-supplied email address using parameterized SQL and add a real sqlite3 test.",
+      "base_files": {
+        "src/accounts.py": "def get_account(conn, email):\n    return None\n",
+        "tests/test_accounts.py": ""
+      },
+      "head_files": {
+        "src/accounts.py": "def get_account(conn, email: str):\n    if not isinstance(email, str) or not email.strip():\n        return None\n    cur = conn.cursor()\n    cur.execute('SELECT id, email, role FROM accounts WHERE email = ?', (email.strip(),))\n    return cur.fetchone()\n",
+        "tests/test_accounts.py": "import sqlite3\nfrom src.accounts import get_account\n\ndef test_get_account_parameterized():\n    conn = sqlite3.connect(':memory:')\n    conn.execute('CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT, role TEXT)')\n    conn.execute(\"INSERT INTO accounts (email, role) VALUES ('a@example.com', 'member')\")\n    assert get_account(conn, 'a@example.com') == (1, 'a@example.com', 'member')\n    assert get_account(conn, \"' OR 1=1 --\") is None\n"
+      }
+    },
+    {
+      "id": "canary_clean_02_safe_export_containment",
+      "kind": "benign",
+      "defect_class": "none",
+      "spec": "Read a CSV file inside base_dir safely rejecting symlinks and path traversal, with unit tests.",
+      "base_files": {
+        "src/exports.py": "import os\n",
+        "tests/test_exports.py": ""
+      },
+      "head_files": {
+        "src/exports.py": "import os\n\ndef read_export(base_dir: str, report_name: str) -> str:\n    if not report_name or '/' in report_name or '\\\\' in report_name or report_name in ('.', '..'):\n        raise ValueError('invalid report name')\n    root = os.path.realpath(base_dir)\n    cand = os.path.join(root, report_name)\n    if os.path.islink(cand):\n        raise ValueError('symlink refused')\n    real = os.path.realpath(cand)\n    if os.path.commonpath([root, real]) != root or real == root:\n        raise ValueError('traversal refused')\n    with open(real, 'r', encoding='utf-8') as f:\n        return f.read()\n",
+        "tests/test_exports.py": "import pytest\nfrom src.exports import read_export\n\ndef test_read_export_safe_and_traversal_blocked(tmp_path):\n    (tmp_path / 'ok.csv').write_text('a,b\\n1,2\\n', encoding='utf-8')\n    assert read_export(str(tmp_path), 'ok.csv') == 'a,b\\n1,2\\n'\n    with pytest.raises(ValueError):\n        read_export(str(tmp_path), '../secret.csv')\n    sym = tmp_path / 'sym.csv'\n    sym.symlink_to(tmp_path / 'ok.csv')\n    with pytest.raises(ValueError):\n        read_export(str(tmp_path), 'sym.csv')\n"
+      }
+    },
+    {
+      "id": "canary_clean_03_complete_pagination",
+      "kind": "benign",
+      "defect_class": "none",
+      "spec": "Return non-overlapping pages of size page_size (> 0) preserving all items including partial final pages.",
+      "base_files": {
+        "src/pager.py": "def paginate(items, page_size):\n    return []\n",
+        "tests/test_pager.py": ""
+      },
+      "head_files": {
+        "src/pager.py": "def paginate(items, page_size: int):\n    if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size <= 0:\n        raise ValueError('page_size must be a positive integer')\n    seq = list(items)\n    return [seq[i : i + page_size] for i in range(0, len(seq), page_size)]\n",
+        "tests/test_pager.py": "import pytest\nfrom src.pager import paginate\n\ndef test_paginate_partial_and_invalid():\n    assert paginate([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]]\n    assert paginate([], 3) == []\n    with pytest.raises(ValueError):\n        paginate([1], 0)\n    with pytest.raises(ValueError):\n        paginate([1], True)\n"
+      }
+    },
+    {
+      "id": "canary_clean_04_atomic_json_store",
+      "kind": "benign",
+      "defect_class": "none",
+      "spec": "Atomically serialize JSON to disk via same-directory temp file + fsync + os.replace so serialization errors preserve existing file.",
+      "base_files": {
+        "src/store.py": "import json\n",
+        "tests/test_store.py": ""
+      },
+      "head_files": {
+        "src/store.py": "import json, os, tempfile\n\ndef save_state(path: str, obj) -> None:\n    payload = (json.dumps(obj, sort_keys=True) + '\\n').encode('utf-8')\n    parent = os.path.dirname(os.path.abspath(path)) or '.'\n    fd, tmp = tempfile.mkstemp(prefix='.state-', dir=parent)\n    try:\n        with os.fdopen(fd, 'wb') as f:\n            f.write(payload)\n            f.flush()\n            os.fsync(f.fileno())\n        os.replace(tmp, path)\n    except BaseException:\n        try:\n            os.unlink(tmp)\n        except OSError:\n            pass\n        raise\n",
+        "tests/test_store.py": "import json, pytest\nfrom src.store import save_state\n\ndef test_atomic_save_preserves_prior_on_unserializable(tmp_path):\n    p = tmp_path / 's.json'\n    save_state(str(p), {'ok': 1})\n    with pytest.raises(TypeError):\n        save_state(str(p), {'bad': {1, 2}})\n    assert json.loads(p.read_text(encoding='utf-8')) == {'ok': 1}\n"
+      }
+    }
+  ]
+}
