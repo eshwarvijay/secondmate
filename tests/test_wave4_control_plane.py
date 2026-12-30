@@ -268,6 +268,10 @@ def test_verify_gate_scrubs_credentials_in_test_subshell_and_blocks_child_role(t
 
 def test_loop_controller_prepare_pivot_forward_clean_slate_and_anti_memo(tmp_path, monkeypatch):
     monkeypatch.setenv("SM_AGENT_ROLE", "supervisor")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for env_key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.delenv(env_key, raising=False)
     repo, wt, base = _init_repo_with_wt(tmp_path, "piv-task")
     funes_spool = tmp_path / "funes-spool"
     funes_spool.mkdir()

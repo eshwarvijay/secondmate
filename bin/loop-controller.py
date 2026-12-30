@@ -1086,8 +1086,16 @@ def prepare_pivot(
 
     cur_tree = gk._git(worktree, "rev-parse", "HEAD^{tree}").stdout.strip()
     if cur_tree != base_tree:
+        cfg_name = gk._git(worktree, "config", "--get", "user.name", check=False).stdout.strip()
+        cfg_email = gk._git(worktree, "config", "--get", "user.email", check=False).stdout.strip()
+        commit_cfg: List[str] = []
+        if not cfg_name:
+            commit_cfg.extend(["-c", "user.name=secondmate-supervisor"])
+        if not cfg_email:
+            commit_cfg.extend(["-c", "user.email=secondmate@example.invalid"])
         gk._git(
             worktree,
+            *commit_cfg,
             "commit",
             "-q",
             "-m",
